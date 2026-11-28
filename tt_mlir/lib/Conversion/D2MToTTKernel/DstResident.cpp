@@ -53,6 +53,18 @@ using namespace mlir::tt;
 namespace mlir::tt::d2m_fusion {
 
 namespace {
+// fp32_to_fp8's template arguments (mantissa bits, bias, infinities) for a
+// float8 data type.
+std::optional<std::string> float8Params(ttcore::DataType dtype) {
+  if (dtype == ttcore::DataType::Float8E4M3FN) {
+    return std::string("3, 7, false");
+  }
+  if (dtype == ttcore::DataType::Float8E5M2) {
+    return std::string("2, 15, true");
+  }
+  return std::nullopt;
+}
+
 // Fuse runs of elementwise SFPU tile ops into one SFPI function.
 //
 // tt-metal's SFPU LLKs each make a full pass over DST (load, op, store for
@@ -129,12 +141,27 @@ public:
     } else if (auto m = dyn_cast<ttkernel::MulUnaryTileOp>(op)) {
       scalar(m.getDst0Index(), m.getParam(), "{0} * {1}");
     } else if (auto m = dyn_cast<ttkernel::DivUnaryTileOp>(op)) {
-      // The host passes the reciprocal (tt-metal's DIV mode multiplies).
-      scalar(m.getDst0Index(), m.getParam(), "{0} * {1}");
+      // D2M passes the divisor itself (tt-metal's DIV mode would multiply by
+      // it): the exact divide, as TTNN's.
+      scalar(m.getDst0Index(), m.getParam(), "libtt_sfpu::div({0}, {1})");
     } else if (auto m = dyn_cast<ttkernel::AddUnaryTileOp>(op)) {
       scalar(m.getDst0Index(), m.getParam(), "{0} + {1}");
     } else if (auto m = dyn_cast<ttkernel::SubUnaryTileOp>(op)) {
       scalar(m.getDst0Index(), m.getParam(), "{0} - {1}");
+    } else if (auto m = dyn_cast<ttkernel::TypecastTileOp>(op)) {
+      // FP32 -> BF16 in DST: rounded to nearest even and kept as FP32 bits
+      // (tt-metal's typecast writes raw UInt16 that D2M's BF16 pack misreads);
+      // FP32 -> float8: the code, for a UInt8 CB.
+      if (m.getInDtype() != ttcore::DataType::Float32) {
+        return false;
+      }
+      // (Float8 conversions stay out of chains: with a divide before them
+      // the chain needs more than the SFPU's 8 registers. roundBF16Packs
+      // converts the tile in place.)
+      if (m.getOutDtype() != ttcore::DataType::BFloat16) {
+        return false;
+      }
+      un(m.getDst0Index(), "libtt_sfpu::rne_bf16({0})");
     } else if (auto m = dyn_cast<ttkernel::AbsTileOp>(op)) {
       un(m.getDst0Index(), "sfpi::abs({0})");
     } else if (isa<ttkernel::NegativeTileOp>(op)) {
@@ -284,7 +311,7 @@ public:
                ttkernel::RecipTileInitOp, ttkernel::ClampScalarTileInitOp,
                ttkernel::FillTileInitOp, ttkernel::LibttGroupSumTileInitOp,
                ttkernel::SiluTileInitOp, ttkernel::SigmoidTileInitOp,
-               ttkernel::ExpTileInitOp>(op);
+               ttkernel::ExpTileInitOp, ttkernel::TypecastTileInitOp>(op);
   }
 
   int getNumOps() const { return numOps; }
@@ -2236,7 +2263,8 @@ struct DstResidentRewriter {
 
 void zeroPaddedOutputRows(func::FuncOp kernel) {
   auto tileRows = kernel->getAttrOfType<IntegerAttr>("libtt.tile_rows");
-  if (!tileRows || tileRows.getInt() >= 32) {
+  // (Writes of the rows that exist only, libtt.row_dma: none to zero.)
+  if (!tileRows || tileRows.getInt() >= 32 || kernel->hasAttr("libtt.row_dma")) {
     return;
   }
   // CBs compute reads (unpacks, broadcasts, matmul operands): not outputs.
@@ -2278,6 +2306,126 @@ void zeroPaddedOutputRows(func::FuncOp kernel) {
       state.addAttribute("libtt.sfpu_def",
                          b.getStringAttr("// libtt in-DST tile helpers"));
       b.create(state);
+    }
+  }
+}
+
+void roundBF16Packs(func::FuncOp kernel) {
+  if (!usesFp32Dst(kernel)) {
+    // BF16 DST holds BF16 values: FP32 -> BF16 casts are no-ops.
+    SmallVector<Operation *> noops;
+    kernel.walk([&](Operation *op) {
+      auto c = dyn_cast<ttkernel::TypecastTileOp>(op);
+      auto i = dyn_cast<ttkernel::TypecastTileInitOp>(op);
+      if ((c && c.getInDtype() == ttcore::DataType::Float32 &&
+           c.getOutDtype() == ttcore::DataType::BFloat16) ||
+          (i && i.getInDtype() == ttcore::DataType::Float32 &&
+           i.getOutDtype() == ttcore::DataType::BFloat16)) {
+        noops.push_back(op);
+      }
+    });
+    for (Operation *op : noops) {
+      op->erase();
+    }
+    return;
+  }
+  int64_t rows = 32;
+  if (auto tileRows = kernel->getAttrOfType<IntegerAttr>("libtt.tile_rows")) {
+    rows = tileRows.getInt();
+  }
+  OpBuilder b(kernel.getContext());
+  auto round = [&](Operation *before, Value slot) {
+    b.setInsertionPoint(before);
+    OperationState state(before->getLoc(),
+                         emitc::VerbatimOp::getOperationName());
+    state.addOperands(slot);
+    state.addAttribute(
+        "value",
+        b.getStringAttr(
+            llvm::formatv("MATH((libtt_sfpu::round_bf16({{}, {0})));", rows)
+                .str()));
+    state.addAttribute("libtt.sfpu_def",
+                       b.getStringAttr("// libtt in-DST tile helpers"));
+    b.create(state);
+  };
+  // Divisions by a scalar left out of SFPU chains: the exact divide (the
+  // LLK's DIV mode multiplies by the parameter, D2M passes the divisor).
+  SmallVector<ttkernel::DivUnaryTileOp> divs;
+  kernel.walk([&](ttkernel::DivUnaryTileOp d) { divs.push_back(d); });
+  for (ttkernel::DivUnaryTileOp d : divs) {
+    b.setInsertionPoint(d);
+    OperationState state(d->getLoc(), emitc::VerbatimOp::getOperationName());
+    state.addOperands({d.getDst0Index(), d.getParam()});
+    state.addAttribute(
+        "value",
+        b.getStringAttr(llvm::formatv("MATH((libtt_sfpu::div_scalar({{}, {{}, {0})));", rows)
+                            .str()));
+    state.addAttribute("libtt.sfpu_def",
+                       b.getStringAttr("// libtt in-DST tile helpers"));
+    b.create(state);
+    d->erase();
+  }
+  // FP32 -> BF16 casts left out of SFPU chains: the same rounding in place;
+  // FP32 -> float8: the codes.
+  SmallVector<ttkernel::TypecastTileOp> casts;
+  kernel.walk([&](ttkernel::TypecastTileOp c) {
+    if (c.getInDtype() == ttcore::DataType::Float32 &&
+        (c.getOutDtype() == ttcore::DataType::BFloat16 ||
+         float8Params(c.getOutDtype()))) {
+      casts.push_back(c);
+    }
+  });
+  for (ttkernel::TypecastTileOp c : casts) {
+    if (auto f8 = float8Params(c.getOutDtype())) {
+      b.setInsertionPoint(c);
+      OperationState state(c->getLoc(), emitc::VerbatimOp::getOperationName());
+      state.addOperands(c.getDst0Index());
+      state.addAttribute(
+          "value",
+          b.getStringAttr(llvm::formatv("MATH((libtt_sfpu::to_fp8<{0}>({{}, {1})));",
+                                        *f8, rows)
+                              .str()));
+      state.addAttribute("libtt.sfpu_def",
+                         b.getStringAttr("// libtt in-DST tile helpers"));
+      b.create(state);
+    } else {
+      round(c, c.getDst0Index());
+    }
+    c->erase();
+  }
+  kernel.walk([&](ttkernel::TypecastTileInitOp init) {
+    if (init.getInDtype() == ttcore::DataType::Float32 &&
+        (init.getOutDtype() == ttcore::DataType::BFloat16 ||
+         float8Params(init.getOutDtype()))) {
+      init->erase();
+    }
+  });
+  // Packs to BF16 CBs: their slots rounded before the section's commit (the
+  // pack runs on the packer thread after it). Per commit, each slot once.
+  llvm::MapVector<Operation *, llvm::SmallSetVector<int64_t, 4>> slots;
+  kernel.walk([&](ttkernel::PackTileOp pack) {
+    auto cb = dyn_cast<ttkernel::CBType>(pack.getOutCb().getType());
+    auto tile = cb ? dyn_cast<ttcore::TileType>(cb.getElementType())
+                   : ttcore::TileType();
+    if (!tile || tile.getDataType() != ttcore::DataType::BFloat16) {
+      return;
+    }
+    Operation *commit = pack->getPrevNode();
+    while (commit && !isa<ttkernel::TileRegsCommitOp>(commit)) {
+      commit = commit->getPrevNode();
+    }
+    auto slot = getConstantIntValue(pack.getDstIndex());
+    if (!commit || !slot) {
+      // (A pack in a loop of its own: not seen in libtt's kernels.)
+      pack->emitWarning("libtt: BF16 pack not rounded to nearest even");
+      return;
+    }
+    slots[commit].insert(*slot);
+  });
+  for (auto &[commit, list] : slots) {
+    for (int64_t slot : list) {
+      b.setInsertionPoint(commit);
+      round(commit, b.create<arith::ConstantIndexOp>(commit->getLoc(), slot));
     }
   }
 }

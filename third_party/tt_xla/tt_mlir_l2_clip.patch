@@ -87,8 +87,8 @@ diff --git a/include/ttmlir/Target/TTNN/operations/normalization.fbs b/include/t
 diff --git a/include/ttmlir/Target/TTNN/program.fbs b/include/ttmlir/Target/TTNN/program.fbs
 --- a/include/ttmlir/Target/TTNN/program.fbs
 +++ b/include/ttmlir/Target/TTNN/program.fbs
-@@ -157,6 +157,7 @@ union OpType {
-   RMSNormResidualOp,
+@@ -156,6 +156,7 @@ union OpType {
+   RMSNormOp,
    RMSNormGatedOp,
    AttnResOp,
 +  L2ClipOp,
@@ -98,7 +98,7 @@ diff --git a/include/ttmlir/Target/TTNN/program.fbs b/include/ttmlir/Target/TTNN
 diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
 --- a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
 +++ b/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
-@@ -13396,7 +13396,8 @@ void populateStableHLOControlFlowToTTIRPatterns(
+@@ -13417,7 +13417,8 @@ void populateStableHLOControlFlowToTTIRPatterns(
      TypeConverter &typeConverter);
  
  // tt.fused_moe_ep, in libtt's tt_mlir/lib/Conversion/StableHLOToTTIR/FusedMoeEp.cpp.
@@ -135,8 +135,8 @@ diff --git a/lib/Conversion/TTIRToTTNN/TTIRToTTNN.cpp b/lib/Conversion/TTIRToTTN
  class AttnResOpConversionPattern
      : public OpConversionPattern<ttir::AttnResOp> {
  public:
-@@ -4384,6 +4401,7 @@ void populateTTIRToTTNNPatterns(MLIRContext *ctx, RewritePatternSet &patterns,
-            RMSNormResidualOpConversionPattern,
+@@ -4362,6 +4379,7 @@ void populateTTIRToTTNNPatterns(MLIRContext *ctx, RewritePatternSet &patterns,
+            RMSNormOpConversionPattern,
             RMSNormGatedOpConversionPattern,
             AttnResOpConversionPattern,
 +           L2ClipOpConversionPattern,
@@ -175,7 +175,7 @@ diff --git a/lib/Target/TTNN/TTNNToFlatbuffer.cpp b/lib/Target/TTNN/TTNNToFlatbu
  ::flatbuffers::Offset<::tt::target::ttnn::AttnResOp>
  createOp(FlatbufferObjectCache &cache, AttnResOp op) {
    auto tensor = [&](Value value) {
-@@ -5817,6 +5839,10 @@ emitTTNNOperation(FlatbufferObjectCache &cache, Operation *op,
+@@ -5794,6 +5816,10 @@ emitTTNNOperation(FlatbufferObjectCache &cache, Operation *op,
      return createOperation(cache, createOp(cache, rmsNormGatedOp), debugString,
                             locInfo);
    }
@@ -195,9 +195,9 @@ diff --git a/runtime/lib/ttnn/program_executor.cpp b/runtime/lib/ttnn/program_ex
  #include "operations/normalization/attn_res.h"
 +#include "operations/normalization/l2_clip.h"
  #include "operations/normalization/rms_norm_gated.h"
- #include "operations/normalization/rms_norm_residual.h"
  #include "operations/normalization/rms_norm_pre_all_gather.h"
-@@ -537,6 +538,9 @@ void ProgramExecutor::runOperation(const ::tt::target::ttnn::Operation *op) {
+ #include "operations/normalization/softmax.h"
+@@ -536,6 +537,9 @@ void ProgramExecutor::runOperation(const ::tt::target::ttnn::Operation *op) {
      return operations::rms_norm_gated::run(op->type_as_RMSNormGatedOp(),
                                             getContext());
    }

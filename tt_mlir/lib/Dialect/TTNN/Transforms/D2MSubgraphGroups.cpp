@@ -25,6 +25,8 @@
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include <algorithm>
+#include <cstdlib>
+#include <functional>
 #include <map>
 #include <optional>
 #include <utility>
@@ -58,6 +60,11 @@ static int64_t batchOf(RankedTensorType t) {
 }
 
 std::optional<int64_t> wideNormChunks(Operation *op, RankedTensorType t) {
+  return rowChunks(op, t, 33);
+}
+
+std::optional<int64_t> rowChunks(Operation *op, RankedTensorType t,
+                                 int64_t minTiles) {
   int64_t rank = t.getRank();
   if (rank < 2 || t.getDimSize(rank - 2) > 32 || t.getDimSize(rank - 1) % 32) {
     return std::nullopt;
@@ -67,7 +74,7 @@ std::optional<int64_t> wideNormChunks(Operation *op, RankedTensorType t) {
     return std::nullopt;
   }
   const int64_t tiles = t.getDimSize(rank - 1) / 32;
-  if (tiles <= 32) {
+  if (tiles < minTiles) {
     return std::nullopt;
   }
   // One chunk per core, the cores a rectangle of the worker grid.
@@ -84,10 +91,14 @@ std::optional<int64_t> wideNormChunks(Operation *op, RankedTensorType t) {
     }
     return false;
   };
-  // The fewest tiles per core on at most 72 cores (2304 wide, T = 1, with
-  // four-phase kernels: 72 cores 6.13 us, 36 cores 6.77).
-  for (int64_t chunk = 1; chunk <= tiles; ++chunk) {
-    if (tiles % chunk == 0 && tiles / chunk <= 72 && fits(tiles / chunk)) {
+  // The fewest tiles per core (2304 wide, T = 1, with four-phase kernels:
+  // 72 cores 6.13 us, 36 cores 6.77; a residual norm 5120 wide: 80 cores with
+  // two tiles each 5.61 us, 40 with four 10.18, past DST).
+  // (At most 15 tiles a core: its buffers in L1, ~84 KB a tile for a
+  // residual norm and float8 quantization: 4352 wide, 17 tiles on each of 8
+  // cores, needed 1.43 MB.)
+  for (int64_t chunk = 1; chunk <= std::min<int64_t>(tiles, 15); ++chunk) {
+    if (tiles % chunk == 0 && fits(tiles / chunk)) {
       return tiles / chunk;
     }
   }
@@ -173,6 +184,14 @@ bool isSplitRowOp(Operation *op) {
   // (And one row [1.., 1, N] as the vector [N].)
   if (auto reshape = dyn_cast<ttnn::ReshapeOp>(op)) {
     auto in = reshape.getInput().getType(), out = reshape.getResult().getType();
+    // (The vector [N] as one row [1.., 1, N]: a norm's weight.)
+    if (in.getRank() == 1 && !isPromotionReshape(reshape) && rows(out) &&
+        out.getDimSize(out.getRank() - 2) == 1 &&
+        in.getNumElements() == out.getNumElements() &&
+        in.getDimSize(0) % 32 == 0 &&
+        (in.getElementType().isF32() || in.getElementType().isBF16())) {
+      return true;
+    }
     if (isPromotionReshape(reshape) || !rows(in)) {
       return false;
     }
@@ -989,6 +1008,69 @@ static void narrowBeforeHeadSplits(ModuleOp moduleOp) {
   }
 }
 
+// A wide norm of one row of rows (isolateWideNorms outlines it, with its
+// residual add, alone; splitWideRows splits it).
+static bool isWideNorm(Operation *op) {
+  return isa<RMSNormOp, RMSNormGatedOp>(op) &&
+         d2m_fusion::wideNormChunks(
+             op, cast<RankedTensorType>(op->getOperand(0).getType()));
+}
+
+// A decode norm of rows D2M takes whole: at most 32 rows of up to 32 tiles
+// (D2M's own row reductions).
+static bool isNarrowRowNorm(Operation *op) {
+  auto norm = dyn_cast<RMSNormOp>(op);
+  if (!norm || norm.getBias()) {
+    return false;
+  }
+  auto t = cast<RankedTensorType>(norm.getInput().getType());
+  int64_t rank = t.getRank();
+  return rank >= 2 && t.getDimSize(rank - 2) <= 32 && d2m_fusion::batchOf(t) <= 8 &&
+         t.getShape().back() % 32 == 0 && t.getShape().back() <= 1024;
+}
+
+// A BF16 residual add feeding a norm of rows (wide or narrow) adds
+// in FP32 and narrows: add(x, r) -> typecast(add(x, r) : FP32) : BF16, the
+// FP32-operand form D2M takes (its BF16-operand binaries stay on TTNN), the
+// sum rounded to nearest even as the CPU rounds a BF16 add.
+static void widenNormResidualAdds(ModuleOp moduleOp) {
+  IRRewriter rw(moduleOp.getContext());
+  SmallVector<AddOp> adds;
+  moduleOp.walk([&](AddOp add) {
+    auto t = add.getResult().getType();
+    bool feedsNorm = llvm::any_of(add->getUsers(), [&](Operation *u) {
+      return isa<RMSNormOp>(u) && u->getOperand(0) == add.getResult() &&
+             (isWideNorm(u) || isNarrowRowNorm(u));
+    });
+    if (feedsNorm && t.getElementType().isBF16() &&
+        isa<TTNNLayoutAttr>(t.getEncoding()) &&
+        llvm::all_of(add->getOperands(), [&](Value v) {
+          auto vt = cast<RankedTensorType>(v.getType());
+          return vt.getElementType().isBF16() && vt.getShape() == t.getShape();
+        }) &&
+        llvm::all_of(add->getAttrs(), [](NamedAttribute a) {
+          auto list = dyn_cast<ArrayAttr>(a.getValue());
+          return !list || list.empty();
+        })) {
+      adds.push_back(add);
+    }
+  });
+  for (AddOp add : adds) {
+    auto t = add.getResult().getType();
+    Type f32 = Float32Type::get(add.getContext());
+    auto wide = RankedTensorType::get(
+        t.getShape(), f32,
+        TTNNLayoutAttr::Builder(t)
+            .setElementType(f32)
+            .setLayout(cast<TTNNLayoutAttr>(t.getEncoding()).getLayout())
+            .build());
+    rw.setInsertionPointAfter(add);
+    auto narrow = rw.create<TypecastOp>(add.getLoc(), t, add.getResult());
+    rw.replaceAllUsesExcept(add.getResult(), narrow.getResult(), narrow);
+    rw.modifyOpInPlace(add, [&] { add.getResult().setType(wide); });
+  }
+}
+
 // An FP32 binary op, a head merge, then a narrowing typecast becomes
 // a BF16-result binary op and the merge (as TTNN does when the cast directly
 // follows the op): the narrowing joins the subgraph instead of a separate
@@ -1061,11 +1143,18 @@ static bool splitOnly(Operation *op) {
       });
 }
 
-// Without an anchor, the ops admitted only for splitting (splitOnly) leave a
-// group at its boundary; a group with one inside is not outlined.
+// A norm isolateWideNorms split over cores: wide, or narrow with a residual
+// add (libtt.split_rows).
+static bool isSplitNorm(Operation *op) {
+  return isWideNorm(op) || op->hasAttr("libtt.split_rows");
+}
+
+// Without an anchor (or a split norm), the ops admitted only for splitting
+// (splitOnly) leave a group at its boundary; a group with one inside is not
+// outlined.
 static void trimSplitOps(SmallVectorImpl<SmallVector<Operation *>> &groups) {
   for (auto &group : groups) {
-    if (llvm::any_of(group, isSplitAnchor)) {
+    if (llvm::any_of(group, isSplitAnchor) || llvm::any_of(group, isSplitNorm)) {
       continue;
     }
     llvm::SetVector<Operation *> members(group.begin(), group.end());
@@ -1185,6 +1274,162 @@ absorbBatchedConsumers(SmallVectorImpl<SmallVector<Operation *>> &groups) {
   llvm::erase_if(groups, [](auto &group) { return group.empty(); });
 }
 
+// A norm (or attention residual) `op` of the group `rest` as its own group:
+// with the reshape of its weight and, `withResidual`, the residual add that
+// feeds it (taken out of `rest`; `op` last).
+static SmallVector<Operation *> takeNorm(Operation *op,
+                                         llvm::SetVector<Operation *> &rest,
+                                         bool withResidual) {
+  SmallVector<Operation *> alone;
+  if (op->getNumOperands() > 1) {
+    Value weightValue = op->getOperand(1);
+    auto weight = weightValue.getDefiningOp<ReshapeOp>();
+    if (weight && rest.contains(weight) && weight->hasOneUse()) {
+      alone.push_back(weight);
+      rest.remove(weight);
+      weightValue = weight.getInput();
+    }
+    {
+      // The weight's own elementwise ops (a zero-centered norm's 1 + w in
+      // FP32, which PyTorch models compute on every call), used by it alone.
+      const int64_t width =
+          cast<RankedTensorType>(op->getOperand(0).getType()).getShape().back();
+      std::function<void(Value)> takeWeight = [&](Value v) {
+        Operation *def = v.getDefiningOp();
+        auto t = dyn_cast<RankedTensorType>(v.getType());
+        if (!def || !rest.contains(def) || !def->hasOneUse() || !t ||
+            t.getNumElements() != width ||
+            !isa<TypecastOp, AddOp, SubtractOp, MultiplyOp>(def)) {
+          return;
+        }
+        // (Its operands from outside the group: the weight, a scalar.)
+        if (llvm::any_of(def->getOperands(), [&](Value o) {
+              Operation *d = o.getDefiningOp();
+              return d && rest.contains(d) &&
+                     !(isa<TypecastOp>(d) && d->hasOneUse());
+            })) {
+          return;
+        }
+        alone.push_back(def);
+        rest.remove(def);
+        for (Value o : def->getOperands()) {
+          takeWeight(o);
+        }
+      };
+      if (isa_and_nonnull<RMSNormOp, RMSNormGatedOp>(op)) {
+        takeWeight(weightValue);
+      }
+    }
+  }
+  // The residual add feeding a norm (with the casts of PyTorch's FP32
+  // add, and casts of the sum) joins it: the sum and the norm as one
+  // kernel, the sum a result. Only ops whose operands come from outside
+  // the group or from these (the group was convex: no path from the rest
+  // runs to them), and only if their outside users follow the norm (the
+  // kernel is where the norm was).
+  if (withResidual) {
+    auto rowsOf = cast<RankedTensorType>(op->getOperand(0).getType());
+    llvm::SetVector<Operation *> chain;
+    // (And reshapes of its operands' leading unit dims, the same tiles: a
+    // model's all-reduce output [1, 1, 1, W] -> [1, W].)
+    auto unitDims = [](ReshapeOp r) {
+      auto strip = [](ArrayRef<int64_t> shape) {
+        while (shape.size() > 1 && shape.front() == 1) {
+          shape = shape.drop_front();
+        }
+        return shape;
+      };
+      return r && strip(r.getInput().getType().getShape()) ==
+                      strip(r.getResult().getType().getShape());
+    };
+    auto elementwise = [&](Operation *def) {
+      auto t = dyn_cast<RankedTensorType>(def->getResult(0).getType());
+      return (isa<AddOp, TypecastOp>(def) ||
+              unitDims(dyn_cast<ReshapeOp>(def))) &&
+             t && t.getShape() == rowsOf.getShape();
+    };
+    std::function<bool(Value)> feed = [&](Value v) {
+      Operation *def = v.getDefiningOp();
+      if (!def || !rest.contains(def) || chain.contains(def)) {
+        return true;
+      }
+      if (!elementwise(def) || !llvm::all_of(def->getOperands(), feed)) {
+        return false;
+      }
+      chain.insert(def);
+      return true;
+    };
+    if (feed(op->getOperand(0)) && !chain.empty()) {
+      // Casts of chain values (the sum's narrowing, returned).
+      for (size_t i = 0; i < chain.size(); ++i) {
+        for (Operation *u : chain[i]->getUsers()) {
+          if (rest.contains(u) && !chain.contains(u) &&
+              isa<TypecastOp>(u) && elementwise(u)) {
+            chain.insert(u);
+          }
+        }
+      }
+      auto ordered = [&]() {
+        return llvm::all_of(chain, [&](Operation *c) {
+          return llvm::all_of(c->getUsers(), [&](Operation *u) {
+            return u == op || chain.contains(u) || op->isBeforeInBlock(u);
+          });
+        });
+      };
+      // An earlier use of the sum (before the norm): the norm (with its
+      // weight reshape) moves up to just after its last input.
+      if (!ordered()) {
+        SmallVector<Operation *> moved(alone.begin(), alone.end());
+        moved.push_back(op);
+        Operation *last = nullptr;
+        for (Operation *m : moved) {
+          for (Value v : m->getOperands()) {
+            Operation *def = v.getDefiningOp();
+            if (def && !llvm::is_contained(moved, def) &&
+                def->getBlock() == op->getBlock() &&
+                (!last || last->isBeforeInBlock(def))) {
+              last = def;
+            }
+          }
+        }
+        // (Its new place: every other use of the sum after it.)
+        bool movable = last && llvm::all_of(chain, [&](Operation *c) {
+          return llvm::all_of(c->getUsers(), [&](Operation *u) {
+            return llvm::is_contained(moved, u) || chain.contains(u) ||
+                   last->isBeforeInBlock(u);
+          });
+        });
+        if (movable) {
+          Operation *at = last;
+          for (Operation *m : moved) {
+            if (at->isBeforeInBlock(m)) {
+              m->moveAfter(at);
+              at = m;
+            }
+          }
+        }
+      }
+      if (ordered()) {
+        for (Operation *c : chain) {
+          alone.push_back(c);
+          rest.remove(c);
+        }
+      }
+    }
+  }
+  alone.push_back(op);
+  rest.remove(op);
+  // The float8 quantization of the norm's output (its own program
+  // otherwise): after the norm, of the norm alone.
+  for (Operation *u : op->getUsers()) {
+    if (isa<QuantizeRowsOp>(u) && rest.contains(u)) {
+      alone.push_back(u);
+      rest.remove(u);
+    }
+  }
+  return alone;
+}
+
 static void isolateWideNorms(SmallVectorImpl<SmallVector<Operation *>> &groups) {
   SmallVector<SmallVector<Operation *>> out;
   for (auto &group : groups) {
@@ -1234,23 +1479,26 @@ static void isolateWideNorms(SmallVectorImpl<SmallVector<Operation *>> &groups) 
     }
     llvm::SetVector<Operation *> rest(group.begin(), group.end());
     for (Operation *op : group) {
-      bool wideNorm =
-          isa<RMSNormOp, RMSNormGatedOp>(op) &&
-          d2m_fusion::wideNormChunks(
-              op, cast<RankedTensorType>(op->getOperand(0).getType()));
+      bool wideNorm = isWideNorm(op);
       if (!wideNorm && !d2m_fusion::attnResChunks(op)) {
+        // A narrow norm with a residual add: alone too, split over cores
+        // like a wide norm (splitWideRows), a tile each. (One core takes a
+        // 1024-wide one 4x as long.)
+        if (isNarrowRowNorm(op) && rest.contains(op)) {
+          llvm::SetVector<Operation *> left = rest;
+          SmallVector<Operation *> alone = takeNorm(op, left, true);
+          if (llvm::any_of(alone, [](Operation *o) { return isa<AddOp>(o); })) {
+            op->setAttr("libtt.split_rows", UnitAttr::get(op->getContext()));
+            llvm::sort(alone, [](Operation *a, Operation *b) {
+              return a->isBeforeInBlock(b);
+            });
+            out.push_back(std::move(alone));
+            rest = std::move(left);
+          }
+        }
         continue;
       }
-      SmallVector<Operation *> alone;
-      if (op->getNumOperands() > 1) {
-        auto weight = op->getOperand(1).getDefiningOp<ReshapeOp>();
-        if (weight && rest.contains(weight) && weight->hasOneUse()) {
-          alone.push_back(weight);
-          rest.remove(weight);
-        }
-      }
-      alone.push_back(op);
-      rest.remove(op);
+      SmallVector<Operation *> alone = takeNorm(op, rest, wideNorm);
       out.push_back(std::move(alone));
     }
     if (!rest.empty()) {
@@ -1265,6 +1513,25 @@ static void isolateWideNorms(SmallVectorImpl<SmallVector<Operation *>> &groups) 
 
 namespace mlir::tt::d2m_fusion {
 
+void prepareNormsForOutlining(ModuleOp moduleOp) {
+  ttnn::rowNormsOfVectors(moduleOp);
+  ttnn::widenNormResidualAdds(moduleOp);
+}
+
+void keepWideNormGroups(SmallVectorImpl<SmallVector<Operation *>> &groups) {
+  using namespace ttnn;
+  // The groups of split norms (isolateWideNorms's): the norm, its weight's
+  // ops, its residual add and a quantization of its output.
+  llvm::erase_if(groups, [](const SmallVector<Operation *> &group) {
+    return llvm::none_of(group, isSplitNorm) ||
+           !llvm::all_of(group, [](Operation *op) {
+             return isSplitNorm(op) ||
+                    isa<ReshapeOp, AddOp, SubtractOp, MultiplyOp, TypecastOp,
+                        QuantizeRowsOp>(op);
+           });
+  });
+}
+
 void prepareForOutlining(ModuleOp moduleOp) {
   ttnn::rewriteHeadSlices(moduleOp);
   ttnn::rewriteRowsOfRowsSlices(moduleOp);
@@ -1272,6 +1539,7 @@ void prepareForOutlining(ModuleOp moduleOp) {
   ttnn::sinkWideningCasts(moduleOp);
   ttnn::narrowBeforeHeadSplits(moduleOp);
   ttnn::foldNarrowingCasts(moduleOp);
+  ttnn::widenNormResidualAdds(moduleOp);
 }
 
 void fixHeadGroups(SmallVectorImpl<SmallVector<Operation *>> &fusionGroups) {

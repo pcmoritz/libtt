@@ -39,6 +39,15 @@ namespace mlir::tt::d2m_fusion {
 // TTNNCreateD2MSubgraphs (lib/Dialect/TTNN/Transforms/D2MSubgraphGroups.cpp)
 //===----------------------------------------------------------------------===//
 
+// Decode RMS norms through D2M when D2M fusion is off (TTNNCreateD2MSubgraphs'
+// norms-only mode): each norm with its residual add (the sum rounded to
+// nearest even, returned) and its output's float8 quantization in one
+// program. The mode's TTNN rewrites (rank-1 norms as rows, residual adds in
+// FP32) and its groups (each a norm with its weight's ops, residual add and
+// quantization, isolateWideNorms's in either mode).
+void prepareNormsForOutlining(ModuleOp moduleOp);
+void keepWideNormGroups(SmallVectorImpl<SmallVector<Operation *>> &groups);
+
 // TTNN rewrites before grouping that let D2M take Inkling 2's per-head clips
 // whole: heads sliced from a fused projection as a column slice and a head
 // split, and typecasts moved across reshapes next to the ops D2M takes.
@@ -58,6 +67,9 @@ bool headDimSupported(int64_t width);
 // reduced in, one per core of a rectangle of op's device ([k, T, N / k],
 // the same tiles in the same order).
 std::optional<int64_t> wideNormChunks(Operation *op, RankedTensorType type);
+// The same split for rows of at least `minTiles` tiles.
+std::optional<int64_t> rowChunks(Operation *op, RankedTensorType type,
+                                 int64_t minTiles);
 // Inkling 2's attention residuals (ttnn.attn_res) D2M takes: one token, one
 // query row and up to 8 sources over one such wide row; the number of chunks.
 std::optional<int64_t> attnResChunks(Operation *op);
@@ -160,6 +172,10 @@ void fuseSFPUChains(func::FuncOp kernel);
 // zeroed before they are packed (later ops read padded tile rows; DST holds
 // leftovers there).
 void zeroPaddedOutputRows(func::FuncOp kernel);
+// In an FP32-DST kernel, values packed to BF16 CBs and FP32 -> BF16 casts
+// rounded to nearest even in DST first (the packer rounds ties away, as
+// TTNN's typecast and the CPU do not).
+void roundBF16Packs(func::FuncOp kernel);
 
 // After D2MToTTNN (lib/Conversion/D2MToTTKernel/ChunkAllReduce.cpp): each
 // program whose compute kernel has a libtt_chunk_allreduce_tile marker sums

@@ -36,6 +36,8 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 
+#include <string>
+
 namespace mlir::tt::d2m_fusion {
 namespace {
 
@@ -111,6 +113,12 @@ FailureOr<Partial> findPartial(func::FuncOp compute,
 }
 
 // An SFPU helper call (libtt_sfpu::<fn>(slots..., rows)) before `at`.
+// A combine helper's name: `fn`, or its maximum variant for a marker of
+// maxima (libtt.max).
+std::string reduceFn(Operation *marker, StringRef fn) {
+  return marker->hasAttr("libtt.max") ? (fn + "_max").str() : fn.str();
+}
+
 void helperCall(OpBuilder &b, Operation *at, StringRef fn, ValueRange slots,
                 int64_t rows) {
   b.setInsertionPoint(at);
@@ -168,7 +176,8 @@ LogicalResult rewriteCompute(func::FuncOp compute,
     at = marker;
   }
   auto combine = [&]() {
-    helperCall(b, marker, "gather_combine", marker.getTileIndex(), rows);
+    helperCall(b, marker, reduceFn(marker, "gather_combine"),
+               marker.getTileIndex(), rows);
     if (at != marker) {
       at->erase();
     }
@@ -223,7 +232,8 @@ LogicalResult rewriteCompute(func::FuncOp compute,
     Value tile = b.create<arith::ConstantIndexOp>(loc, i);
     b.create<ttk::CopyTileInitOp>(loc, recv);
     b.create<ttk::CopyTileOp>(loc, recv, tile, tmpIdx);
-    helperCall(b, at, "add_gather", {marker.getTileIndex(), tmpIdx}, rows);
+    helperCall(b, at, reduceFn(marker, "add_gather"),
+               {marker.getTileIndex(), tmpIdx}, rows);
   }
   return combine();
 }
@@ -403,10 +413,12 @@ LogicalResult rewriteFullCompute(ttk::LibttChunkAllReduceTileOp marker,
           loc, first, b.create<arith::ConstantIndexOp>(loc, i));
       b.create<ttk::CopyTileInitOp>(loc, recv);
       b.create<ttk::CopyTileOp>(loc, recv, tile, tmpIdx);
-      helperCall(b, at, "add_gather", {marker.getTileIndex(), tmpIdx}, 32);
+      helperCall(b, at, reduceFn(marker, "add_gather"),
+                   {marker.getTileIndex(), tmpIdx}, 32);
     }
   }
-  helperCall(b, marker, "gather_fold", marker.getTileIndex(), slot);
+  helperCall(b, marker, reduceFn(marker, "gather_fold"),
+             marker.getTileIndex(), slot);
   if (at != marker) {
     at->erase();
   }
@@ -505,9 +517,11 @@ rewriteUnrolledFull(func::FuncOp compute,
     for (int64_t i = 1; i < g; ++i) {
       b.create<ttk::CopyTileOp>(
           loc, inbox, b.create<arith::ConstantIndexOp>(loc, i), tmpIdx);
-      helperCall(b, copies.front(), "add_gather", {acc, tmpIdx}, 32);
+      helperCall(b, copies.front(), reduceFn(markers.front(), "add_gather"),
+                 {acc, tmpIdx}, 32);
     }
-    helperCall(b, copies.front(), "gather_fold", acc, 1);
+    helperCall(b, copies.front(), reduceFn(markers.front(), "gather_fold"),
+               acc, 1);
     b.create<ttk::CBPopFrontOp>(loc, inbox, gPages);
     b.create<ttk::CBReserveBackOp>(loc, red, one);
     b.create<ttk::PackReconfigDataFormatOp>(loc, red);
@@ -569,10 +583,12 @@ rewriteUnrolledFull(func::FuncOp compute,
         b.create<ttk::CopyTileOp>(
             loc, recv, b.create<arith::ConstantIndexOp>(loc, *page * g + i),
             tmpIdx);
-        helperCall(b, at, "add_gather", {marker.getTileIndex(), tmpIdx}, 32);
+        helperCall(b, at, reduceFn(marker, "add_gather"),
+                   {marker.getTileIndex(), tmpIdx}, 32);
       }
     }
-    helperCall(b, marker, "gather_fold", marker.getTileIndex(), slot);
+    helperCall(b, marker, reduceFn(marker, "gather_fold"),
+             marker.getTileIndex(), slot);
     if (at != marker.getOperation()) {
       at->erase();
     }
@@ -765,12 +781,9 @@ LogicalResult insertChunkAllReduce(ModuleOp module) {
         nextIndex = std::max<uint32_t>(nextIndex, f.getBufferIndex() + 1);
       }
     }
-    // Gather slots: the partial's rows rounded up to a power of two columns,
-    // 32 / slot cores per gather row (libtt_gather_slot).
-    int64_t slot = 1;
-    while (slot < rows) {
-      slot *= 2;
-    }
+    // Gather slots: a whole row per core (libtt_gather_slot: the same
+    // summation order at every batch size).
+    const int64_t slot = 32;
     const int64_t perRow = 32 / slot;
     const int64_t recvTiles = ((k + perRow - 1) / perRow + 31) / 32;
     const bool keepDst = computeFunc->hasAttr("libtt.dst_full_sync");

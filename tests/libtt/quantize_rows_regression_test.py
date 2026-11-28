@@ -130,10 +130,9 @@ def test_fp8_linear_small_m(tmp_path, tokens, k, n, scale_shape):
 @pytest.mark.parametrize(
     "rows,width,dtype",
     [
-        # Qwen3.8-27B's hidden size and its MLP down projection's input on
-        # four chips; every row stride; e5m2.
+        # Qwen3.8-27B's and Qwen3-4B's hidden sizes; every row stride; e5m2.
         (1, 5120, jnp.float8_e4m3fn),
-        (4, 4352, jnp.float8_e4m3fn),
+        (4, 2560, jnp.float8_e4m3fn),
         (13, 2048, jnp.float8_e4m3fn),
         (32, 1024, jnp.float8_e4m3fn),
         (1, 5120, jnp.float8_e5m2),
@@ -141,8 +140,9 @@ def test_fp8_linear_small_m(tmp_path, tokens, k, n, scale_shape):
 )
 def test_quantize_rows_of_a_decode_norm(trace, rows, width, dtype, tmp_path):
     """The quantization of a decode norm's output runs in the norm's program
-    (rms_norm_residual), which still returns the norm, and equals the
-    separate programs bit for bit."""
+    (D2M compiles the residual add, the norm and the quantization together),
+    which still returns the norm, and equals the separate programs bit for
+    bit."""
     eps = 1e-6
 
     def norm(x, r, w):
@@ -173,5 +173,7 @@ def test_quantize_rows_of_a_decode_norm(trace, rows, width, dtype, tmp_path):
         np.testing.assert_array_equal(np.asarray(scale), np.asarray(want_scale))
         np.testing.assert_array_equal(codes(q), codes(want_q))
     irs = [path.read_text() for path in (tmp_path / "irs").glob("ttnn_*.mlir")]
-    assert irs and any("ttnn.rms_norm_residual" in ir for ir in irs), "the add and the norm were not fused"
+    assert irs and any(
+        '"ttnn.generic"' in ir and '"ttnn.rms_norm"' not in ir and '"ttnn.add"' not in ir for ir in irs
+    ), "the add and the norm were not fused"
     assert not any("ttnn.quantize_rows" in ir for ir in irs), "the quantization ran as its own program"

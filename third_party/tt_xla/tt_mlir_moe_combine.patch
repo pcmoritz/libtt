@@ -71,7 +71,7 @@ diff --git a/include/ttmlir/Target/TTNN/operations/normalization.fbs b/include/t
 diff --git a/include/ttmlir/Target/TTNN/program.fbs b/include/ttmlir/Target/TTNN/program.fbs
 --- a/include/ttmlir/Target/TTNN/program.fbs
 +++ b/include/ttmlir/Target/TTNN/program.fbs
-@@ -158,6 +158,7 @@ union OpType {
+@@ -157,6 +157,7 @@ union OpType {
    RMSNormGatedOp,
    AttnResOp,
    L2ClipOp,
@@ -104,7 +104,7 @@ diff --git a/lib/Conversion/TTIRToTTNN/TTIRToTTNN.cpp b/lib/Conversion/TTIRToTTN
  class WindowBiasOpConversionPattern
      : public OpConversionPattern<ttir::WindowBiasOp> {
  public:
-@@ -4442,6 +4457,7 @@ void populateTTIRToTTNNPatterns(MLIRContext *ctx, RewritePatternSet &patterns,
+@@ -4420,6 +4435,7 @@ void populateTTIRToTTNNPatterns(MLIRContext *ctx, RewritePatternSet &patterns,
             RMSNormGatedOpConversionPattern,
             AttnResOpConversionPattern,
             L2ClipOpConversionPattern,
@@ -134,7 +134,7 @@ diff --git a/lib/Target/TTNN/TTNNToFlatbuffer.cpp b/lib/Target/TTNN/TTNNToFlatbu
  ::flatbuffers::Offset<::tt::target::ttnn::WindowBiasOp>
  createOp(FlatbufferObjectCache &cache, WindowBiasOp op) {
    auto tensor = [&](Value value) {
-@@ -5882,6 +5894,10 @@ emitTTNNOperation(FlatbufferObjectCache &cache, Operation *op,
+@@ -5856,6 +5868,10 @@ emitTTNNOperation(FlatbufferObjectCache &cache, Operation *op,
      return createOperation(cache, createOp(cache, rmsNormGatedOp), debugString,
                             locInfo);
    }
@@ -155,8 +155,8 @@ diff --git a/runtime/lib/ttnn/program_executor.cpp b/runtime/lib/ttnn/program_ex
 +#include "operations/normalization/moe_combine.h"
  #include "operations/normalization/window_bias.h"
  #include "operations/normalization/rms_norm_gated.h"
- #include "operations/normalization/rms_norm_residual.h"
-@@ -543,6 +544,10 @@ void ProgramExecutor::runOperation(const ::tt::target::ttnn::Operation *op) {
+ #include "operations/normalization/rms_norm_pre_all_gather.h"
+@@ -542,6 +543,10 @@ void ProgramExecutor::runOperation(const ::tt::target::ttnn::Operation *op) {
    case ::tt::target::ttnn::OpType::MoeRouteOp: {
      return operations::moe_route::run(op->type_as_MoeRouteOp(), getContext());
    }

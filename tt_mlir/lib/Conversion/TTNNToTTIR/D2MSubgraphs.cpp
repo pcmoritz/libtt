@@ -228,17 +228,19 @@ public:
     mlir::Value var =
         rw.create<ttir::AddOp>(loc, rowType, mean, scalar(eps, rank));
     mlir::Value rstd = rw.create<ttir::RsqrtOp>(loc, rowType, var);
-    // The last multiply narrows as TTNN->TTIR's FP32-then-narrow binaries do:
-    // FP32 with the result's encoding, then a typecast D2M folds into the pack.
+    // The last multiply in FP32, then narrowed: rounded to nearest even in
+    // DST (d2m_fusion::roundBF16Packs), so a later op of the subgraph (a
+    // float8 quantization) reads the BF16 norm as TTNN's program returns it.
     auto finish = [&](mlir::Value a, mlir::Value b) {
       if (outType.getElementType().isF32()) {
         rw.replaceOpWithNewOp<ttir::MultiplyOp>(op, outType, a, b);
         return;
       }
-      auto wide = mlir::RankedTensorType::get(outType.getShape(), f32,
-                                              outType.getEncoding());
+      auto wide = retype(outType, outType.getShape(), f32);
       mlir::Value product = rw.create<ttir::MultiplyOp>(loc, wide, a, b);
-      rw.replaceOpWithNewOp<ttir::TypecastOp>(op, outType, product);
+      // (Conservative: a later widening must not fold the rounding away.)
+      rw.replaceOpWithNewOp<ttir::TypecastOp>(op, outType, product,
+                                              /*conservative_folding=*/true);
     };
     if (!adaptor.getWeight()) {
       finish(x, rstd);
@@ -264,6 +266,66 @@ public:
     } else {
       finish(normed, w);
     }
+    return mlir::success();
+  }
+};
+
+// Per-row float8 quantization (ttnn.quantize_rows) of a decode norm's rows
+// inside its D2M subgraph, as the TTNN program computes it bit for bit:
+// scale = max(amax(|x|) / fp8_max, min_scale) (an exact FP32 divide; a NaN
+// maximum stays NaN), codes = float8(x / scale) (the exact divide and
+// conversion, libtt_sfpu::div and fp32_to_fp8). Split over cores with the
+// norm (splitWideRows: the maximum exchanged, the scale from chunk 0).
+class TTNNQuantizeRowsDecompositionPattern
+    : public mlir::OpConversionPattern<mlir::tt::ttnn::QuantizeRowsOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+public:
+  mlir::LogicalResult
+  matchAndRewrite(mlir::tt::ttnn::QuantizeRowsOp op, OpAdaptor adaptor,
+                  mlir::ConversionPatternRewriter &rw) const override {
+    namespace ttir = mlir::tt::ttir;
+    mlir::Location loc = op.getLoc();
+    auto codesType = mlir::cast<mlir::RankedTensorType>(
+        getTypeConverter()->convertType(op.getOutput().getType()));
+    auto scaleType = mlir::cast<mlir::RankedTensorType>(
+        getTypeConverter()->convertType(op.getScale().getType()));
+    mlir::Type f32 = rw.getF32Type();
+    mlir::Value x = adaptor.getInput();
+    auto inT = mlir::cast<mlir::RankedTensorType>(x.getType());
+    if (!inT.getElementType().isF32()) {
+      x = rw.create<ttir::TypecastOp>(
+          loc, retypeTensor(inT, inT.getShape(), f32), x,
+          /*conservative_folding=*/true);
+    }
+    auto xt = mlir::cast<mlir::RankedTensorType>(x.getType());
+    const int64_t rank = xt.getRank();
+    llvm::SmallVector<int64_t> rowShape(xt.getShape());
+    rowShape.back() = 1;
+    auto rowType = retypeTensor(xt, rowShape, f32);
+    auto scalar = [&](float value) -> mlir::Value {
+      return rw.create<ttir::FullOp>(
+          loc,
+          mlir::RankedTensorType::get(llvm::SmallVector<int64_t>(rank, 1), f32),
+          llvm::SmallVector<int32_t>(rank, 1), rw.getF32FloatAttr(value));
+    };
+    const bool e5m2 = op.getFloat8Type() == mlir::tt::ttcore::DataType::Float8E5M2;
+    mlir::Value magnitude = rw.create<ttir::AbsOp>(loc, xt, x);
+    mlir::Value amax = rw.create<ttir::MaxOp>(
+        loc, rowType, magnitude, /*keep_dim=*/true,
+        rw.getI32ArrayAttr({static_cast<int32_t>(rank - 1)}));
+    mlir::Value scale = rw.create<ttir::DivOp>(
+        loc, rowType, amax, scalar(e5m2 ? 57344.0f : 448.0f));
+    scale = rw.create<ttir::MaximumOp>(
+        loc, rowType, scale, scalar(op.getMinScale().convertToFloat()));
+    mlir::Value quotient = rw.create<ttir::DivOp>(loc, xt, x, scale);
+    mlir::Value codes = rw.create<ttir::TypecastOp>(loc, codesType, quotient);
+    if (scaleType.getShape() != rowType.getShape()) {
+      scale = rw.create<ttir::ReshapeOp>(
+          loc, scaleType, scale,
+          rw.getI32ArrayAttr(llvm::to_vector_of<int32_t>(scaleType.getShape())));
+    }
+    rw.replaceOp(op, mlir::ValueRange{codes, scale});
     return mlir::success();
   }
 };
@@ -498,7 +560,8 @@ void populateD2MSubgraphPatterns(MLIRContext *ctx, RewritePatternSet &patterns,
                TTNNToTTIRConcatPattern, TTNNToTTIRRepeatPattern,
                TTNNNormDecompositionPattern<mlir::tt::ttnn::RMSNormOp>,
                TTNNNormDecompositionPattern<mlir::tt::ttnn::RMSNormGatedOp>,
-               TTNNAttnResDecompositionPattern>(typeConverter, ctx);
+               TTNNAttnResDecompositionPattern,
+               TTNNQuantizeRowsDecompositionPattern>(typeConverter, ctx);
 }
 
 // Head-major form for per-head row ops in decode.
@@ -791,7 +854,8 @@ static bool splitWideRows(func::FuncOp func) {
         visit(t);
       }
     }
-    if (mlir::isa<ttir::SumOp, ttir::MeanOp, ttir::MatmulOp>(op)) {
+    if (mlir::isa<ttir::SumOp, ttir::MeanOp, ttir::MaxOp, ttir::MatmulOp>(
+            op)) {
       exchanges = true;
     }
   }
@@ -801,9 +865,12 @@ static bool splitWideRows(func::FuncOp func) {
   const int64_t tiles = W / 32;
   int64_t k = 0;
   if (exchanges) {
-    if (auto chunks = wideNormChunks(
-            func.getOperation(),
-            RankedTensorType::get({T, W}, Float32Type::get(func.getContext())))) {
+    // (A narrow residual norm the norms-only mode took: a tile a core.)
+    auto rows =
+        RankedTensorType::get({T, W}, Float32Type::get(func.getContext()));
+    if (auto chunks = func->hasAttr("libtt.split_rows")
+                          ? rowChunks(func.getOperation(), rows, 9)
+                          : wideNormChunks(func.getOperation(), rows)) {
       k = *chunks;
     }
   } else {
@@ -1113,7 +1180,7 @@ static bool splitWideRows(func::FuncOp func) {
       vals[concat.getResult()] = x;
       continue;
     }
-    if (mlir::isa<ttir::SumOp, ttir::MeanOp>(op)) {
+    if (mlir::isa<ttir::SumOp, ttir::MeanOp, ttir::MaxOp>(op)) {
       std::optional<Val> in = lookup(op.getOperand(0));
       auto dims = op.getAttrOfType<ArrayAttr>("dim_arg");
       auto keep = op.getAttrOfType<BoolAttr>("keep_dim");
@@ -1130,13 +1197,24 @@ static bool splitWideRows(func::FuncOp func) {
       auto rowType = withShape(resultType, {shape[0], shape[1], 1});
       Value r;
       if (inType.getShape().back() == W) {
-        // The chunk's sum, summed over the chunks (a mean divides by W).
-        Value s = record(b.create<ttir::SumOp>(loc, rowType, in->v,
-                                               /*keep_dim=*/true,
-                                               b.getI32ArrayAttr({2})))
-                      ->getResult(0);
-        r = record(b.create<ttir::ChunkAllReduceOp>(loc, rowType, s))
-                ->getResult(0);
+        // The chunk's sum, summed over the chunks (a mean divides by W); a
+        // maximum the same way (libtt.max: of non-negative values, the
+        // exchange's empty slots being zero).
+        const bool max = mlir::isa<ttir::MaxOp>(op);
+        Operation *partial =
+            max ? b.create<ttir::MaxOp>(loc, rowType, in->v, /*keep_dim=*/true,
+                                        b.getI32ArrayAttr({2}))
+                      .getOperation()
+                : b.create<ttir::SumOp>(loc, rowType, in->v, /*keep_dim=*/true,
+                                        b.getI32ArrayAttr({2}))
+                      .getOperation();
+        Value s = record(partial)->getResult(0);
+        Operation *exchange =
+            record(b.create<ttir::ChunkAllReduceOp>(loc, rowType, s));
+        if (max) {
+          exchange->setAttr("libtt.max", b.getUnitAttr());
+        }
+        r = exchange->getResult(0);
         if (mlir::isa<ttir::MeanOp>(op)) {
           auto f32 = RankedTensorType::get({1, 1, 1}, b.getF32Type());
           Value inv =
@@ -1338,6 +1416,8 @@ static bool splitWideRows(func::FuncOp func) {
   auto ret = mlir::cast<func::ReturnOp>(body.getTerminator());
   b.setInsertionPoint(ret);
   SmallVector<Value> results;
+  SmallVector<int64_t> widened;
+  SmallVector<Type> resultTypes(func.getResultTypes());
   for (auto [i, v] : llvm::enumerate(ret.getOperands())) {
     auto it = vals.find(v);
     auto to = mlir::cast<RankedTensorType>(func.getResultTypes()[i]);
@@ -1345,6 +1425,30 @@ static bool splitWideRows(func::FuncOp func) {
                      ? ArrayRef<int64_t>{}
                      : mlir::cast<RankedTensorType>(it->second.v.getType())
                            .getShape();
+    // A row value (a column every core computed: a quantization's scale)
+    // returns chunk 0's.
+    const bool rowValue = it != vals.end() && it->second.kind == Kind::Every &&
+                          it->second.segments.empty() && shape[0] == k &&
+                          shape[2] == 1 && formOf(to)->cols == 1 &&
+                          formOf(to)->batch == 1 && to.getRank() >= 2;
+    if (rowValue) {
+      // Returned as wide as the rows ([T, W], every column the row's value:
+      // the kernel's outputs share one indexing map); finishD2MSubgraphs
+      // widens the dispatch's result to match and slices column 0 back (a
+      // view of the first tile).
+      auto vt = mlir::cast<RankedTensorType>(it->second.v.getType());
+      Value wide = record(b.create<ttir::BroadcastOp>(
+                              ret.getLoc(), withShape(vt, {k, shape[1], c}),
+                              it->second.v,
+                              b.getDenseI64ArrayAttr({1, 1, c})))
+                       ->getResult(0);
+      SmallVector<int64_t> wideShape(to.getShape());
+      wideShape.back() = W;
+      to = withShape(to, wideShape);
+      widened.push_back(static_cast<int64_t>(i));
+      it = vals.insert_or_assign(v, Val{wide, Kind::Every, {}}).first;
+      shape = mlir::cast<RankedTensorType>(wide.getType()).getShape();
+    }
     if (it == vals.end() || it->second.kind == Kind::Packed ||
         !it->second.segments.empty() || shape[2] != c || shape[0] != k ||
         formOf(to)->batch != 1) {
@@ -1369,8 +1473,13 @@ static bool splitWideRows(func::FuncOp func) {
                 ->getResult(0);
     }
     results.push_back(out);
+    resultTypes[i] = to;
   }
   ret->setOperands(results);
+  if (!widened.empty()) {
+    func.setType(FunctionType::get(ctx, func.getArgumentTypes(), resultTypes));
+    func->setAttr("libtt.widened_results", b.getDenseI64ArrayAttr(widened));
+  }
   for (Operation *op : llvm::reverse(originals)) {
     if (!kept.contains(op)) {
       op->erase();
@@ -1648,15 +1757,81 @@ scalarConstant(ModuleOp moduleOp, Value v) {
   if (!ret || ret.getNumOperands() != 1) {
     return std::nullopt;
   }
-  auto full = ret.getOperand(0).getDefiningOp<ttnn::FullOp>();
-  if (!full) {
+  // (Through one-element reshapes of floats: ttnn.ones [1] -> [1, 1], a
+  // zero-centered norm's 1. Integer fills behind reshapes stay inputs: inlined,
+  // the bisection searches' bounds gave wrong results.)
+  Value value = ret.getOperand(0);
+  while (auto reshape = value.getDefiningOp<ttnn::ReshapeOp>()) {
+    if (!isa<FloatType>(reshape.getType().getElementType())) {
+      break;
+    }
+    value = reshape.getInput();
+  }
+  auto type = cast<RankedTensorType>(ret.getOperand(0).getType());
+  if (type.getNumElements() != 1 ||
+      cast<RankedTensorType>(value.getType()).getNumElements() != 1) {
     return std::nullopt;
   }
-  auto type = cast<RankedTensorType>(full.getResult().getType());
-  if (type.getNumElements() != 1) {
+  if (auto full = value.getDefiningOp<ttnn::FullOp>()) {
+    return std::make_pair(type, full.getFillValueAttr());
+  }
+  Type element = type.getElementType();
+  if (!isa<FloatType>(element)) {
     return std::nullopt;
   }
-  return std::make_pair(type, full.getFillValueAttr());
+  if (value.getDefiningOp<ttnn::OnesOp>()) {
+    return std::make_pair(type, Attribute(FloatAttr::get(element, 1.0)));
+  }
+  if (value.getDefiningOp<ttnn::ZerosOp>()) {
+    return std::make_pair(type, Attribute(FloatAttr::get(element, 0.0)));
+  }
+  return std::nullopt;
+}
+
+// The dispatches of a subgraph splitWideRows widened results of
+// (libtt.widened_results: a row value returned as wide as the rows): their
+// output buffers and results widened, each old use reading column 0: a slice
+// of the first tile marked libtt.dead_input (nothing else reads the widened
+// buffer), which the runtime makes a view of it.
+static void widenDispatches(ModuleOp moduleOp, func::FuncOp func) {
+  auto widened = func->getAttrOfType<DenseI64ArrayAttr>("libtt.widened_results");
+  if (!widened) {
+    return;
+  }
+  OpBuilder b(func.getContext());
+  moduleOp.walk([&](ttnn::D2MSubgraphOp dispatch) {
+    if (dispatch.getD2MMainFunc() != func) {
+      return;
+    }
+    for (int64_t i : widened.asArrayRef()) {
+      Value result = dispatch.getResult(i);
+      auto narrow = mlir::cast<RankedTensorType>(result.getType());
+      auto wide = mlir::cast<RankedTensorType>(func.getResultTypes()[i]);
+      OpOperand &out = dispatch.getOutputsMutable()[i];
+      auto empty = out.get().getDefiningOp<ttnn::EmptyOp>();
+      if (!empty) {
+        continue;
+      }
+      b.setInsertionPoint(empty);
+      auto wideEmpty = mlir::cast<ttnn::EmptyOp>(b.clone(*empty));
+      wideEmpty.getResult().setType(wide);
+      wideEmpty.setShapeAttr(ttnn::ShapeAttr::get(b.getContext(), wide.getShape()));
+      out.set(wideEmpty.getResult());
+      if (empty->use_empty()) {
+        empty->erase();
+      }
+      result.setType(wide);
+      b.setInsertionPointAfter(dispatch);
+      const int64_t rank = narrow.getRank();
+      auto slice = b.create<ttnn::SliceStaticOp>(
+          dispatch.getLoc(), narrow, result,
+          b.getI32ArrayAttr(SmallVector<int32_t>(rank, 0)),
+          b.getI32ArrayAttr(llvm::to_vector_of<int32_t>(narrow.getShape())),
+          b.getI32ArrayAttr(SmallVector<int32_t>(rank, 1)));
+      slice->setAttr("libtt.dead_input", b.getUnitAttr());
+      result.replaceAllUsesExcept(slice.getResult(), slice);
+    }
+  });
 }
 
 static void inlineScalarConstants(ModuleOp moduleOp) {
@@ -1698,6 +1873,7 @@ LogicalResult finishD2MSubgraphs(ModuleOp module,
   // Head-major / group-major per-head subgraphs.
   for (func::FuncOp f : d2mSubgraphs) {
     if (rewriteHeadMajorSubgraph(f) || splitWideRows(f)) {
+      widenDispatches(module, f);
       continue;
     }
     // D2M's general reshape views are wrong across tiles: a head reshape the

@@ -28,8 +28,8 @@ diff --git a/include/ttmlir/Dialect/TTIR/IR/TTIROps.td b/include/ttmlir/Dialect/
 +  let results = (outs AnyRankedTensor:$output);
 +}
 +
- def TTIR_RMSNormResidualOp : TTIR_NamedOp<"rms_norm_residual"> {
-   let summary = "RMS normalization of a residual sum that also returns the sum";
+ def TTIR_RMSNormOp : TTIR_NamedOp<"rms_norm", [AttrSizedOperandSegments]> {
+   let summary = "RMS normalization operation";
    let description = [{
 diff --git a/include/ttmlir/Dialect/TTNN/IR/TTNNOps.td b/include/ttmlir/Dialect/TTNN/IR/TTNNOps.td
 --- a/include/ttmlir/Dialect/TTNN/IR/TTNNOps.td
@@ -53,9 +53,9 @@ diff --git a/include/ttmlir/Dialect/TTNN/IR/TTNNOps.td b/include/ttmlir/Dialect/
 +  let results = (outs AnyRankedTensor:$output);
 +}
 +
- def TTNN_RMSNormResidualOp : TTNN_Op<"rms_norm_residual", [OpModelExempt]> {
-   let summary = "RMS normalization of a residual sum that also returns the sum";
-   let description = [{
+ def TTNN_RMSNormOp : TTNN_Op<"rms_norm", [AttrSizedOperandSegments, TTNN_ComputeKernelConfigOpInterface]> {
+     let summary = "RMS normalization op.";
+     let description = [{
 diff --git a/include/ttmlir/Target/TTNN/operations/normalization.fbs b/include/ttmlir/Target/TTNN/operations/normalization.fbs
 --- a/include/ttmlir/Target/TTNN/operations/normalization.fbs
 +++ b/include/ttmlir/Target/TTNN/operations/normalization.fbs
@@ -80,9 +80,9 @@ diff --git a/include/ttmlir/Target/TTNN/operations/normalization.fbs b/include/t
 diff --git a/include/ttmlir/Target/TTNN/program.fbs b/include/ttmlir/Target/TTNN/program.fbs
 --- a/include/ttmlir/Target/TTNN/program.fbs
 +++ b/include/ttmlir/Target/TTNN/program.fbs
-@@ -156,6 +156,7 @@ union OpType {
+@@ -155,6 +155,7 @@ union OpType {
+   RMSNormPreAllGatherOp,
    RMSNormOp,
-   RMSNormResidualOp,
    RMSNormGatedOp,
 +  AttnResOp,
    ReshapeOp,
@@ -91,7 +91,7 @@ diff --git a/include/ttmlir/Target/TTNN/program.fbs b/include/ttmlir/Target/TTNN
 diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
 --- a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
 +++ b/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
-@@ -13396,6 +13396,10 @@ void populateStableHLOControlFlowToTTIRPatterns(
+@@ -13417,6 +13417,10 @@ void populateStableHLOControlFlowToTTIRPatterns(
      TypeConverter &typeConverter);
  
  // tt.fused_moe_ep, in libtt's tt_mlir/lib/Conversion/StableHLOToTTIR/FusedMoeEp.cpp.
@@ -102,7 +102,7 @@ diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Co
  void populateFusedMoeEpToTTIRPatterns(MLIRContext *context,
                                        RewritePatternSet &patterns,
                                        TypeConverter &typeConverter);
-@@ -13442,6 +13446,7 @@ void populateStableHLOToTTIRPatterns(MLIRContext *ctx,
+@@ -13463,6 +13467,7 @@ void populateStableHLOToTTIRPatterns(MLIRContext *ctx,
    addSparseMatmulOpConversionPattern(ctx, patterns, typeConverter);
    addMoeComputeOpConversionPattern(ctx, patterns, typeConverter);
    populateFusedMoeEpToTTIRPatterns(ctx, patterns, typeConverter);
@@ -134,12 +134,12 @@ diff --git a/lib/Conversion/TTIRToTTNN/TTIRToTTNN.cpp b/lib/Conversion/TTIRToTTN
 +  }
 +};
 +
- class RMSNormResidualOpConversionPattern
-     : public OpConversionPattern<ttir::RMSNormResidualOp> {
+ class AdamWOpConversionPattern : public OpConversionPattern<ttir::AdamWOp> {
  public:
-@@ -4366,6 +4383,7 @@ void populateTTIRToTTNNPatterns(MLIRContext *ctx, RewritePatternSet &patterns,
+   using OpConversionPattern<ttir::AdamWOp>::OpConversionPattern;
+@@ -4344,6 +4361,7 @@ void populateTTIRToTTNNPatterns(MLIRContext *ctx, RewritePatternSet &patterns,
+            AdamWOpConversionPattern,
             RMSNormOpConversionPattern,
-            RMSNormResidualOpConversionPattern,
             RMSNormGatedOpConversionPattern,
 +           AttnResOpConversionPattern,
             DistributedRMSNormOpConversionPattern,
@@ -175,10 +175,10 @@ diff --git a/lib/Target/TTNN/TTNNToFlatbuffer.cpp b/lib/Target/TTNN/TTNNToFlatbu
 +                                  std::nullopt));
 +}
 +
- ::flatbuffers::Offset<::tt::target::ttnn::RMSNormResidualOp>
- createOp(FlatbufferObjectCache &cache, RMSNormResidualOp op) {
-   auto tensor = [&](Value value) {
-@@ -5794,6 +5817,10 @@ emitTTNNOperation(FlatbufferObjectCache &cache, Operation *op,
+ ::flatbuffers::Offset<::tt::target::ttnn::DistributedRMSNormOp>
+ createOp(FlatbufferObjectCache &cache, DistributedRMSNormOp op) {
+   auto input = cache.at<::tt::target::ttnn::TensorRef>(
+@@ -5771,6 +5794,10 @@ emitTTNNOperation(FlatbufferObjectCache &cache, Operation *op,
      return createOperation(cache, createOp(cache, rmsNormGatedOp), debugString,
                             locInfo);
    }
@@ -186,9 +186,9 @@ diff --git a/lib/Target/TTNN/TTNNToFlatbuffer.cpp b/lib/Target/TTNN/TTNNToFlatbu
 +    return createOperation(cache, createOp(cache, attnResOp), debugString,
 +                           locInfo);
 +  }
-   if (auto rmsNormResidualOp = dyn_cast<RMSNormResidualOp>(op)) {
-     return createOperation(cache, createOp(cache, rmsNormResidualOp),
-                            debugString, locInfo);
+   if (auto distributedRMSNormOp = dyn_cast<DistributedRMSNormOp>(op);
+       distributedRMSNormOp) {
+     return createOperation(cache, createOp(cache, distributedRMSNormOp),
 diff --git a/runtime/lib/ttnn/program_executor.cpp b/runtime/lib/ttnn/program_executor.cpp
 --- a/runtime/lib/ttnn/program_executor.cpp
 +++ b/runtime/lib/ttnn/program_executor.cpp
@@ -198,15 +198,15 @@ diff --git a/runtime/lib/ttnn/program_executor.cpp b/runtime/lib/ttnn/program_ex
  #include "operations/normalization/rms_norm.h"
 +#include "operations/normalization/attn_res.h"
  #include "operations/normalization/rms_norm_gated.h"
- #include "operations/normalization/rms_norm_residual.h"
  #include "operations/normalization/rms_norm_pre_all_gather.h"
-@@ -536,6 +537,9 @@ void ProgramExecutor::runOperation(const ::tt::target::ttnn::Operation *op) {
+ #include "operations/normalization/softmax.h"
+@@ -535,6 +536,9 @@ void ProgramExecutor::runOperation(const ::tt::target::ttnn::Operation *op) {
      return operations::rms_norm_gated::run(op->type_as_RMSNormGatedOp(),
                                             getContext());
    }
 +  case ::tt::target::ttnn::OpType::AttnResOp: {
 +    return operations::attn_res::run(op->type_as_AttnResOp(), getContext());
 +  }
-   case ::tt::target::ttnn::OpType::RMSNormResidualOp: {
-     return operations::rms_norm_residual::run(op->type_as_RMSNormResidualOp(),
-                                               getContext());
+   case ::tt::target::ttnn::OpType::RMSNormPreAllGatherOp: {
+     return operations::rms_norm_pre_all_gather::run(
+         op->type_as_RMSNormPreAllGatherOp(), getContext());

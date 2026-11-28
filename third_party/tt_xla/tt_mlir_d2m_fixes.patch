@@ -996,6 +996,51 @@ diff --git a/lib/Conversion/D2MToTTKernel/D2MToTTKernel.cpp b/lib/Conversion/D2M
      rewriter.setInsertionPoint(insertionPoint->getBlock(), insertionPoint);
  
      // Get the tile index from the input operand.
+@@ -2775,7 +3045,19 @@ public:
+       auto srcEndpoint =
+           buildNocEndpoint(rewriter, loc, adaptor.getSrc(), op.getSrcIndices(),
+                            chipDesc, op.getSrcMemorySpace());
+-      createNocAsyncRead(rewriter, loc, srcEndpoint, dstL1Addr, size, nocId);
++      if (!emitRowTransfers(
++              rewriter, loc, op, op.getSrcMemRefType().getElementType(),
++              op.getSizeBytes(), [&](Value offset, Value pieceSize) {
++                NocEndpoint piece = srcEndpoint;
++                piece.address = rewriter.create<arith::AddIOp>(
++                    loc, srcEndpoint.address, offset);
++                createNocAsyncRead(
++                    rewriter, loc, piece,
++                    rewriter.create<arith::AddIOp>(loc, dstL1Addr, offset),
++                    pieceSize, nocId);
++              })) {
++        createNocAsyncRead(rewriter, loc, srcEndpoint, dstL1Addr, size, nocId);
++      }
+     }
+ 
+     rewriter.replaceOpWithNewOp<d2m::NullTxOp>(op, op.getResult().getType());
+@@ -2944,8 +3226,21 @@ public:
+                                           chipDesc, op.getDstMemorySpace());
+       auto size =
+           intConstant<int32_t>(rewriter, op->getLoc(), op.getSizeBytes());
+-      createNocAsyncWrite(rewriter, op.getLoc(), srcL1Addr, dstEndpoint, size,
+-                          nocId);
++      if (!emitRowTransfers(
++              rewriter, op.getLoc(), op, op.getSrcMemRefType().getElementType(),
++              op.getSizeBytes(), [&](Value offset, Value pieceSize) {
++                NocEndpoint piece = dstEndpoint;
++                piece.address = rewriter.create<arith::AddIOp>(
++                    op.getLoc(), dstEndpoint.address, offset);
++                createNocAsyncWrite(
++                    rewriter, op.getLoc(),
++                    rewriter.create<arith::AddIOp>(op.getLoc(), srcL1Addr,
++                                                   offset),
++                    piece, pieceSize, nocId);
++              })) {
++        createNocAsyncWrite(rewriter, op.getLoc(), srcL1Addr, dstEndpoint, size,
++                            nocId);
++      }
+     }
+ 
+     rewriter.replaceOpWithNewOp<d2m::NullTxOp>(op, op.getResult().getType());
 diff --git a/lib/Conversion/D2MToTTNN/D2MToTTNN.cpp b/lib/Conversion/D2MToTTNN/D2MToTTNN.cpp
 --- a/lib/Conversion/D2MToTTNN/D2MToTTNN.cpp
 +++ b/lib/Conversion/D2MToTTNN/D2MToTTNN.cpp
@@ -3317,38 +3362,47 @@ diff --git a/lib/Dialect/TTNN/Pipelines/TTNNPipelines.cpp b/lib/Dialect/TTNN/Pip
  #include "mlir/Pass/PassManager.h"
  #include "mlir/Transforms/Passes.h"
  
-@@ -519,13 +521,9 @@ void createTTIRToTTNNCommonPipeline(
+@@ -518,14 +520,15 @@ void createTTIRToTTNNCommonPipeline(
+     setConfigOptions.dstFullSyncEn = options.computeCfgDstFullSyncEn.getValue();
      devicePm.addPass(createTTNNSetComputeKernelConfig(setConfigOptions));
  
-     if (options.enableCreateD2MSubgraphs) {
+-    if (options.enableCreateD2MSubgraphs) {
 -      if (!options.optimizerPassEnabled) {
 -        llvm::errs()
 -            << "WARNING: D2M subgraph creation pass only supported with "
 -               "Optimizer "
 -               "enabled. Automatically enabling Optimizer as a dependency.\n";
--      }
--      options.optimizerPassEnabled = true;
++    // libtt: decode norms through D2M even with D2M fusion off.
++    const bool d2mNorms = !options.enableCreateD2MSubgraphs;
++    if (options.enableCreateD2MSubgraphs || d2mNorms) {
 +      // D2M can lower the default TTNN layouts as well as optimized ones.
 +      // Preserve the caller's optimization level: enabling global layout
 +      // propagation here also changes unrelated TTNN operations.
++      if (d2mNorms) {
++        devicePm.addPass(std::make_unique<MarkD2MWideNormsOnly>());
+       }
+-      options.optimizerPassEnabled = true;
        devicePm.addPass(tt::ttnn::createTTNNCreateD2MSubgraphs());
      }
  
-@@ -550,11 +548,8 @@ void createTTIRToTTNNCommonPipeline(
+@@ -549,12 +552,10 @@ void createTTIRToTTNNCommonPipeline(
+     // and the pass falls back to TILE_WIDTH for c_in_block.
      devicePm.addPass(mlir::tt::ttnn::createTTNNPrepareConv3dWeights());
  
-     if (options.enableCreateD2MSubgraphs) {
+-    if (options.enableCreateD2MSubgraphs) {
 -      TTNNPipelineD2MPassOptions d2mOptions;
 -      d2mOptions.enableElementwiseFusion = options.enableD2MElementwiseFusion;
 -      createTTNNPipelineD2MPass(devicePm, d2mOptions);
 -      devicePm.addPass(createTTNNCollaspeD2M());
 -      devicePm.addPass(createCanonicalizerPass());
++    if (options.enableCreateD2MSubgraphs || d2mNorms) {
++      // (A wide norm splits into one row-merged kernel: fusion on.)
 +      devicePm.addPass(std::make_unique<RunD2MStageIfSubgraphs>(
-+          options.enableD2MElementwiseFusion));
++          options.enableD2MElementwiseFusion || d2mNorms));
      }
  
      // We need to re-run const-eval to pick up const prepare conv2d weight ops
-@@ -799,7 +794,10 @@ void createTTNNPipelineD2MPass(OpPassManager &pm,
+@@ -799,7 +800,10 @@ void createTTNNPipelineD2MPass(OpPassManager &pm,
    ttmetalOptions.enableElementwiseFusion = options.enableElementwiseFusion;
    ttmetal::createD2MFrontendPipeline(pm, ttmetalOptions);
    ttmetal::createD2MBackendPipeline(pm, ttmetalOptions);
@@ -3677,7 +3731,7 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialec
        outputTypes.push_back(tensorType);
  
        auto shapeAttr =
-@@ -272,14 +374,19 @@ private:
+@@ -272,7 +374,12 @@ private:
        return firstOp->emitError("Could not find parent module");
      }
  
@@ -3690,14 +3744,6 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialec
 +    }
      OpBuilder::InsertionGuard guard(rewriter);
      rewriter.setInsertionPointToEnd(parentModule.getBody());
- 
-     // Create private function at module scope.
-     auto funcOp = func::FuncOp::create(loc, funcName, funcType);
-     funcOp.setPrivate();
--    symbolTable.insert(funcOp);
-+    symbolTable->insert(funcOp);
-     Block *funcBlock = funcOp.addEntryBlock();
-     rewriter.setInsertionPointToStart(funcBlock);
  
 @@ -289,7 +396,28 @@ private:
      mapping.map(inputs.getArrayRef(), funcOp.getArguments());

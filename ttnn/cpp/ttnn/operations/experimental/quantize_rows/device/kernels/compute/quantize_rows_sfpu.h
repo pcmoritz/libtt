@@ -1,8 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 libtt authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Per-row float8 quantization on the SFPU in FP32 DST, shared by
-// quantize_rows and rms_norm_residual's float8 output.
+// Per-row float8 quantization on the SFPU in FP32 DST (quantize_rows).
 //
 // Row maxima: band g (rows 4g .. 4g + 3) of a tile holds rows
 // (4g .. 4g + 3) % stride, stride 4, 8, 16 or 32, so band q = g % (stride / 4)

@@ -154,9 +154,101 @@ inline void bcast_col0() {
   }
   _llk_math_eltwise_sfpu_done_();
 }
+// x rounded to the nearest BF16, ties to even, as an FP32 value (its low 16
+// bits zero): packing it to BF16 keeps it (the packer rounds ties away).
+sfpi_inline sfpi::vUInt rne_bf16_bits(sfpi::vUInt bits) {
+  bits = bits + (((bits >> 16) & 1) + 0x7fff);
+  return bits & 0xffff0000;
+}
+sfpi_inline sfpi::vFloat rne_bf16(sfpi::vFloat x) {
+  return sfpi::as<sfpi::vFloat>(rne_bf16_bits(sfpi::as<sfpi::vUInt>(x)));
+}
+// The rows < rows of DST tile t divided by the FP32 bits `divisor` (div).
+sfpi_inline void div_scalar(uint32_t t, uint32_t divisor, uint32_t rows) {
+  llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>();
+  _llk_math_eltwise_sfpu_start_(0);
+  const sfpi::vFloat d = bits(divisor);
+#pragma GCC unroll 32
+  for (uint32_t i = 0; i < 32; ++i) {
+    if (!vec_has_rows(i, rows)) {
+      continue;
+    }
+    sfpi::vFloat x = sfpi::dst_reg[t * 32 + i];
+    sfpi::dst_reg[t * 32 + i] = div(x, d);
+  }
+  _llk_math_eltwise_sfpu_done_();
+}
+// The rows < rows of DST tile t rounded so (rne_bf16, on the raw bits:
+// float loads flush denormals), before a pack to a BF16 CB.
+sfpi_inline void round_bf16(uint32_t t, uint32_t rows) {
+  llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>();
+  _llk_math_eltwise_sfpu_start_(0);
+#pragma GCC unroll 32
+  for (uint32_t i = 0; i < 32; ++i) {
+    if (!vec_has_rows(i, rows)) {
+      continue;
+    }
+    sfpi::vInt v = sfpi::dst_reg[t * 32 + i];
+    sfpi::dst_reg[t * 32 + i] =
+        sfpi::as<sfpi::vInt>(rne_bf16_bits(sfpi::as<sfpi::vUInt>(v)));
+  }
+  _llk_math_eltwise_sfpu_done_();
+}
+// x as a float8 code (the low byte of the result's bits), rounded to
+// nearest even with subnormals kept, past the largest finite value NaN
+// (e4m3fn) or infinity (e5m2): tt-metal's exact typecast
+// (calculate_fp32_to_fp8, float8_sfpu.h) on one vector.
+template <int M, int BIAS, bool HAS_INF>
+sfpi_inline sfpi::vFloat fp32_to_fp8(sfpi::vFloat x) {
+  const sfpi::vUInt bits = sfpi::as<sfpi::vUInt>(x);
+  sfpi::vInt magnitude = sfpi::as<sfpi::vInt>(bits & 0x7fffffff);
+  v_if(magnitude > 0x7f800000) { magnitude = 0x7f800000; }
+  v_endif;
+  sfpi::vInt shift = (151 - BIAS - M) - sfpi::shft(magnitude, -23);
+  v_if(shift > 31) { shift = 31; }
+  v_endif;
+  const sfpi::vInt significand = (magnitude & 0x7fffff) | 0x800000;
+  const sfpi::vInt subnormal = sfpi::shft(
+      significand + (sfpi::shft(sfpi::vInt(1), shift - 1) - 1) +
+          (sfpi::shft(significand, 0 - shift) & 1),
+      0 - shift);
+  constexpr int dropped = 23 - M;
+  sfpi::vInt code =
+      sfpi::shft(magnitude + (sfpi::shft(magnitude, -dropped) & 1) +
+                     ((1 << (dropped - 1)) - 1),
+                 -dropped) -
+      ((127 - BIAS) << M);
+  v_if(magnitude < ((128 - BIAS) << 23)) { code = subnormal; }
+  v_endif;
+  constexpr int top = HAS_INF ? 0x7f & ~((1 << M) - 1) : 0x7f;
+  v_if(code > top) { code = top; }
+  v_endif;
+  if constexpr (HAS_INF) {
+    v_if(sfpi::as<sfpi::vInt>(bits & 0x7fffffff) > 0x7f800000) { code = 0x7f; }
+    v_endif;
+  }
+  return sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vUInt>(code) |
+                                (sfpi::shft(bits, -24) & 0x80));
+}
+// The rows < rows of DST tile t as float8 codes (fp32_to_fp8), in place.
+template <int M, int BIAS, bool HAS_INF>
+sfpi_inline void to_fp8(uint32_t t, uint32_t rows) {
+  llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>();
+  _llk_math_eltwise_sfpu_start_(0);
+#pragma GCC unroll 32
+  for (uint32_t i = 0; i < 32; ++i) {
+    if (!vec_has_rows(i, rows)) {
+      continue;
+    }
+    sfpi::vInt v = sfpi::dst_reg[t * 32 + i];
+    sfpi::dst_reg[t * 32 + i] = sfpi::as<sfpi::vInt>(
+        fp32_to_fp8<M, BIAS, HAS_INF>(sfpi::as<sfpi::vFloat>(v)));
+  }
+  _llk_math_eltwise_sfpu_done_();
+}
 // Rows [from, 32) of DST tile t set to zero (raw bits): a kernel of fewer
-// tile rows (libtt.tile_rows) leaves them as DST held them, and an output's
-// padding rows are read by later ops (NaN there hung Inkling 2's decode).
+// tile rows (libtt.tile_rows) leaves them as DST held them, and an output
+// written as whole tiles carries them to later ops.
 template <uint32_t t, uint32_t from>
 inline void zero_rows() {
   llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>();
@@ -469,23 +561,39 @@ inline void row_to_column(uint32_t idst) {
 }
 // The chunk all-reduce's gather tiles: each core's partial row t in column
 // t of its slot, gather_slot(rows) columns (libtt_gather_slot), 32 / slot
-// slots per row.
-constexpr uint32_t gather_slot(uint32_t rows) {
-  uint32_t w = 1;
-  while (w < rows) {
-    w *= 2;
+// slots per row. One slot a row for any rows: the cores' partials add in the
+// same order at every batch size (rows rounded to a power of two packed 32 /
+// slot cores a row, and a token's norm changed bits with the batch).
+constexpr uint32_t gather_slot(uint32_t) { return 32; }
+// a + b, or (MAX) the larger of non-negative a and b by their bits (the
+// order of non-negative floats, NaN above infinity: a NaN maximum stays NaN):
+// the chunk all-reduces' combines of sums and of maxima (libtt.max).
+template <bool MAX>
+sfpi_inline sfpi::vFloat combine(sfpi::vFloat a, sfpi::vFloat b) {
+  if constexpr (MAX) {
+    sfpi::vInt ia = sfpi::as<sfpi::vInt>(a);
+    sfpi::vInt ib = sfpi::as<sfpi::vInt>(b);
+    v_if(ib > ia) { ia = ib; }
+    v_endif;
+    return sfpi::as<sfpi::vFloat>(ia);
+  } else {
+    return a + b;
   }
-  return w;
 }
 // dst += src (gather tiles).
-sfpi_inline void add_gather(uint32_t dst, uint32_t src, uint32_t rows) {
+template <bool MAX>
+sfpi_inline void add_gather_t(uint32_t dst, uint32_t src, uint32_t rows) {
   llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>();
   _llk_math_eltwise_sfpu_start_(0);
 #pragma GCC unroll 32
   for (uint32_t i = 0; i < 32; ++i) {
+    // (The gather rows' right halves, columns 16.., only hold rows past 16.)
+    if (rows <= 16 && i / 8 % 2 == 1) {
+      continue;
+    }
     sfpi::vFloat a = sfpi::dst_reg[dst * 32 + i];
     sfpi::vFloat b = sfpi::dst_reg[src * 32 + i];
-    sfpi::dst_reg[dst * 32 + i] = a + b;
+    sfpi::dst_reg[dst * 32 + i] = combine<MAX>(a, b);
   }
   _llk_math_eltwise_sfpu_done_();
 }
@@ -494,9 +602,10 @@ sfpi_inline void add_gather(uint32_t dst, uint32_t src, uint32_t rows) {
 // rows folded, rows of equal index mod slot summed onto rows [0, slot)
 // (vector adds: 16 rows apart = 16 vectors, 8 = 4, 4 = 2); slot 1: each
 // column's sum over all 32 rows, in every row.
-sfpi_inline void gather_fold(uint32_t t, uint32_t slot) {
+template <bool MAX>
+sfpi_inline void gather_fold_t(uint32_t t, uint32_t slot) {
   if (slot == 1) {
-    column_reduce(t, t, false, 32);
+    column_reduce(t, t, MAX, 32);
     return;
   }
   llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>();
@@ -504,7 +613,7 @@ sfpi_inline void gather_fold(uint32_t t, uint32_t slot) {
   auto fold = [&](uint32_t v, uint32_t dv) __attribute__((always_inline)) {
     sfpi::vFloat a = sfpi::dst_reg[t * 32 + v];
     sfpi::vFloat b = sfpi::dst_reg[t * 32 + v + dv];
-    sfpi::dst_reg[t * 32 + v] = a + b;
+    sfpi::dst_reg[t * 32 + v] = combine<MAX>(a, b);
   };
   if (slot <= 16) {
 #pragma GCC unroll 16
@@ -535,12 +644,15 @@ sfpi_inline void gather_fold(uint32_t t, uint32_t slot) {
 // within a face folded (lane rotations), the band's four rows summed
 // (subvectors, a transpose); then row_to_column's spreading on the rows
 // that exist.
-sfpi_inline void gather_combine(uint32_t t, uint32_t rows) {
+template <bool MAX>
+sfpi_inline void gather_combine_t(uint32_t t, uint32_t rows) {
   llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>();
   _llk_math_eltwise_sfpu_start_(0);
   const uint32_t slot = gather_slot(rows);
+  // (The right column half only with rows past 16: rows < 16 add the same
+  // way whatever the rows.)
 #pragma GCC unroll 2
-  for (uint32_t h = 0; h < (slot > 16 ? 2u : 1u); ++h) {
+  for (uint32_t h = 0; h < (slot > 16 && rows > 16 ? 2u : 1u); ++h) {
 #pragma GCC unroll 2
     for (uint32_t p = 0; p < 2; ++p) {
       sfpi::vFloat acc = sfpi::dst_reg[t * 32 + h * 8 + p];
@@ -549,7 +661,7 @@ sfpi_inline void gather_combine(uint32_t t, uint32_t rows) {
         // Faces h, h + 2 (and with slots <= 16 columns h + 1, h + 3).
         const uint32_t face = slot > 16 ? 2 * (k / 4) + h : k / 4;
         sfpi::vFloat x = sfpi::dst_reg[t * 32 + face * 8 + 2 * (k % 4) + p];
-        acc += x;
+        acc = combine<MAX>(acc, x);
       }
       // Slots of `slot` columns, slot / 2 lanes apart within a subvector.
 #pragma GCC unroll 3
@@ -560,20 +672,21 @@ sfpi_inline void gather_combine(uint32_t t, uint32_t rows) {
           for (uint32_t r = 0; r < step / 2; ++r) {
             moved = rotate8f(moved);
           }
-          acc = acc + moved;
+          acc = combine<MAX>(acc, moved);
         }
       }
       sfpi::vFloat a0 = acc, a1 = acc, a2 = acc, a3 = acc, a4 = acc,
                    a5 = acc, a6 = acc, a7 = acc;
       sfpi::subvec_transp(a0, a1, a2, a3, a4, a5, a6, a7);
-      sfpi::dst_reg[t * 32 + h * 8 + p] = (a0 + a1) + (a2 + a3);
+      sfpi::dst_reg[t * 32 + h * 8 + p] =
+          combine<MAX>(combine<MAX>(a0, a1), combine<MAX>(a2, a3));
     }
   }
   if (slot == 1) {
     // One column per core: the odd columns too.
     sfpi::vFloat e = sfpi::dst_reg[t * 32];
     sfpi::vFloat o = sfpi::dst_reg[t * 32 + 1];
-    sfpi::dst_reg[t * 32] = e + o;
+    sfpi::dst_reg[t * 32] = combine<MAX>(e, o);
   }
   sfpi::vInt id = sfpi::vConstTileId;
   sfpi::vInt sub = sfpi::as<sfpi::vInt>(sfpi::as<sfpi::vUInt>(id) >> 4) & 3;
@@ -598,6 +711,24 @@ sfpi_inline void gather_combine(uint32_t t, uint32_t rows) {
     }
   }
   _llk_math_eltwise_sfpu_done_();
+}
+sfpi_inline void add_gather(uint32_t dst, uint32_t src, uint32_t rows) {
+  add_gather_t<false>(dst, src, rows);
+}
+sfpi_inline void add_gather_max(uint32_t dst, uint32_t src, uint32_t rows) {
+  add_gather_t<true>(dst, src, rows);
+}
+sfpi_inline void gather_fold(uint32_t t, uint32_t slot) {
+  gather_fold_t<false>(t, slot);
+}
+sfpi_inline void gather_fold_max(uint32_t t, uint32_t slot) {
+  gather_fold_t<true>(t, slot);
+}
+sfpi_inline void gather_combine(uint32_t t, uint32_t rows) {
+  gather_combine_t<false>(t, rows);
+}
+sfpi_inline void gather_combine_max(uint32_t t, uint32_t rows) {
+  gather_combine_t<true>(t, rows);
 }
 // sfpu_reduce<SUM, Float32, REDUCE_ROW> on rows < rows (<= 16): each row's
 // sum over its 32 columns in column 0 (the even columns of face 0 hold it).
@@ -694,10 +825,13 @@ static const char *const kLibttDataMovement = R"libtt(
 inline uint32_t libtt_gather_row_offset(uint32_t g) {
   return (g / 32) * 4096 + (g % 32 / 16) * 2048 + (g % 16) * 64;
 }
-// Columns per core in a gather row: the partial's rows rounded up to a power
-// of two (32 / slot cores share a row). Also libtt_sfpu::gather_slot and
-// insertChunkAllReduce's tile count.
-inline uint32_t libtt_gather_slot(uint32_t rows) {
+// Columns per core in a gather row: a whole row for any rows (batch
+// invariance, libtt_sfpu::gather_slot). Also insertChunkAllReduce's tile
+// count.
+inline uint32_t libtt_gather_slot(uint32_t) { return 32; }
+// The whole-tile exchange's packing (libtt_full_slot): the partial's rows
+// rounded up to a power of two.
+inline uint32_t libtt_pow2_rows(uint32_t rows) {
   uint32_t w = 1;
   while (w < rows) {
     w *= 2;
@@ -912,7 +1046,7 @@ inline void libtt_dm_chunk_allreduce(uint32_t send_cb, uint32_t recv_cb,
                        col / 16 * 1024 + col % 16 * 4;
   const uint32_t rx = worker_logical_col_to_virtual_col[x0];
   const uint32_t ry = worker_logical_row_to_virtual_row[y0];
-  for (uint32_t h = 0; h < (slot > 16 ? 2u : 1u); ++h) {
+  for (uint32_t h = 0; h < (slot > 16 && rows > 16 ? 2u : 1u); ++h) {
     noc_async_write(src + off * 4 + h * 1024,
                     get_noc_addr(rx, ry, dst + h * 1024, noc),
                     (slot > 16 ? 16 : slot) * 4, noc);
@@ -928,7 +1062,7 @@ inline void libtt_dm_chunk_allreduce(uint32_t send_cb, uint32_t recv_cb,
 // the k-th slot; then as libtt_dm_chunk_allreduce. The compute adds a
 // partial tile's g gather tiles and folds their rows (libtt_sfpu::gather_fold).
 inline uint32_t libtt_full_slot(uint32_t rows) {
-  return rows == 1 ? 1 : rows <= 4 ? 4 : libtt_gather_slot(rows);
+  return rows == 1 ? 1 : rows <= 4 ? 4 : libtt_pow2_rows(rows);
 }
 inline void libtt_dm_chunk_allreduce_tiles(uint32_t send_cb, uint32_t recv_cb,
                                            uint32_t sem_id, uint32_t x0,

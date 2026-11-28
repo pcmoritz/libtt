@@ -224,6 +224,19 @@ diff --git a/include/ttmlir/Dialect/TTKernel/IR/TTKernelOps.td b/include/ttmlir/
  def TTKernel_RsqrtTileInitOp : TTKernel_InitOp<"rsqrt_tile_init"> {
      let summary = "Short init function which configures compute unit for execution of rsqrt_tile.";
      let description = [{
+diff --git a/include/ttmlir/Target/TTNN/operations/data_movement.fbs b/include/ttmlir/Target/TTNN/operations/data_movement.fbs
+--- a/include/ttmlir/Target/TTNN/operations/data_movement.fbs
++++ b/include/ttmlir/Target/TTNN/operations/data_movement.fbs
+@@ -134,6 +134,9 @@ table SliceOp {
+   out: tt.target.ttnn.TensorRef;
+   step: [int64];
+   params: SliceOpParams;
++  // libtt: nothing reads the input after this slice and it owns its buffer (a widened D2M dispatch result), so
++  // the result may be a view of it whose padding columns are the input's.
++  dead_input: bool = false;
+ }
+ 
+ table SortOp {
 diff --git a/lib/Conversion/D2MToTTKernel/D2MToTTKernel.cpp b/lib/Conversion/D2MToTTKernel/D2MToTTKernel.cpp
 --- a/lib/Conversion/D2MToTTKernel/D2MToTTKernel.cpp
 +++ b/lib/Conversion/D2MToTTKernel/D2MToTTKernel.cpp
@@ -271,20 +284,23 @@ diff --git a/lib/Conversion/D2MToTTKernel/D2MToTTKernel.cpp b/lib/Conversion/D2M
      } else if constexpr (std::is_same_v<SFPUOp, ttkernel::SeluTileOp>) {
        auto loc = op->getLoc();
        Value scaleParam = floatAttrToI32Bits(rewriter, loc, op.getScaleAttr());
-@@ -1682,7 +1705,11 @@ public:
+@@ -1682,7 +1705,14 @@ public:
          rewriter.create<SFPUOp>(op->getLoc(), adaptor.getInput());
        }
      } else if constexpr (arity == 1) {
 -      rewriter.create<SFPUOp>(op->getLoc(), adaptor.getInput());
 +      auto sfpu = rewriter.create<SFPUOp>(op->getLoc(), adaptor.getInput());
-+      // libtt: a chunk all-reduce of whole tiles (not row sums).
++      // libtt: a chunk all-reduce of whole tiles (not row sums); of maxima.
 +      if (Attribute full = op->getAttr("libtt.full_tile")) {
 +        sfpu->setAttr("libtt.full_tile", full);
++      }
++      if (Attribute max = op->getAttr("libtt.max")) {
++        sfpu->setAttr("libtt.max", max);
 +      }
      } else if constexpr (arity == 2) {
        // Check if rhs is a scalar (float or integer) at runtime
        auto rhsType = adaptor.getRhs().getType();
-@@ -1737,7 +1764,14 @@ public:
+@@ -1737,7 +1767,14 @@ public:
        setInsertionPointAfterOperands(
            rewriter, {adaptor.getLhs(), adaptor.getRhs(), dstIdx},
            /*allowHoisting*/ false);
@@ -300,7 +316,48 @@ diff --git a/lib/Conversion/D2MToTTKernel/D2MToTTKernel.cpp b/lib/Conversion/D2M
                      std::is_same_v<SFPUOp, ttkernel::BitwiseOrBinaryTilesOp> ||
                      std::is_same_v<SFPUOp, ttkernel::BitwiseXorBinaryTilesOp> ||
                      std::is_same_v<SFPUOp, ttkernel::BinaryLeftShiftTileOp> ||
-@@ -4379,6 +4413,11 @@ void populateD2MToTTKernelPatterns(
+@@ -2816,6 +2853,40 @@ static void createNocAsyncWrite(OpBuilder &rewriter, Location loc,
+       loc, srcLocalL1Addr, dst.coreXY, dstBankId, dst.address, size, nocId);
+ }
+ 
++// libtt: a DMA of whole BF16 or FP32 tiles whose rows from `libtt.rows` on
++// are padding (GenericRegionsToFuncs) moves only the rows that exist, as the
++// hand-written row kernels do: per tile, those rows of faces 0 and 1 (and of
++// faces 2 and 3 past 16 rows); a T = 1 row is 1/32 of the bytes. `emit` gets
++// each piece's byte offset in the transfer and its size. False: one transfer.
++static bool emitRowTransfers(OpBuilder &rewriter, Location loc, Operation *op,
++                             Type elementType, size_t sizeBytes,
++                             llvm::function_ref<void(Value, Value)> emit) {
++  auto rows = op->getAttrOfType<IntegerAttr>("libtt.rows");
++  auto tile = mlir::dyn_cast<ttcore::TileType>(elementType);
++  if (!rows || !tile || rows.getInt() < 1 || rows.getInt() >= 32 ||
++      tile.getHeight() != 32 || tile.getWidth() != 32 ||
++      (tile.getDataType() != ttcore::DataType::BFloat16 &&
++       tile.getDataType() != ttcore::DataType::Float32)) {
++    return false;
++  }
++  const int64_t tileBytes = tile.getSizeBytes();
++  if (tileBytes == 0 || sizeBytes % tileBytes != 0) {
++    return false;
++  }
++  const int64_t faceBytes = tileBytes / 4, rowBytes = faceBytes / 16;
++  const int64_t r = rows.getInt();
++  for (int64_t t = 0; t < static_cast<int64_t>(sizeBytes) / tileBytes; ++t) {
++    for (int64_t face = 0; face < 4; ++face) {
++      int64_t n = face < 2 ? std::min<int64_t>(r, 16) : r - 16;
++      if (n > 0) {
++        emit(intConstant<int32_t>(rewriter, loc, t * tileBytes + face * faceBytes),
++             intConstant<int32_t>(rewriter, loc, n * rowBytes));
++      }
++    }
++  }
++  return true;
++}
++
+ static Value loadI32FromNocPacketThroughScratch(
+     OpBuilder &rewriter, Location loc, Value scratchCb, const NocEndpoint &src,
+     Value laneI32, Value transferSizeBytes, Value onePage, Value nocId) {
+@@ -4404,6 +4475,11 @@ void populateD2MToTTKernelPatterns(
                 ttkernel::D2MSFPUOpsRewriter<d2m::TileCeilOp>,
                 ttkernel::D2MSFPUOpsRewriter<d2m::TileClampScalarOp>,
                 ttkernel::D2MSFPUOpsRewriter<d2m::TileSeluOp>,
@@ -323,7 +380,7 @@ diff --git a/lib/Conversion/D2MToTTKernel/D2MToTTKernelPass.cpp b/lib/Conversion
  #include "ttmlir/Dialect/D2M/Utils/CBUtils.h"
  
  #include "ttmlir/Dialect/D2M/Analysis/CBProducerConsumer.h"
-@@ -217,6 +218,76 @@ struct ConvertD2MToTTKernel
+@@ -217,6 +218,79 @@ struct ConvertD2MToTTKernel
        return;
      }
  
@@ -396,6 +453,9 @@ diff --git a/lib/Conversion/D2MToTTKernel/D2MToTTKernelPass.cpp b/lib/Conversion
 +      d2m_fusion::fuseSFPUChains(funcOp);
 +      d2m_fusion::zeroPaddedOutputRows(funcOp);
 +    }
++    if (!funcOp.getBody().empty()) {
++      d2m_fusion::roundBF16Packs(funcOp);
++    }
 +
      // The d2m.thread attr is kept until the end of this pass, when body
      // rewrites have consumed nocIndex.
@@ -424,7 +484,21 @@ diff --git a/lib/Conversion/D2MToTTNN/D2MToTTNN.cpp b/lib/Conversion/D2MToTTNN/D
            /*bfp8_pack_precise*/ false,
            /*math_approx_mode*/ false, kernelCRTArgs, kernelCTArgs);
        break;
-@@ -1184,6 +1184,47 @@ static LogicalResult cleanupAndVerify(ModuleOp moduleOp,
+@@ -469,6 +469,13 @@ createCBDescriptors(Builder &builder, d2m::GenericOp op,
+                "Only TileType supported.");
+     ttcore::DataType dtype =
+         ttcore::elementTypeToDataType(cbMemref.getElementType());
++    // libtt: float8 tiles hold the codes the SFPU made (exact conversion,
++    // d2m_fusion::roundBF16Packs) as bytes, as TTNN's float8 data movement
++    // does: UInt8 CBs, not the packer's own float8 formats.
++    if (dtype == ttcore::DataType::Float8E4M3FN ||
++        dtype == ttcore::DataType::Float8E5M2) {
++      dtype = ttcore::DataType::UInt8;
++    }
+     size_t pageSize = device.getMemrefCBPageSizeBytes(cbMemref);
+     size_t totalSize = device.getMemrefSizeBytes(cbMemref, pageSize, true);
+ 
+@@ -1184,6 +1191,47 @@ static LogicalResult cleanupAndVerify(ModuleOp moduleOp,
  // Entry Point
  // ===----------------------------------------------------------------------===//
  
@@ -472,7 +546,7 @@ diff --git a/lib/Conversion/D2MToTTNN/D2MToTTNN.cpp b/lib/Conversion/D2MToTTNN/D
  LogicalResult runD2MToTTNNConversion(ModuleOp moduleOp,
                                       ttmetal::MathFidelity mathFidelity) {
    DenseMap<Value, Value> valueMapping;
-@@ -1202,6 +1243,7 @@ LogicalResult runD2MToTTNNConversion(ModuleOp moduleOp,
+@@ -1202,6 +1250,7 @@ LogicalResult runD2MToTTNNConversion(ModuleOp moduleOp,
    if (failed(cleanupAndVerify(moduleOp, valueMapping))) {
      return failure();
    }
@@ -511,7 +585,7 @@ diff --git a/lib/Conversion/TTIRToD2M/TTIRToD2M.cpp b/lib/Conversion/TTIRToD2M/T
      } else if constexpr (std::is_same_v<ConcreteOp, ttir::LogicalAndOp>) {
        // LogicalAnd: NEZ(a) * NEZ(b) - both must be non-zero.
        auto nezA =
-@@ -1291,6 +1299,23 @@ private:
+@@ -1291,6 +1299,27 @@ private:
            opAttrs.push_back(rewriter.getNamedAttr("scale", op.getScaleAttr()));
            opAttrs.push_back(rewriter.getNamedAttr("alpha", op.getAlphaAttr()));
          }
@@ -526,6 +600,10 @@ diff --git a/lib/Conversion/TTIRToD2M/TTIRToD2M.cpp b/lib/Conversion/TTIRToD2M/T
 +          if (Attribute full = op->getAttr("libtt.full_tile")) {
 +            opAttrs.push_back(rewriter.getNamedAttr("libtt.full_tile", full));
 +          }
++          // libtt: a maximum over the chunks (of non-negative values).
++          if (Attribute max = op->getAttr("libtt.max")) {
++            opAttrs.push_back(rewriter.getNamedAttr("libtt.max", max));
++          }
 +        }
 +        if constexpr (std::is_same_v<ConcreteOp, ttir::PlaceRowsOp>) {
 +          opAttrs.push_back(rewriter.getNamedAttr("to", op.getToAttr()));
@@ -535,7 +613,7 @@ diff --git a/lib/Conversion/TTIRToD2M/TTIRToD2M.cpp b/lib/Conversion/TTIRToD2M/T
  
          auto linalgGeneric = rewriter.create<mlir::linalg::GenericOp>(
              loc,
-@@ -2141,10 +2166,18 @@ private:
+@@ -2141,10 +2170,18 @@ private:
                                                  getScaleValue(op)));
      }
      bool noCollapse = (inputTensorType.getRank() > 2);
@@ -555,7 +633,7 @@ diff --git a/lib/Conversion/TTIRToD2M/TTIRToD2M.cpp b/lib/Conversion/TTIRToD2M/T
  
      const std::size_t numInputs = inputs.size();
      const std::size_t numOutputs = outputs.size();
-@@ -2213,6 +2246,17 @@ private:
+@@ -2213,6 +2250,17 @@ private:
                  mlir::Value bArg = bbArgs[1];
                  yield = bbBuilder.create<FloatTileOp>(
                      loc, resultType, aArg, bArg, cArg, reduceDimAttr);
@@ -573,7 +651,7 @@ diff --git a/lib/Conversion/TTIRToD2M/TTIRToD2M.cpp b/lib/Conversion/TTIRToD2M/T
                } else {
                  // Integer reductions and FP32 row reductions (sfpuFloatRow).
                  if constexpr (kIntSupported) {
-@@ -2493,6 +2537,11 @@ private:
+@@ -2493,6 +2541,11 @@ private:
        return rewriter.notifyMatchFailure(op,
                                           "expected transpose_a to not be set");
      }
@@ -585,7 +663,7 @@ diff --git a/lib/Conversion/TTIRToD2M/TTIRToD2M.cpp b/lib/Conversion/TTIRToD2M/T
      checkPreconditions(op);
  
      const bool transposeB = op.getTransposeB();
-@@ -2637,6 +2686,86 @@ private:
+@@ -2637,6 +2690,86 @@ private:
      return llvm::success();
    }
  
@@ -672,7 +750,7 @@ diff --git a/lib/Conversion/TTIRToD2M/TTIRToD2M.cpp b/lib/Conversion/TTIRToD2M/T
    static void checkPreconditions(ConcreteOp op) {
      assert(!op.getTransposeA() && "expected transpose_a to not be set");
  
-@@ -4379,8 +4508,26 @@ public:
+@@ -4379,8 +4512,26 @@ public:
      }
  
      TensorManipulationInfo info = LogicalInfoFn(op);
@@ -700,7 +778,7 @@ diff --git a/lib/Conversion/TTIRToD2M/TTIRToD2M.cpp b/lib/Conversion/TTIRToD2M/T
  
      auto origInputs = adaptor.getOperands();
      auto origOutputs =
-@@ -4399,6 +4546,43 @@ public:
+@@ -4399,6 +4550,43 @@ public:
          layout.getDimAlignments());
      auto newOutTy = RankedTensorType::get(outTy.getShape(),
                                            outTy.getElementType(), newLayout);
@@ -744,7 +822,7 @@ diff --git a/lib/Conversion/TTIRToD2M/TTIRToD2M.cpp b/lib/Conversion/TTIRToD2M/T
  
      // Express the data rearrangement as a view. The allocator will later
      // decide whether to insert a CB allocation for any GenericOp that
-@@ -5533,6 +5717,11 @@ void populateTTIRToD2MPatterns(MLIRContext *ctx, RewritePatternSet &patterns,
+@@ -5533,6 +5721,11 @@ void populateTTIRToD2MPatterns(MLIRContext *ctx, RewritePatternSet &patterns,
      D2MNamedElementwiseRewriter<ttir::SignOp,            d2m::TileSignOp>,
      D2MNamedElementwiseRewriter<ttir::SignbitOp,        d2m::TileSignbitOp>,
      D2MNamedElementwiseRewriter<ttir::SeluOp,           d2m::TileSeluOp>,
@@ -756,7 +834,7 @@ diff --git a/lib/Conversion/TTIRToD2M/TTIRToD2M.cpp b/lib/Conversion/TTIRToD2M/T
      D2MNamedElementwiseRewriter<ttir::SiluOp,            d2m::TileSiluOp>,
      D2MNamedElementwiseRewriter<ttir::SoftsignOp,       d2m::TileSoftsignOp>,
      D2MNamedElementwiseRewriter<ttir::SinOp,             d2m::TileSinOp>,
-@@ -5659,6 +5848,7 @@ public:
+@@ -5659,6 +5852,7 @@ public:
    void runOnOperation() override {
      MLIRContext *ctx = &getContext();
      ModuleOp module = getOperation();
@@ -1095,7 +1173,62 @@ diff --git a/lib/Dialect/D2M/Transforms/GenericFusion.cpp b/lib/Dialect/D2M/Tran
 diff --git a/lib/Dialect/D2M/Transforms/GenericRegionsToFuncs.cpp b/lib/Dialect/D2M/Transforms/GenericRegionsToFuncs.cpp
 --- a/lib/Dialect/D2M/Transforms/GenericRegionsToFuncs.cpp
 +++ b/lib/Dialect/D2M/Transforms/GenericRegionsToFuncs.cpp
-@@ -199,6 +199,13 @@ public:
+@@ -129,6 +129,42 @@ static int32_t resolveDmCoreIndex(ThreadAttr thread,
+   return dmCoreIndex;
+ }
+ 
++// libtt: in a generic of a subgraph whose values have at most `rows` rows per
++// tile row (libtt.tile_rows; matmul weights excepted, so not with matmuls),
++// the DRAM DMAs move only those rows (D2MToTTKernel's emitRowTransfers): the
++// padding rows a kernel reads are left as L1 held them. Only where no op
++// mixes rows (column reductions down the rows, transposes); its outputs'
++// padding rows in DRAM are not written.
++static void markRowDMAs(GenericOp generic, IntegerAttr rows) {
++  bool mixes = false;
++  generic->walk([&](Operation *op) {
++    if (mlir::isa<TileMatmulOp, TileMatmulBlockOp, TileTransposeOp>(op)) {
++      mixes = true;
++    }
++    if (auto dim = op->getAttrOfType<ReduceDimAttr>("reduce_dim")) {
++      mixes |= dim.getValue() != ReduceDim::R;
++    }
++  });
++  if (mixes) {
++    return;
++  }
++  generic->setAttr("libtt.row_dma", rows);
++  generic->walk([&](Operation *op) {
++    if (auto read = mlir::dyn_cast<DMAReadOp>(op)) {
++      if (read.isFullyIndexed() && !read.isSrcLocal() &&
++          read.getSrcMemorySpace() == ttcore::MemorySpace::DeviceDRAM) {
++        op->setAttr("libtt.rows", rows);
++      }
++    } else if (auto write = mlir::dyn_cast<DMAWriteOp>(op)) {
++      if (write.isFullyIndexed() && write.isDstRemote() && !write.isMcast() &&
++          write.getStartDevice().empty() &&
++          write.getDstMemorySpace() == ttcore::MemorySpace::DeviceDRAM) {
++        op->setAttr("libtt.rows", rows);
++      }
++    }
++  });
++}
++
+ static void materializeCapturedConstants(func::FuncOp func) {
+   OpBuilder builder(func.getContext());
+   Block &body = func.getBody().front();
+@@ -168,6 +204,11 @@ public:
+     int unique = 0;
+     moduleOp->walk([&](GenericOp generic) {
+       annotateCoreIndexOpsWithPhysicalToVirtualMaps(generic);
++      if (auto parent = generic->getParentOfType<func::FuncOp>()) {
++        if (auto rows = parent->getAttrOfType<IntegerAttr>("libtt.tile_rows")) {
++          markRowDMAs(generic, rows);
++        }
++      }
+       materializeCoreCoordinateOperandsInPhysicalSpace(generic, builder);
+ 
+       SmallVector<Attribute> threads;
+@@ -199,6 +240,17 @@ public:
                                {}));
          func.setPrivate();
          func->setAttr(d2m::ThreadAttr::name, threadAttrWithoutSym);
@@ -1104,6 +1237,10 @@ diff --git a/lib/Dialect/D2M/Transforms/GenericRegionsToFuncs.cpp b/lib/Dialect/
 +        if (auto parent = generic->getParentOfType<func::FuncOp>()) {
 +          if (Attribute rows = parent->getAttr("libtt.tile_rows")) {
 +            func->setAttr("libtt.tile_rows", rows);
++          }
++          // Its DRAM transfers move only those rows (markRowDMAs).
++          if (Attribute rowDma = generic->getAttr("libtt.row_dma")) {
++            func->setAttr("libtt.row_dma", rowDma);
 +          }
 +        }
          if (physicalCBPortMap) {
@@ -1232,11 +1369,26 @@ diff --git a/lib/Dialect/TTNN/Pipelines/TTNNPipelines.cpp b/lib/Dialect/TTNN/Pip
  #include "ttmlir/Dialect/TTCore/IR/TTCoreOps.h"
  #include "ttmlir/Dialect/TTCore/Transforms/Passes.h"
  #include "ttmlir/Dialect/TTCore/Utils/PopulateArgumentTypes.h"
-@@ -37,6 +43,79 @@ std::unique_ptr<Pass> createTTIRPhysicalLayoutsPass();
+@@ -37,6 +43,94 @@ std::unique_ptr<Pass> createTTIRPhysicalLayoutsPass();
  } // namespace mlir::tt::ttir
  
  namespace mlir::tt::ttnn {
 +namespace {
++// libtt: with D2M fusion off, TTNNCreateD2MSubgraphs outlines only decode RMS
++// norms with their residual adds and float8 quantizations
++// (d2m_fusion::keepWideNormGroups); this marks the module so.
++class MarkD2MWideNormsOnly
++    : public PassWrapper<MarkD2MWideNormsOnly, OperationPass<ModuleOp>> {
++public:
++  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(MarkD2MWideNormsOnly)
++  StringRef getArgument() const final { return "ttnn-mark-d2m-wide-norms-only"; }
++  StringRef getName() const final { return "TTNNMarkD2MWideNormsOnly"; }
++  void runOnOperation() final {
++    getOperation()->setAttr("libtt.d2m_wide_norms_only",
++                            UnitAttr::get(&getContext()));
++  }
++};
++
 +// libtt: the D2M stage (subgraph lowering, collapse, cleanup) as a dynamic
 +// pipeline that runs only on modules with D2M subgraphs. Building and
 +// initializing its ~70 passes cost ~6 ms per compile, and most programs of a
@@ -1312,7 +1464,7 @@ diff --git a/lib/Dialect/TTNN/Pipelines/TTNNPipelines.cpp b/lib/Dialect/TTNN/Pip
  //===----------------------------------------------------------------------===//
  // Helper functions which combine multiple passes into logical groupings.
  //===----------------------------------------------------------------------===//
-@@ -792,6 +871,8 @@ void createTTNNPipelineD2MPass(OpPassManager &pm,
+@@ -798,6 +892,8 @@ void createTTNNPipelineD2MPass(OpPassManager &pm,
    ttmetal::D2MPipelineOptions ttmetalOptions;
    ttmetalOptions.ttnnMode = true;
    ttmetalOptions.enableElementwiseFusion = options.enableElementwiseFusion;
@@ -1321,7 +1473,7 @@ diff --git a/lib/Dialect/TTNN/Pipelines/TTNNPipelines.cpp b/lib/Dialect/TTNN/Pip
    ttmetal::createD2MFrontendPipeline(pm, ttmetalOptions);
    ttmetal::createD2MBackendPipeline(pm, ttmetalOptions);
    // libtt: createD2MToTTKernelPipeline split around D2MToTTNN (as the TTNN
-@@ -799,6 +880,11 @@ void createTTNNPipelineD2MPass(OpPassManager &pm,
+@@ -805,6 +901,11 @@ void createTTNNPipelineD2MPass(OpPassManager &pm,
    // programs and the TTKernel ops.
    ttmetal::createD2MToTTKernelPreEmitCPipeline(pm, ttmetalOptions);
    ttmetal::createD2MToTTNNPipeline(pm, ttmetalOptions);
@@ -1374,7 +1526,7 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialec
  #include "ttmlir/Dialect/TTCore/IR/TTCoreOpsTypes.h"
  #include "ttmlir/Dialect/TTCore/IR/Utils.h"
  #include "ttmlir/Dialect/TTNN/IR/TTNNOps.h"
-@@ -67,14 +68,265 @@ public:
+@@ -67,14 +68,278 @@ public:
      if (!op) {
        return false;
      }
@@ -1393,6 +1545,15 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialec
 +          !d2m_fusion::canExpandTTNNActivations(activations)) {
 +        return false;
 +      }
++    }
++    // libtt: the float8 quantization of a decode norm's rows (its BF16
++    // input, at most 32 rows of whole tiles), split with the norm
++    // (TTNNQuantizeRowsDecompositionPattern).
++    if (auto quantize = dyn_cast<QuantizeRowsOp>(op)) {
++      auto in = quantize.getInput().getType();
++      return in.getRank() == 2 && in.getDimSize(0) <= 32 &&
++             in.getDimSize(1) % 32 == 0 &&
++             (in.getElementType().isBF16() || in.getElementType().isF32());
 +    }
 +    // libtt: ops D2M takes only split over cores with their group
 +    // (d2m_fusion::isSplitRowOp: low-rank decode matmuls, whose weights are
@@ -1449,11 +1610,22 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialec
 +    }
 +    // Narrow integer and FP16 kernels require different raw CB formats and
 +    // conversion semantics; keep them on the TTNN path.
++    // libtt: float8 results of casts from FP32 (exact conversion in DST to
++    // UInt8 CBs, d2m_fusion::roundBF16Packs).
++    auto float8Cast = [&](Value v) {
++      return isa<TypecastOp>(op) && v == op->getResult(0) &&
++             isa<Float8E4M3FNType, Float8E5M2Type>(
++                 cast<RankedTensorType>(v.getType()).getElementType()) &&
++             cast<RankedTensorType>(op->getOperand(0).getType())
++                 .getElementType()
++                 .isF32();
++    };
 +    for (Value value :
 +         llvm::concat<Value>(op->getOperands(), op->getResults())) {
 +      if (auto type = dyn_cast<RankedTensorType>(value.getType())) {
 +        Type element = type.getElementType();
-+        if (!element.isF32() && !element.isBF16() && !element.isInteger(32)) {
++        if (!element.isF32() && !element.isBF16() && !element.isInteger(32) &&
++            !float8Cast(value)) {
 +          return false;
 +        }
 +        if (auto integer = dyn_cast<IntegerType>(element);
@@ -1516,15 +1688,8 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialec
 +        return false;
 +      }
 +    }
-+    if (isa<TypecastOp, ToTensorSpecOp>(op)) {
-+      auto input = cast<RankedTensorType>(op->getOperand(0).getType());
-+      auto output = cast<RankedTensorType>(op->getResult(0).getType());
-+      // Explicit narrowing uses TTNN's raw UInt16 pack path to preserve
-+      // rounding and signed zero. D2M currently packs ordinary BF16 CBs.
-+      if (input.getElementType().isF32() && output.getElementType().isBF16()) {
-+        return false;
-+      }
-+    }
++    // libtt: explicit FP32 -> BF16 narrowing rounds to nearest even in DST
++    // (d2m_fusion::roundBF16Packs) as TTNN's typecast does; signed zero kept.
 +    // libtt: with FP32 operands the op runs on the SFPU in FP32 DST
 +    // and only the pack narrows to BF16 (no FPU destination reuse).
 +    auto fp32Operands = [](Operation *o) {
@@ -1646,7 +1811,7 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialec
      // Eltwise binary ops.
      if (mlir::isa<AddOp, DivideOp, MultiplyOp, SubtractOp, EqualOp, NotEqualOp,
                    GreaterEqualOp, LessEqualOp, LessThanOp, GreaterThanOp,
-@@ -84,7 +336,7 @@ public:
+@@ -84,7 +349,7 @@ public:
        return true;
      }
  
@@ -1655,7 +1820,7 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialec
        return true;
      }
  
-@@ -139,7 +391,10 @@ private:
+@@ -139,7 +404,10 @@ private:
        }
        FusionGroup group = buildFusionGroup(exitOp);
  
@@ -1667,11 +1832,19 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialec
          for (Operation *op : group) {
            visitedOps.insert(op);
          }
-@@ -256,12 +511,15 @@ public:
+@@ -256,12 +524,26 @@ public:
  
    void runOnOperation() final {
      ModuleOp moduleOp = getOperation();
-+    d2m_fusion::prepareForOutlining(moduleOp);
++    // libtt: only wide norms with their residual adds (MarkD2MWideNormsOnly,
++    // D2M fusion off).
++    const bool normsOnly = moduleOp->hasAttr("libtt.d2m_wide_norms_only");
++    moduleOp->removeAttr("libtt.d2m_wide_norms_only");
++    if (normsOnly) {
++      d2m_fusion::prepareNormsForOutlining(moduleOp);
++    } else {
++      d2m_fusion::prepareForOutlining(moduleOp);
++    }
  
      ElementwiseFusionAnalysis analysis(moduleOp);
 -    auto fusionGroups = analysis.getFusionGroups();
@@ -1681,10 +1854,28 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialec
        return;
      }
 +    d2m_fusion::fixHeadGroups(fusionGroups);
++    if (normsOnly) {
++      d2m_fusion::keepWideNormGroups(fusionGroups);
++    }
  
      IRRewriter rewriter(&getContext());
      for (unsigned groupIdx = 0; groupIdx < fusionGroups.size(); ++groupIdx) {
-@@ -417,6 +675,25 @@ private:
+@@ -386,7 +668,13 @@ private:
+     // Create private function at module scope.
+     auto funcOp = func::FuncOp::create(loc, funcName, funcType);
+     funcOp.setPrivate();
+-    symbolTable.insert(funcOp);
++    // libtt: a narrow residual norm to split over cores (isolateWideNorms).
++    if (llvm::any_of(fusionGroup, [](Operation *op) {
++          return op->hasAttr("libtt.split_rows");
++        })) {
++      funcOp->setAttr("libtt.split_rows", rewriter.getUnitAttr());
++    }
++    symbolTable->insert(funcOp);
+     Block *funcBlock = funcOp.addEntryBlock();
+     rewriter.setInsertionPointToStart(funcBlock);
+ 
+@@ -417,6 +705,25 @@ private:
            r.setShapeAttr(rewriter.getI32ArrayAttr(
                llvm::to_vector_of<int32_t>(r.getResult().getType().getShape())));
          }
@@ -1710,7 +1901,7 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialec
        }
      }
      llvm::SmallVector<Value> returnValues;
-@@ -461,3 +738,11 @@ private:
+@@ -461,3 +768,11 @@ private:
  } // namespace
  
  } // namespace mlir::tt::ttnn
@@ -1826,3 +2017,88 @@ diff --git a/lib/Target/TTKernel/TTKernelToCpp.cpp b/lib/Target/TTKernel/TTKerne
  }
  
  LogicalResult translateTopLevelKernelToCpp(ModuleOp moduleOp,
+diff --git a/lib/Target/TTNN/TTNNToFlatbuffer.cpp b/lib/Target/TTNN/TTNNToFlatbuffer.cpp
+--- a/lib/Target/TTNN/TTNNToFlatbuffer.cpp
++++ b/lib/Target/TTNN/TTNNToFlatbuffer.cpp
+@@ -3544,8 +3544,9 @@ createSliceOp(FlatbufferObjectCache &cache, SliceOp op) {
+   auto step =
+       mlir::tt::toFlatbuffer<mlir::IntegerAttr, int64_t>(cache, op.getStep());
+ 
+-  return ::tt::target::ttnn::CreateSliceOp(*cache.fbb, type, in, out, step,
+-                                           paramsType, params);
++  return ::tt::target::ttnn::CreateSliceOp(
++      *cache.fbb, type, in, out, step, paramsType, params,
++      op->hasAttr("libtt.dead_input"));
+ }
+ 
+ ::flatbuffers::Offset<::tt::target::ttnn::SortOp>
+diff --git a/runtime/lib/ttnn/operations/data_movement/slice.cpp b/runtime/lib/ttnn/operations/data_movement/slice.cpp
+--- a/runtime/lib/ttnn/operations/data_movement/slice.cpp
++++ b/runtime/lib/ttnn/operations/data_movement/slice.cpp
+@@ -9,9 +9,51 @@
+ 
+ #include "ttmlir/Target/TTNN/program_generated.h"
+ #include "ttnn/operations/data_movement/slice/slice.hpp"
++#include "ttnn/operations/experimental/reshape/view.hpp"
+ #include <cstdint>
+ 
+ namespace tt::runtime::ttnn::operations::data_movement {
++// libtt: ttnn::slice makes a view of a prefix of the last dim of a one-tile-row
++// interleaved TILE tensor only when it ends on a tile boundary: past a partial
++// last tile, the view's padding columns are the input's data, and ops fill
++// padding in place (fill_pad before reductions and after reshapes). When
++// nothing reads the input again (dead_input), that is harmless: a view.
++static std::optional<::ttnn::Tensor>
++deadInputPrefixView(const ::ttnn::Tensor &in,
++                    const ::ttsl::SmallVector<int32_t> &begins,
++                    const ::ttsl::SmallVector<int32_t> &ends,
++                    const ::ttsl::SmallVector<int32_t> &step,
++                    const std::optional<::ttnn::MemoryConfig> &memoryConfig) {
++  const auto &logical = in.logical_shape();
++  const auto &padded = in.padded_shape();
++  const size_t rank = logical.rank();
++  if (rank == 0 || in.layout() != ::ttnn::Layout::TILE ||
++      in.storage_type() != ::ttnn::StorageType::DEVICE ||
++      in.memory_config().is_sharded() ||
++      (memoryConfig && *memoryConfig != in.memory_config()) ||
++      begins.size() != rank || ends.size() != rank || step.size() != rank) {
++    return std::nullopt;
++  }
++  const auto tile = in.tensor_spec().tile().get_tile_shape();
++  const int32_t end = ends[rank - 1];
++  if (end <= 0 || end >= static_cast<int32_t>(logical[-1]) ||
++      padded.volume() / padded[-1] != tile[0]) {
++    return std::nullopt;
++  }
++  for (size_t i = 0; i < rank; ++i) {
++    if (begins[i] != 0 || step[i] != 1 ||
++        (i + 1 < rank && ends[i] != static_cast<int32_t>(logical[i]))) {
++      return std::nullopt;
++    }
++  }
++  ::ttsl::SmallVector<uint32_t> viewLogical(logical.cbegin(), logical.cend());
++  ::ttsl::SmallVector<uint32_t> viewPadded(padded.cbegin(), padded.cend());
++  viewLogical.back() = end;
++  viewPadded.back() = (end + tile[1] - 1) / tile[1] * tile[1];
++  return ::ttnn::experimental::view(in, ::ttnn::Shape(viewLogical),
++                                    ::ttnn::Shape(viewPadded));
++}
++
+ static void runSliceStaticOp(const ::tt::target::ttnn::SliceOp *op,
+                              ProgramTensorPool &tensorPool) {
+   const ::ttnn::Tensor &in = tensorPool.getTTNNTensorAndValidate(op->in());
+@@ -32,8 +74,13 @@ static void runSliceStaticOp(const ::tt::target::ttnn::SliceOp *op,
+       ::tt::runtime::ttnn::utils::createMemoryConfigIfNeeded(
+           ::tt::runtime::ttnn::utils::getTensorRefMemoryConfig(op->out()));
+ 
++  std::optional<::ttnn::Tensor> view;
++  if (op->dead_input()) {
++    view = deadInputPrefixView(in, begins, ends, step, memoryConfig);
++  }
+   ::ttnn::Tensor out =
+-      ::ttnn::slice(in, beginsSpan, endsSpan, stepSpan, memoryConfig);
++      view ? *view
++           : ::ttnn::slice(in, beginsSpan, endsSpan, stepSpan, memoryConfig);
+ 
+   tensorPool.insertTTNNTensorAndValidate(op->out(), out);
+ }

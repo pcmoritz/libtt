@@ -1,4 +1,4 @@
-"""Check the fused residual add and RMSNorm of a decode step."""
+"""Check the residual add and RMSNorm of a decode step, compiled together by D2M."""
 
 import jax
 import jax.numpy as jnp
@@ -76,10 +76,17 @@ def test_rms_norm_residual(trace, rows, width, weight_dtype, tmp_path):
         )
 
     # A numerical pass alone could also come from the separate add and norm.
-    assert any(
-        "ttnn.rms_norm_residual" in path.read_text()
-        for path in (tmp_path / "irs").glob("ttnn*.mlir")
-    ), "the add and the norm were not fused"
+    assert _fused([path.read_text() for path in (tmp_path / "irs").glob("ttnn*.mlir")]), (
+        "the add and the norm were not fused"
+    )
+
+
+def _fused(irs, add=True):
+    """D2M compiled the norm (and, with `add`, the residual add) into one
+    program: a ttnn.generic and no TTNN norm (or add) left."""
+    return any(
+        '"ttnn.generic"' in ir and '"ttnn.rms_norm"' not in ir and not (add and '"ttnn.add"' in ir) for ir in irs
+    )
 
 
 def _assert_same_bits(actual, expected):
@@ -121,7 +128,7 @@ def test_rms_norm_residual_with_an_earlier_consumer_of_the_sum(tmp_path):
     )
     np.testing.assert_allclose(np.asarray(n).astype(np.float32), expected_norm, atol=1e-2, rtol=1e-2)
     irs = [path.read_text() for path in (tmp_path / "irs").glob("ttnn*.mlir")]
-    assert irs and any("ttnn.rms_norm_residual" in ir for ir in irs), "the add and the norm were not fused"
+    assert irs and _fused(irs), "the add and the norm were not fused"
 
 
 def test_rms_norm_residual_leaves_wide_rows_unfused(tmp_path):
@@ -143,7 +150,7 @@ def test_rms_norm_residual_leaves_wide_rows_unfused(tmp_path):
     irs = [path.read_text() for path in (tmp_path / "irs").glob("ttnn*.mlir")]
     assert irs, "no IR was exported"
     assert any("ttnn.rms_norm" in ir for ir in irs), "no norm in the IR"
-    assert not any("ttnn.rms_norm_residual" in ir for ir in irs), "a row too wide for L1 was fused"
+    assert not _fused(irs, add=False), "a row too wide for L1 was fused"
 
 
 def test_rms_norm_residual_with_the_weight_cast_after_the_add(tmp_path):
@@ -170,7 +177,7 @@ def test_rms_norm_residual_with_the_weight_cast_after_the_add(tmp_path):
     _assert_same_bits(h, expected_sum)
     np.testing.assert_allclose(np.asarray(n).astype(np.float32), expected_norm, atol=1e-2, rtol=1e-2)
     irs = [path.read_text() for path in (tmp_path / "irs").glob("ttnn*.mlir")]
-    assert irs and any("ttnn.rms_norm_residual" in ir for ir in irs), "the add and the norm were not fused"
+    assert irs and _fused(irs), "the add and the norm were not fused"
 
 
 @pytest.mark.parametrize("rows", [1, 4])
@@ -199,7 +206,7 @@ def test_rms_norm_residual_of_an_fp32_residual_add(rows, tmp_path):
     _assert_same_bits(h, expected_sum)
     np.testing.assert_allclose(np.asarray(n).astype(np.float32), expected_norm, atol=2e-2, rtol=1e-2)
     irs = [path.read_text() for path in (tmp_path / "irs").glob("ttnn*.mlir")]
-    assert irs and any("ttnn.rms_norm_residual" in ir for ir in irs), "the add and the norm were not fused"
+    assert irs and _fused(irs), "the add and the norm were not fused"
 
 
 @pytest.mark.parametrize("rows", [1, 4])
@@ -238,6 +245,6 @@ def test_rms_norm_residual_with_a_zero_centered_weight(rows, tmp_path):
     expected_norm, _ = _reference(x, r, (w.astype(np.float32) + 1).astype(np.float32))
     np.testing.assert_allclose(np.asarray(n).astype(np.float32), expected_norm, atol=2e-2, rtol=1e-2)
     irs = [path.read_text() for path in (folded_path / "irs").glob("ttnn*.mlir")]
-    assert irs and any(
-        "ttnn.rms_norm_residual" in ir and "weight_offset = 1.000000e+00" in ir for ir in irs
-    ), "the weight's offset was not folded into the fused norm"
+    # (The weight's offset, here an argument's, is a TTNN add; a parameter's
+    # runs in const-eval.)
+    assert irs and _fused(irs, add=False), "the add and the norm were not fused"

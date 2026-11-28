@@ -1,7 +1,7 @@
 diff --git a/include/ttmlir/Dialect/TTIR/IR/TTIROps.td b/include/ttmlir/Dialect/TTIR/IR/TTIROps.td
 --- a/include/ttmlir/Dialect/TTIR/IR/TTIROps.td
 +++ b/include/ttmlir/Dialect/TTIR/IR/TTIROps.td
-@@ -6664,6 +6664,24 @@ def TTIR_ScaledDotProductAttentionOp : TTIR_NamedOp<"scaled_dot_product_attentio
+@@ -6648,6 +6648,24 @@ def TTIR_ScaledDotProductAttentionOp : TTIR_NamedOp<"scaled_dot_product_attentio
    let hasVerifier = 1;
  }
  
@@ -29,7 +29,7 @@ diff --git a/include/ttmlir/Dialect/TTIR/IR/TTIROps.td b/include/ttmlir/Dialect/
 diff --git a/include/ttmlir/Dialect/TTNN/IR/TTNNOps.td b/include/ttmlir/Dialect/TTNN/IR/TTNNOps.td
 --- a/include/ttmlir/Dialect/TTNN/IR/TTNNOps.td
 +++ b/include/ttmlir/Dialect/TTNN/IR/TTNNOps.td
-@@ -5025,6 +5025,23 @@ def TTNN_ScaledDotProductAttentionOp : TTNN_Op<"scaled_dot_product_attention", [
+@@ -4984,6 +4984,23 @@ def TTNN_ScaledDotProductAttentionOp : TTNN_Op<"scaled_dot_product_attention", [
      let hasVerifier = 1;
  }
  
@@ -91,7 +91,7 @@ diff --git a/include/ttmlir/Target/TTNN/operations/eltwise.fbs b/include/ttmlir/
 diff --git a/include/ttmlir/Target/TTNN/program.fbs b/include/ttmlir/Target/TTNN/program.fbs
 --- a/include/ttmlir/Target/TTNN/program.fbs
 +++ b/include/ttmlir/Target/TTNN/program.fbs
-@@ -93,6 +93,7 @@ union OpType {
+@@ -92,6 +92,7 @@ union OpType {
    FullOp,
    FuncCallOp,
    GatherOp,
@@ -102,7 +102,7 @@ diff --git a/include/ttmlir/Target/TTNN/program.fbs b/include/ttmlir/Target/TTNN
 diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
 --- a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
 +++ b/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
-@@ -10191,6 +10191,43 @@ public:
+@@ -10195,6 +10195,43 @@ public:
    }
  };
  
@@ -146,7 +146,7 @@ diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Co
  class StableHLOPagedFillCacheConversionPattern
      : public OpConversionPattern<mlir::stablehlo::CustomCallOp> {
    using OpConversionPattern<mlir::stablehlo::CustomCallOp>::OpConversionPattern;
-@@ -12169,6 +12206,8 @@ static void addCCLOpsConversionPattern(MLIRContext *ctx,
+@@ -12173,6 +12210,8 @@ static void addCCLOpsConversionPattern(MLIRContext *ctx,
                                                                  ctx);
    patterns.add<StableHLOToTTIRCollectivePermuteOpConversionPattern>(
        typeConverter, ctx);
@@ -158,7 +158,7 @@ diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Co
 diff --git a/lib/Conversion/TTIRToTTNN/TTIRToTTNN.cpp b/lib/Conversion/TTIRToTTNN/TTIRToTTNN.cpp
 --- a/lib/Conversion/TTIRToTTNN/TTIRToTTNN.cpp
 +++ b/lib/Conversion/TTIRToTTNN/TTIRToTTNN.cpp
-@@ -3589,6 +3589,23 @@ public:
+@@ -3570,6 +3570,23 @@ public:
      return success();
    }
  };
@@ -182,7 +182,7 @@ diff --git a/lib/Conversion/TTIRToTTNN/TTIRToTTNN.cpp b/lib/Conversion/TTIRToTTN
  class GatedDeltaRuleOpConversionPattern
      : public OpConversionPattern<ttir::GatedDeltaRuleOp> {
  public:
-@@ -4233,6 +4250,7 @@ void populateTTIRToTTNNPatterns(MLIRContext *ctx, RewritePatternSet &patterns,
+@@ -4213,6 +4230,7 @@ void populateTTIRToTTNNPatterns(MLIRContext *ctx, RewritePatternSet &patterns,
             ScaledDotProductAttentionDecodeOpConversionPattern,
             PagedScaledDotProductAttentionDecodeOpConversionPattern,
             ChunkedScaledDotProductAttentionOpConversionPattern,
@@ -238,57 +238,6 @@ diff --git a/lib/Dialect/StableHLO/Transforms/DecomposeCustomCallTuples.cpp b/li
    }
  };
  } // namespace mlir::tt::stablehlo
-diff --git a/lib/Dialect/TTIR/Transforms/TTIRFusing.cpp b/lib/Dialect/TTIR/Transforms/TTIRFusing.cpp
---- a/lib/Dialect/TTIR/Transforms/TTIRFusing.cpp
-+++ b/lib/Dialect/TTIR/Transforms/TTIRFusing.cpp
-@@ -4436,6 +4436,39 @@ public:
-     return success();
-   }
- };
-+
-+// Fuses the float8 quantization of a decode norm's output into the norm's
-+// program, which still returns the norm (Qwen3.8's gated DeltaNet layers also
-+// read it in BF16):
-+//   norm, sum = rms_norm_residual(x, r, w); q, scale = quantize_rows(norm)
-+//   -> norm, sum, q, scale = rms_norm_residual(x, r, w)
-+class RMSNormResidualQuantizeFusionPattern
-+    : public mlir::OpRewritePattern<QuantizeRowsOp> {
-+public:
-+  using mlir::OpRewritePattern<QuantizeRowsOp>::OpRewritePattern;
-+
-+  mlir::LogicalResult
-+  matchAndRewrite(QuantizeRowsOp op,
-+                  mlir::PatternRewriter &rewriter) const override {
-+    auto norm = op.getInput().getDefiningOp<RMSNormResidualOp>();
-+    if (!norm || op.getInput() != norm.getOutput() ||
-+        !norm.getQuantized().empty() ||
-+        !norm.getOutput().getType().getElementType().isBF16()) {
-+      return failure();
-+    }
-+    rewriter.setInsertionPoint(norm);
-+    auto fused = rewriter.create<RMSNormResidualOp>(
-+        norm.getLoc(),
-+        TypeRange{norm.getOutput().getType(), norm.getSum().getType(),
-+                  op.getOutput().getType(), op.getScale().getType()},
-+        norm.getInput(), norm.getResidual(), norm.getWeight(),
-+        norm.getEpsilonAttr(), norm.getWeightOffsetAttr(),
-+        op.getFloat8TypeAttr(), op.getMinScaleAttr());
-+    rewriter.replaceOp(op, fused.getQuantized());
-+    rewriter.replaceOp(norm, ValueRange{fused.getOutput(), fused.getSum()});
-+    return success();
-+  }
-+};
- 
- // TTNN lays out the last two dims of a tensor as 32x32 tiles, so a [1, 10240]
- // view takes 320 tiles where [1, 4, 2560] takes 80. An elementwise op next to
-@@ -4704,6 +4734,7 @@ public:
-       patterns.add<RMSNormFusionPattern>(&getContext());
-       patterns.add<NormalizeRMSNormFusionPattern>(&getContext());
-       patterns.add<RMSNormResidualFusionPattern>(&getContext());
-+      patterns.add<RMSNormResidualQuantizeFusionPattern>(&getContext());
- 
-       patterns.add<GeluFusionPattern>(&getContext());
-       patterns.add<Relu6FusionPattern>(&getContext());
 diff --git a/lib/Dialect/TTNN/IR/TTNNWorkaroundsPass.cpp b/lib/Dialect/TTNN/IR/TTNNWorkaroundsPass.cpp
 --- a/lib/Dialect/TTNN/IR/TTNNWorkaroundsPass.cpp
 +++ b/lib/Dialect/TTNN/IR/TTNNWorkaroundsPass.cpp
@@ -334,7 +283,7 @@ diff --git a/lib/Dialect/TTNN/Transforms/Workarounds/TTNNWorkaroundsPatterns.cpp
 diff --git a/lib/Target/TTNN/TTNNToFlatbuffer.cpp b/lib/Target/TTNN/TTNNToFlatbuffer.cpp
 --- a/lib/Target/TTNN/TTNNToFlatbuffer.cpp
 +++ b/lib/Target/TTNN/TTNNToFlatbuffer.cpp
-@@ -4019,6 +4019,19 @@ createOp(FlatbufferObjectCache &cache, ScaledDotProductAttentionOp op) {
+@@ -4004,6 +4004,19 @@ createOp(FlatbufferObjectCache &cache, ScaledDotProductAttentionOp op) {
        slidingWindowSize, attentionSink, out, memoryConfig);
  }
  
@@ -354,7 +303,7 @@ diff --git a/lib/Target/TTNN/TTNNToFlatbuffer.cpp b/lib/Target/TTNN/TTNNToFlatbu
  ::flatbuffers::Offset<::tt::target::ttnn::GatedDeltaRuleOp>
  createOp(FlatbufferObjectCache &cache, GatedDeltaRuleOp op) {
    auto tensor = [&](Value value) {
-@@ -5875,6 +5888,10 @@ emitTTNNOperation(FlatbufferObjectCache &cache, Operation *op,
+@@ -5835,6 +5848,10 @@ emitTTNNOperation(FlatbufferObjectCache &cache, Operation *op,
      return createOperation(cache, createOp(cache, scaledDotProductAttentionOp),
                             debugString, locInfo);
    }
@@ -368,7 +317,7 @@ diff --git a/lib/Target/TTNN/TTNNToFlatbuffer.cpp b/lib/Target/TTNN/TTNNToFlatbu
 diff --git a/runtime/lib/ttnn/program_executor.cpp b/runtime/lib/ttnn/program_executor.cpp
 --- a/runtime/lib/ttnn/program_executor.cpp
 +++ b/runtime/lib/ttnn/program_executor.cpp
-@@ -128,6 +128,7 @@
+@@ -126,6 +126,7 @@
  #include "operations/transformer/nlp_create_qkv_heads_decode.h"
  #include "operations/transformer/paged_flash_multi_latent_attention_decode.h"
  #include "operations/transformer/paged_scaled_dot_product_attention_decode.h"
@@ -376,7 +325,7 @@ diff --git a/runtime/lib/ttnn/program_executor.cpp b/runtime/lib/ttnn/program_ex
  #include "operations/transformer/recurrent.h"
  #include "operations/transformer/rotary_embedding.h"
  #include "operations/transformer/rotary_embedding_llama.h"
-@@ -786,6 +787,9 @@ void ProgramExecutor::runOperation(const ::tt::target::ttnn::Operation *op) {
+@@ -776,6 +777,9 @@ void ProgramExecutor::runOperation(const ::tt::target::ttnn::Operation *op) {
      return operations::transformer::run(
          op->type_as_ScaledDotProductAttentionOp(), getContext());
    }
