@@ -5,8 +5,9 @@
 // D2M subgraphs and compiled to generated kernels), in pipeline order. Each
 // group is called from the upstream pass named in its heading
 // (tt_mlir_d2m_fusion.patch); the definitions are in the libtt sources named
-// there. Everything here runs only when D2M subgraphs are enabled
-// (enable_create_d2m_subgraphs, or LIBTT_D2M_SUBGRAPHS=1).
+// there. With D2M fusion off, only decode norms and float8 quantizations go
+// through it (the norms-only mode below); with it on
+// (enable_create_d2m_subgraphs, or LIBTT_D2M_SUBGRAPHS=1), all of it.
 
 #ifndef TTMLIR_D2MFUSION_H
 #define TTMLIR_D2MFUSION_H
@@ -42,9 +43,9 @@ namespace mlir::tt::d2m_fusion {
 // Decode RMS norms through D2M when D2M fusion is off (TTNNCreateD2MSubgraphs'
 // norms-only mode): each norm with its residual add (the sum rounded to
 // nearest even, returned) and its output's float8 quantization in one
-// program. The mode's TTNN rewrites (rank-1 norms as rows, residual adds in
-// FP32) and its groups (each a norm with its weight's ops, residual add and
-// quantization, isolateWideNorms's in either mode).
+// program, and each other float8 quantization alone. The mode's TTNN
+// rewrites (rank-1 norms as rows, residual adds in FP32) and its groups
+// (isolateWideNorms's in either mode).
 void prepareNormsForOutlining(ModuleOp moduleOp);
 void keepWideNormGroups(SmallVectorImpl<SmallVector<Operation *>> &groups);
 
@@ -52,6 +53,14 @@ void keepWideNormGroups(SmallVectorImpl<SmallVector<Operation *>> &groups);
 // whole: heads sliced from a fused projection as a column slice and a head
 // split, and typecasts moved across reshapes next to the ops D2M takes.
 void prepareForOutlining(ModuleOp module);
+
+// Before outlining: each op only D2M runs that no group holds (a group a
+// filter dropped) gets a group of its own.
+void addLeftoverD2MOnlyOps(ModuleOp module,
+                           SmallVectorImpl<SmallVector<Operation *>> &groups);
+// After outlining: fails, naming the op, if an op only D2M runs (no TTNN
+// kernel: ttnn.quantize_rows) was left outside the subgraphs.
+LogicalResult checkD2MOnlyOpsOutlined(ModuleOp module);
 
 // Makes each fusion group with head reshapes one the head-major rewrite
 // (finishD2MSubgraphs) takes, or keeps those reshapes on TTNN.
@@ -67,9 +76,35 @@ bool headDimSupported(int64_t width);
 // reduced in, one per core of a rectangle of op's device ([k, T, N / k],
 // the same tiles in the same order).
 std::optional<int64_t> wideNormChunks(Operation *op, RankedTensorType type);
-// The same split for rows of at least `minTiles` tiles.
+// The same split for rows of at least `minTiles` tiles, at most
+// `maxTilesPerCore` a core (L1): a norm's (kNormTilesPerCore) or a float8
+// quantization's alone (fewer buffers a tile). A split group's
+// libtt.split_rows attribute holds its limit.
+constexpr int64_t kNormTilesPerCore = 15;
+constexpr int64_t kQuantizeRowsTilesPerCore = 32;
 std::optional<int64_t> rowChunks(Operation *op, RankedTensorType type,
-                                 int64_t minTiles);
+                                 int64_t minTiles,
+                                 int64_t maxTilesPerCore = kNormTilesPerCore);
+// A split of rows of `tiles` tiles whose only reductions are maxima: as
+// rowChunks, or wrapped, `chunks` cores (a rectangle) of `tilesPerChunk`
+// tiles each that cover the row past its end (chunks past it read its first
+// tiles again: a maximum stays the same, their outputs are computed twice,
+// into widened buffers), whichever leaves fewer tiles a core (4352 wide: 70
+// cores of 2 tiles, not 8 of 17); at least two chunks.
+struct RowSplit {
+  int64_t chunks, tilesPerChunk;
+};
+std::optional<RowSplit> wrappedRowSplit(Operation *op, int64_t tiles,
+                                        int64_t maxTilesPerCore);
+std::optional<RowSplit> maxOnlyRowSplit(Operation *op, int64_t tiles,
+                                        int64_t maxTilesPerCore);
+// Every ttir/ttnn.quantize_rows runs in a D2M program (there is no TTNN
+// kernel): its input [M, K] (M <= 32, K whole tiles, BF16 or FP32) in k >= 2
+// chunks of rows, one a core (maxOnlyRowSplit). Without such a split
+// (nullopt) the TTIR decomposition makes it the TTIR ops of its definition
+// (QuantizeRowsDecomposition.cpp).
+std::optional<int64_t> quantizeRowsChunks(Operation *op,
+                                          RankedTensorType input);
 // Inkling 2's attention residuals (ttnn.attn_res) D2M takes: one token, one
 // query row and up to 8 sources over one such wide row; the number of chunks.
 std::optional<int64_t> attnResChunks(Operation *op);

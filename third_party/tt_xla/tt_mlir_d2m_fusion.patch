@@ -1369,7 +1369,7 @@ diff --git a/lib/Dialect/TTNN/Pipelines/TTNNPipelines.cpp b/lib/Dialect/TTNN/Pip
  #include "ttmlir/Dialect/TTCore/IR/TTCoreOps.h"
  #include "ttmlir/Dialect/TTCore/Transforms/Passes.h"
  #include "ttmlir/Dialect/TTCore/Utils/PopulateArgumentTypes.h"
-@@ -37,6 +43,94 @@ std::unique_ptr<Pass> createTTIRPhysicalLayoutsPass();
+@@ -37,6 +43,99 @@ std::unique_ptr<Pass> createTTIRPhysicalLayoutsPass();
  } // namespace mlir::tt::ttir
  
  namespace mlir::tt::ttnn {
@@ -1418,11 +1418,16 @@ diff --git a/lib/Dialect/TTNN/Pipelines/TTNNPipelines.cpp b/lib/Dialect/TTNN/Pip
 +      any = true;
 +      return WalkResult::interrupt();
 +    });
-+    if (!any) {
-+      return;
++    if (any) {
++      OpPassManager stage = buildStage();
++      if (failed(runPipeline(stage, getOperation()))) {
++        signalPassFailure();
++        return;
++      }
 +    }
-+    OpPassManager stage = buildStage();
-+    if (failed(runPipeline(stage, getOperation()))) {
++    // The ops only D2M runs are gone (the collapse inlines what a subgraph
++    // left).
++    if (failed(d2m_fusion::checkD2MOnlyOpsOutlined(getOperation()))) {
 +      signalPassFailure();
 +    }
 +  }
@@ -1464,7 +1469,7 @@ diff --git a/lib/Dialect/TTNN/Pipelines/TTNNPipelines.cpp b/lib/Dialect/TTNN/Pip
  //===----------------------------------------------------------------------===//
  // Helper functions which combine multiple passes into logical groupings.
  //===----------------------------------------------------------------------===//
-@@ -798,6 +892,8 @@ void createTTNNPipelineD2MPass(OpPassManager &pm,
+@@ -798,6 +897,8 @@ void createTTNNPipelineD2MPass(OpPassManager &pm,
    ttmetal::D2MPipelineOptions ttmetalOptions;
    ttmetalOptions.ttnnMode = true;
    ttmetalOptions.enableElementwiseFusion = options.enableElementwiseFusion;
@@ -1473,7 +1478,7 @@ diff --git a/lib/Dialect/TTNN/Pipelines/TTNNPipelines.cpp b/lib/Dialect/TTNN/Pip
    ttmetal::createD2MFrontendPipeline(pm, ttmetalOptions);
    ttmetal::createD2MBackendPipeline(pm, ttmetalOptions);
    // libtt: createD2MToTTKernelPipeline split around D2MToTTNN (as the TTNN
-@@ -805,6 +901,11 @@ void createTTNNPipelineD2MPass(OpPassManager &pm,
+@@ -805,6 +906,11 @@ void createTTNNPipelineD2MPass(OpPassManager &pm,
    // programs and the TTKernel ops.
    ttmetal::createD2MToTTKernelPreEmitCPipeline(pm, ttmetalOptions);
    ttmetal::createD2MToTTNNPipeline(pm, ttmetalOptions);
@@ -1526,7 +1531,7 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialec
  #include "ttmlir/Dialect/TTCore/IR/TTCoreOpsTypes.h"
  #include "ttmlir/Dialect/TTCore/IR/Utils.h"
  #include "ttmlir/Dialect/TTNN/IR/TTNNOps.h"
-@@ -67,14 +68,278 @@ public:
+@@ -67,14 +68,276 @@ public:
      if (!op) {
        return false;
      }
@@ -1546,14 +1551,12 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialec
 +        return false;
 +      }
 +    }
-+    // libtt: the float8 quantization of a decode norm's rows (its BF16
-+    // input, at most 32 rows of whole tiles), split with the norm
-+    // (TTNNQuantizeRowsDecompositionPattern).
++    // libtt: float8 quantizations of rows, which only D2M runs (the TTIR
++    // decomposition left the ones D2M takes: d2m_fusion::quantizeRowsChunks;
++    // TTNNQuantizeRowsDecompositionPattern).
 +    if (auto quantize = dyn_cast<QuantizeRowsOp>(op)) {
-+      auto in = quantize.getInput().getType();
-+      return in.getRank() == 2 && in.getDimSize(0) <= 32 &&
-+             in.getDimSize(1) % 32 == 0 &&
-+             (in.getElementType().isBF16() || in.getElementType().isF32());
++      return d2m_fusion::quantizeRowsChunks(op, quantize.getInput().getType())
++          .has_value();
 +    }
 +    // libtt: ops D2M takes only split over cores with their group
 +    // (d2m_fusion::isSplitRowOp: low-rank decode matmuls, whose weights are
@@ -1811,7 +1814,7 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialec
      // Eltwise binary ops.
      if (mlir::isa<AddOp, DivideOp, MultiplyOp, SubtractOp, EqualOp, NotEqualOp,
                    GreaterEqualOp, LessEqualOp, LessThanOp, GreaterThanOp,
-@@ -84,7 +349,7 @@ public:
+@@ -84,7 +347,7 @@ public:
        return true;
      }
  
@@ -1820,19 +1823,21 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialec
        return true;
      }
  
-@@ -139,7 +404,10 @@ private:
+@@ -139,7 +402,12 @@ private:
        }
        FusionGroup group = buildFusionGroup(exitOp);
  
 -      if (group.size() >= 2) {
-+      // libtt: a composite norm alone is worth a generic (it is many ops).
++      // libtt: a composite norm alone is worth a generic (it is many ops),
++      // and a float8 quantization runs only in one.
 +      if (group.size() >= 2 ||
 +          (group.size() == 1 &&
-+           isa<RMSNormOp, RMSNormGatedOp, AttnResOp>(group[0]))) {
++           isa<RMSNormOp, RMSNormGatedOp, AttnResOp, QuantizeRowsOp>(
++               group[0]))) {
          for (Operation *op : group) {
            visitedOps.insert(op);
          }
-@@ -256,12 +524,26 @@ public:
+@@ -256,12 +524,24 @@ public:
  
    void runOnOperation() final {
      ModuleOp moduleOp = getOperation();
@@ -1848,34 +1853,46 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialec
  
      ElementwiseFusionAnalysis analysis(moduleOp);
 -    auto fusionGroups = analysis.getFusionGroups();
+-    if (fusionGroups.empty()) {
+-      return;
 +    SmallVector<ElementwiseFusionAnalysis::FusionGroup> fusionGroups(
 +        analysis.getFusionGroups().begin(), analysis.getFusionGroups().end());
-     if (fusionGroups.empty()) {
-       return;
-     }
 +    d2m_fusion::fixHeadGroups(fusionGroups);
 +    if (normsOnly) {
 +      d2m_fusion::keepWideNormGroups(fusionGroups);
-+    }
+     }
++    d2m_fusion::addLeftoverD2MOnlyOps(moduleOp, fusionGroups);
  
      IRRewriter rewriter(&getContext());
      for (unsigned groupIdx = 0; groupIdx < fusionGroups.size(); ++groupIdx) {
-@@ -386,7 +668,13 @@ private:
+@@ -270,6 +550,10 @@ public:
+         return;
+       }
+     }
++    // libtt: the ops only D2M runs (no TTNN kernel) are all outlined.
++    if (failed(d2m_fusion::checkD2MOnlyOpsOutlined(moduleOp))) {
++      signalPassFailure();
++    }
+   }
+ 
+ private:
+@@ -386,7 +670,14 @@ private:
      // Create private function at module scope.
      auto funcOp = func::FuncOp::create(loc, funcName, funcType);
      funcOp.setPrivate();
 -    symbolTable.insert(funcOp);
-+    // libtt: a narrow residual norm to split over cores (isolateWideNorms).
-+    if (llvm::any_of(fusionGroup, [](Operation *op) {
-+          return op->hasAttr("libtt.split_rows");
-+        })) {
-+      funcOp->setAttr("libtt.split_rows", rewriter.getUnitAttr());
++    // libtt: a narrow residual norm or a quantization to split over cores,
++    // with its tiles a core at most (isolateWideNorms).
++    for (Operation *op : fusionGroup) {
++      if (auto split = op->getAttrOfType<IntegerAttr>("libtt.split_rows")) {
++        funcOp->setAttr("libtt.split_rows", split);
++      }
 +    }
 +    symbolTable->insert(funcOp);
      Block *funcBlock = funcOp.addEntryBlock();
      rewriter.setInsertionPointToStart(funcBlock);
  
-@@ -417,6 +705,25 @@ private:
+@@ -417,6 +708,25 @@ private:
            r.setShapeAttr(rewriter.getI32ArrayAttr(
                llvm::to_vector_of<int32_t>(r.getResult().getType().getShape())));
          }
@@ -1901,7 +1918,7 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialec
        }
      }
      llvm::SmallVector<Value> returnValues;
-@@ -461,3 +768,11 @@ private:
+@@ -461,3 +771,11 @@ private:
  } // namespace
  
  } // namespace mlir::tt::ttnn

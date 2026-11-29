@@ -103,8 +103,8 @@ new file mode 100644
 @@ -0,0 +1,92 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//
-+// Exact float8 <-> float32 conversions on the SFPU, shared by ttnn.typecast and
-+// libtt's quantize_rows. Float8 codes sit zero-extended in the 32-bit DST.
++// Exact float8 <-> float32 conversions on the SFPU, for ttnn.typecast (libtt's
++// D2M kernels emit a copy). Float8 codes sit zero-extended in the 32-bit DST.
 +#pragma once
 +
 +#ifdef TRISC_MATH

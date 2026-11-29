@@ -523,8 +523,9 @@ def patch_kv_pool(module):
 def _quantize_rows(x, dtype, min_scale):
     """Per row of x ([M, K]): scale = max(amax(|x|) / fp8_max, min_scale) and
     x / scale cast to float8 `dtype` (not saturated). Up to one tile row of
-    whole tiles runs as one TTNN program (libtt's quantize_rows); otherwise the
-    same math as separate ops."""
+    whole tiles is one op to the compiler (tt.quantize_rows: one D2M program,
+    with the norm before it if there is one); otherwise the same math as
+    separate ops."""
     import jax
     import jax.numpy as jnp
     import numpy as np

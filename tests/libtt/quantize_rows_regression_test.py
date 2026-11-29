@@ -1,10 +1,11 @@
-"""tt.quantize_rows: per-row dynamic float8 quantization in one TTNN program.
+"""tt.quantize_rows: per-row dynamic float8 quantization in one D2M program.
 
 Per row of x ([M, K], M <= 32): scale = max(amax(|x|) / fp8_max, min_scale)
 and q = float8(x / scale). The results must equal those of the jnp ops that
 SGLang-TorchTPU's FP8 linears ran before (abs, max, divide, maximum, typecasts)
-bit for bit, and the IEEE float32 math up to ttnn.divide's last bit. The
-patched fp8_linear_small_m must equal its jnp form.
+bit for bit, and the IEEE float32 math up to ttnn.divide's last bit. Rows D2M
+cannot split over cores run as those ops. The patched fp8_linear_small_m must
+equal its jnp form.
 """
 
 import re
@@ -66,22 +67,32 @@ def assert_near_ieee(x, q, scale, dtype):
 @pytest.mark.parametrize(
     "rows,cols,in_dtype,dtype",
     [
-        # SGLang decode: one and four tokens through the TP4 and TP1 linears.
+        # SGLang decode: one and four tokens through the TP4 and TP1 linears
+        # (Qwen3-8B's; Qwen3.8-27B's down projection on four chips).
         (1, 4096, jnp.bfloat16, jnp.float8_e4m3fn),
         (4, 1024, jnp.bfloat16, jnp.float8_e4m3fn),
         (4, 3072, jnp.bfloat16, jnp.float8_e4m3fn),
         (1, 12288, jnp.bfloat16, jnp.float8_e4m3fn),
-        # Every row stride, partial dense tiles, FP32 input, e5m2.
+        (1, 4352, jnp.bfloat16, jnp.float8_e4m3fn),
+        (4, 4352, jnp.bfloat16, jnp.float8_e4m3fn),
+        # Every row stride, partial dense tiles (three: too few to split, the
+        # jnp ops), FP32 input, e5m2.
         (7, 96, jnp.bfloat16, jnp.float8_e4m3fn),
         (16, 4096, jnp.bfloat16, jnp.float8_e4m3fn),
         (29, 2048, jnp.float32, jnp.float8_e4m3fn),
         (3, 512, jnp.bfloat16, jnp.float8_e5m2),
+        # 37 tiles: chunks of one tile on a rectangle of 40 cores, wrapping.
+        (2, 1184, jnp.bfloat16, jnp.float8_e4m3fn),
+        # More rows than a tile row: the jnp ops.
+        (40, 1024, jnp.bfloat16, jnp.float8_e4m3fn),
     ],
 )
-def test_quantize_rows(trace, opt, rows, cols, in_dtype, dtype):
+def test_quantize_rows(trace, opt, rows, cols, in_dtype, dtype, tmp_path):
     device = jax.devices("tt")[0]
     options = {"optimization_level": opt, "enable_trace": str(trace).lower()}
-    fused = jax.jit(lambda x: quantize_rows(x, dtype), compiler_options=options)
+    fused = jax.jit(
+        lambda x: quantize_rows(x, dtype), compiler_options={**options, "export_path": str(tmp_path)}
+    )
     ops = jax.jit(lambda x: quantize_ops(x, dtype), compiler_options=options)
     rng = np.random.default_rng(rows * 131 + cols)
     for _ in range(2):
@@ -92,6 +103,9 @@ def test_quantize_rows(trace, opt, rows, cols, in_dtype, dtype):
         np.testing.assert_array_equal(np.asarray(scale), np.asarray(scale_ops))
         np.testing.assert_array_equal(codes(q), codes(q_ops))
         assert_near_ieee(np.asarray(x, np.float32), q, scale, dtype)
+    (ir,) = [path.read_text() for path in (tmp_path / "irs").glob("ttnn_[0-9]*.mlir")]
+    programs = ir.count('"ttnn.generic"')
+    assert programs == (0 if cols == 96 or rows > 32 else 1), f"{programs} D2M programs"
 
 
 @pytest.mark.parametrize("scale_shape", ["vector", "column"])
@@ -172,8 +186,51 @@ def test_quantize_rows_of_a_decode_norm(trace, rows, width, dtype, tmp_path):
         np.testing.assert_array_equal(np.asarray(h, np.float32), np.asarray(want_h, np.float32))
         np.testing.assert_array_equal(np.asarray(scale), np.asarray(want_scale))
         np.testing.assert_array_equal(codes(q), codes(want_q))
-    irs = [path.read_text() for path in (tmp_path / "irs").glob("ttnn_*.mlir")]
-    assert irs and any(
-        '"ttnn.generic"' in ir and '"ttnn.rms_norm"' not in ir and '"ttnn.add"' not in ir for ir in irs
-    ), "the add and the norm were not fused"
-    assert not any("ttnn.quantize_rows" in ir for ir in irs), "the quantization ran as its own program"
+    (ir,) = [path.read_text() for path in (tmp_path / "irs").glob("ttnn_[0-9]*.mlir")]
+    assert '"ttnn.rms_norm"' not in ir and '"ttnn.add"' not in ir, "the add and the norm were not fused"
+    assert ir.count('"ttnn.generic"') == 1, "the quantization ran as its own program"
+
+
+@pytest.mark.parametrize(
+    "rows,width",
+    [
+        # Qwen3-8B's down projection input on four chips and one; Qwen3.8-27B's
+        # on four (136 tiles: 70 cores of 2, wrapping).
+        (1, 3072),
+        (4, 3072),
+        (4, 12288),
+        (1, 4352),
+    ],
+)
+def test_quantize_rows_of_a_gated_activation(rows, width, tmp_path):
+    """An FP8 down projection's input, silu(gate) * up of the gate-up
+    projection's halves (SGLang-TorchTPU's MLP), quantized in one program:
+    the dequantized values as close to the exact product as float8 allows
+    (the product in FP32, rounded once to BF16)."""
+
+    def layer(gate_up):
+        gate, up = gate_up[:, :width], gate_up[:, width:]
+        a = jax.nn.silu(gate.astype(jnp.float32)).astype(jnp.bfloat16) * up
+        return quantize_rows(a, jnp.float8_e4m3fn)
+
+    device = jax.devices("tt")[0]
+    rng = np.random.default_rng(rows + width)
+    gate_up = jnp.asarray(activations(rng, rows, 2 * width), jnp.bfloat16)
+    fused = jax.jit(layer, compiler_options={"optimization_level": "O1", "export_path": str(tmp_path)})
+    q, scale = fused(jax.device_put(gate_up, device))
+    g = np.asarray(gate_up, np.float64)[:, :width]
+    u = np.asarray(gate_up, np.float64)[:, width:]
+    exact = g / (1 + np.exp(-g)) * u
+    want_scale = np.maximum(np.abs(exact).max(axis=-1, keepdims=True) / 448.0, MIN_SCALE)
+    # (BF16 roundings of the product move the maximum by at most 2^-8.)
+    np.testing.assert_allclose(np.asarray(scale), want_scale, rtol=2**-7)
+    dequantized = np.asarray(q).astype(np.float64) * np.asarray(scale)
+    # float8 e4m3: 3 mantissa bits (half an ulp 2^-4 relative), subnormals
+    # below 2^-6 scale steps; plus the BF16 rounding.
+    bound = (2**-4 + 2**-7) * np.abs(exact) + 2**-9 * np.asarray(scale)
+    off = np.abs(dequantized - exact) > bound
+    assert not off.any(), f"{off.sum()} of {off.size} values off, worst {np.abs(dequantized - exact)[off].max()}"
+    (ir,) = [path.read_text() for path in (tmp_path / "irs").glob("ttnn_[0-9]*.mlir")]
+    assert ir.count('"ttnn.generic"') == 1, "not one program"
+    for op in ("silu", "multiply", "typecast"):
+        assert f'"ttnn.{op}"' not in ir, f"ttnn.{op} ran outside the quantization's program"

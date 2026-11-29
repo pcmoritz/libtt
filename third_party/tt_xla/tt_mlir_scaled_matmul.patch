@@ -1,7 +1,7 @@
 diff --git a/include/ttmlir/Dialect/TTNN/IR/TTNNOps.td b/include/ttmlir/Dialect/TTNN/IR/TTNNOps.td
 --- a/include/ttmlir/Dialect/TTNN/IR/TTNNOps.td
 +++ b/include/ttmlir/Dialect/TTNN/IR/TTNNOps.td
-@@ -5025,6 +5025,25 @@ def TTNN_ScaledDotProductAttentionOp : TTNN_Op<"scaled_dot_product_attention", [
+@@ -4984,6 +4984,25 @@ def TTNN_ScaledDotProductAttentionOp : TTNN_Op<"scaled_dot_product_attention", [
      let hasVerifier = 1;
  }
  
@@ -53,7 +53,7 @@ diff --git a/include/ttmlir/Target/TTNN/operations/matmul.fbs b/include/ttmlir/T
 diff --git a/include/ttmlir/Target/TTNN/program.fbs b/include/ttmlir/Target/TTNN/program.fbs
 --- a/include/ttmlir/Target/TTNN/program.fbs
 +++ b/include/ttmlir/Target/TTNN/program.fbs
-@@ -115,6 +115,7 @@ union OpType {
+@@ -113,6 +113,7 @@ union OpType {
    LoadCachedOp,
    // ANCHOR: adding_an_op_matmul_fbs_op_type
    MatmulOp,
@@ -89,7 +89,7 @@ diff --git a/lib/Target/TTNN/TTNNToFlatbuffer.cpp b/lib/Target/TTNN/TTNNToFlatbu
  ::flatbuffers::Offset<::tt::target::ttnn::SparseMatmulOp>
  createOp(FlatbufferObjectCache &cache, SparseMatmulOp op) {
    auto a = cache.at<::tt::target::ttnn::TensorRef>(
-@@ -5889,6 +5907,10 @@ emitTTNNOperation(FlatbufferObjectCache &cache, Operation *op,
+@@ -5835,6 +5853,10 @@ emitTTNNOperation(FlatbufferObjectCache &cache, Operation *op,
      return createOperation(cache, createOp(cache, scaledDotProductAttentionOp),
                             debugString, locInfo);
    }
@@ -97,26 +97,26 @@ diff --git a/lib/Target/TTNN/TTNNToFlatbuffer.cpp b/lib/Target/TTNN/TTNNToFlatbu
 +    return createOperation(cache, createOp(cache, scaledMatmulOp), debugString,
 +                           locInfo);
 +  }
-   if (auto quantizeRowsOp = dyn_cast<QuantizeRowsOp>(op)) {
-     return createOperation(cache, createOp(cache, quantizeRowsOp), debugString,
+   if (auto recurrentOp = dyn_cast<GatedDeltaRuleOp>(op)) {
+     return createOperation(cache, createOp(cache, recurrentOp), debugString,
                             locInfo);
 diff --git a/runtime/lib/ttnn/program_executor.cpp b/runtime/lib/ttnn/program_executor.cpp
 --- a/runtime/lib/ttnn/program_executor.cpp
 +++ b/runtime/lib/ttnn/program_executor.cpp
-@@ -166,6 +166,7 @@ void logOpRuntimeId(const char *debugInfo) {
+@@ -126,6 +126,7 @@
  #include "operations/transformer/nlp_create_qkv_heads_decode.h"
  #include "operations/transformer/paged_flash_multi_latent_attention_decode.h"
  #include "operations/transformer/paged_scaled_dot_product_attention_decode.h"
 +#include "operations/matmul/scaled_matmul.h"
- #include "operations/quantization/quantize_rows.h"
  #include "operations/transformer/recurrent.h"
  #include "operations/transformer/rotary_embedding.h"
-@@ -826,6 +827,8 @@ void ProgramExecutor::runOperation(const ::tt::target::ttnn::Operation *op) {
+ #include "operations/transformer/rotary_embedding_llama.h"
+@@ -776,6 +777,8 @@ void ProgramExecutor::runOperation(const ::tt::target::ttnn::Operation *op) {
      return operations::transformer::run(
          op->type_as_ScaledDotProductAttentionOp(), getContext());
    }
 +  case ::tt::target::ttnn::OpType::ScaledMatmulOp:
 +    return operations::matmul::run(op->type_as_ScaledMatmulOp(), getContext());
-   case ::tt::target::ttnn::OpType::QuantizeRowsOp:
-     return operations::quantization::run(op->type_as_QuantizeRowsOp(),
-                                          getContext());
+   case ::tt::target::ttnn::OpType::GatedDeltaRuleOp:
+     return operations::transformer::run(op->type_as_GatedDeltaRuleOp(),
+                                         getContext());

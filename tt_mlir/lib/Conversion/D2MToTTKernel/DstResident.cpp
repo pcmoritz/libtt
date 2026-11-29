@@ -65,6 +65,74 @@ std::optional<std::string> float8Params(ttcore::DataType dtype) {
   return std::nullopt;
 }
 
+// The statements of one SFPU chain iteration reordered so that fewer values
+// are live at once (the SFPI compiler cannot spill: "too few lregs"): a
+// constant's definition just before its first use, and each store of a temp
+// right after the statement that assigns it, unless a statement in between
+// loads that DST slot. (DST slots d<k> are distinct tiles.)
+static std::vector<std::string>
+scheduleForRegisters(std::vector<std::string> stmts) {
+  static const std::regex defRe(
+      "^sfpi::v(?:Float|Int|UInt) (t[0-9]+) = (.*)$");
+  static const std::regex storeRe(
+      "^sfpi::dst_reg\\[(d[0-9]+) \\* 32\\] = (t[0-9]+);$");
+  static const std::regex tempRe("\\bt[0-9]+\\b");
+  auto mentions = [](const std::string &l, const std::string &t) {
+    return std::regex_search(l, std::regex("\\b" + t + "\\b"));
+  };
+  for (size_t i = 0; i < stmts.size(); ++i) {
+    std::smatch m;
+    if (!std::regex_match(stmts[i], m, defRe)) {
+      continue;
+    }
+    const std::string t = m[1].str(), rhs = m[2].str();
+    if (rhs.find("dst_reg") != std::string::npos ||
+        std::regex_search(rhs, tempRe)) {
+      continue;
+    }
+    size_t use = i + 1;
+    while (use < stmts.size() && !mentions(stmts[use], t)) {
+      ++use;
+    }
+    if (use == i + 1 || use == stmts.size()) {
+      continue;
+    }
+    std::string moved = stmts[i];
+    stmts.erase(stmts.begin() + i);
+    stmts.insert(stmts.begin() + (use - 1), moved);
+    --i;
+  }
+  for (size_t i = 0; i < stmts.size(); ++i) {
+    std::smatch m;
+    if (!std::regex_match(stmts[i], m, storeRe)) {
+      continue;
+    }
+    const std::string slot = m[1].str(), t = m[2].str();
+    const std::regex assigns("\\b" + t + " = ");
+    size_t def = i;
+    for (size_t j = i; j-- > 0;) {
+      if (std::regex_search(stmts[j], assigns)) {
+        def = j;
+        break;
+      }
+    }
+    if (def == i || def + 1 == i) {
+      continue;
+    }
+    bool loaded = false;
+    for (size_t j = def + 1; j < i; ++j) {
+      loaded |= stmts[j].find("dst_reg[" + slot + " * 32") != std::string::npos;
+    }
+    if (loaded) {
+      continue;
+    }
+    std::string moved = stmts[i];
+    stmts.erase(stmts.begin() + i);
+    stmts.insert(stmts.begin() + def + 1, moved);
+  }
+  return stmts;
+}
+
 // Fuse runs of elementwise SFPU tile ops into one SFPI function.
 //
 // tt-metal's SFPU LLKs each make a full pass over DST (load, op, store for
@@ -345,11 +413,12 @@ public:
       body += "      " + l + "\n";
     }
     std::string stores;
+    std::vector<std::string> storeLines;
     for (auto [k, var] : current) {
       if (written.contains(k)) {
-        stores +=
-            llvm::formatv("      sfpi::dst_reg[d{0} * 32] = {1};\n", k, var)
-                .str();
+        storeLines.push_back(
+            llvm::formatv("sfpi::dst_reg[d{0} * 32] = {1};", k, var).str());
+        stores += "      " + storeLines.back() + "\n";
       }
     }
     body += stores;
@@ -365,6 +434,14 @@ public:
                        llvm::is_contained(lineUniform, false)));
     if (col0Only && hasPairOp) {
       return false;
+    }
+    if (!paired) {
+      std::vector<std::string> stmts(lines.begin(), lines.end());
+      stmts.insert(stmts.end(), storeLines.begin(), storeLines.end());
+      body.clear();
+      for (const std::string &l : scheduleForRegisters(stmts)) {
+        body += "      " + l + "\n";
+      }
     }
     // Without a pair op: the even vector's lines, then the odd vector's
     // non-uniform lines in a nested scope reusing the uniform temps.
@@ -495,17 +572,21 @@ public:
       }
       for (size_t i = 0; i < blines.size(); ++i) {
         const std::string &l = blines[i];
-        if (l.find("libtt_sfpu::exp(") == std::string::npos &&
-            l.find("libtt_sfpu::div(") == std::string::npos &&
+        // (div keeps both operands to its end and uses the other registers:
+        // no other value may be live across it.)
+        const bool div = l.find("libtt_sfpu::div(") != std::string::npos;
+        if (!div && l.find("libtt_sfpu::exp(") == std::string::npos &&
             l.find("libtt_sfpu::sigmoid(") == std::string::npos &&
             l.find("libtt_sfpu::silu(") == std::string::npos) {
           continue;
         }
         int across = 0;
         for (auto [t, f] : first) {
-          across += f < i && last[t] > i;
+          across += f < i && last[t] > i &&
+                    !(div && std::regex_search(
+                                 l, std::regex("\\b" + t + "\\b")));
         }
-        if (across > 2) {
+        if (across > (div ? 0 : 2)) {
           return false;
         }
       }

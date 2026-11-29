@@ -270,12 +270,13 @@ public:
   }
 };
 
-// Per-row float8 quantization (ttnn.quantize_rows) of a decode norm's rows
-// inside its D2M subgraph, as the TTNN program computes it bit for bit:
-// scale = max(amax(|x|) / fp8_max, min_scale) (an exact FP32 divide; a NaN
-// maximum stays NaN), codes = float8(x / scale) (the exact divide and
-// conversion, libtt_sfpu::div and fp32_to_fp8). Split over cores with the
-// norm (splitWideRows: the maximum exchanged, the scale from chunk 0).
+// Per-row float8 quantization (ttnn.quantize_rows, which only D2M runs) of a
+// decode norm's rows inside its D2M subgraph, or alone, as the TTNN ops of its
+// definition compute it bit for bit: scale = max(amax(|x|) / fp8_max,
+// min_scale) (an exact FP32 divide; a NaN maximum stays NaN), codes =
+// float8(x / scale) (the exact divide and conversion, libtt_sfpu::div and
+// fp32_to_fp8). Split over cores (splitWideRows: the maximum exchanged, the
+// scale from chunk 0).
 class TTNNQuantizeRowsDecompositionPattern
     : public mlir::OpConversionPattern<mlir::tt::ttnn::QuantizeRowsOp> {
   using OpConversionPattern::OpConversionPattern;
@@ -863,27 +864,48 @@ static bool splitWideRows(func::FuncOp func) {
     return false;
   }
   const int64_t tiles = W / 32;
-  int64_t k = 0;
+  // Only maxima among the reductions (a float8 quantization and the ops that
+  // feed it): the split may wrap (d2m_fusion::maxOnlyRowSplit).
+  const bool maxOnly =
+      exchanges && segmented.empty() &&
+      llvm::none_of(body, [](Operation &op) {
+        return mlir::isa<ttir::SumOp, ttir::MeanOp, ttir::MatmulOp,
+                         ttir::ConcatOp>(op);
+      });
+  int64_t k = 0, chunkTiles = 0;
   if (exchanges) {
-    // (A narrow residual norm the norms-only mode took: a tile a core.)
+    // (A narrow residual norm or a quantization isolateWideNorms took: from 9
+    // tiles, up to its tiles a core.)
     auto rows =
         RankedTensorType::get({T, W}, Float32Type::get(func.getContext()));
-    if (auto chunks = func->hasAttr("libtt.split_rows")
-                          ? rowChunks(func.getOperation(), rows, 9)
-                          : wideNormChunks(func.getOperation(), rows)) {
+    auto split = func->getAttrOfType<IntegerAttr>("libtt.split_rows");
+    if (split && maxOnly) {
+      if (auto s = maxOnlyRowSplit(func.getOperation(), tiles, split.getInt())) {
+        k = s->chunks;
+        chunkTiles = s->tilesPerChunk;
+      }
+    } else if (auto chunks = split ? rowChunks(func.getOperation(), rows, 9,
+                                               split.getInt())
+                                   : wideNormChunks(func.getOperation(), rows)) {
       k = *chunks;
+      chunkTiles = tiles / k;
     }
   } else {
     for (int64_t d = 2; d <= 8 && !k; ++d) {
       if (tiles % d == 0 && tiles / d <= 8) {
         k = d;
+        chunkTiles = tiles / d;
       }
     }
   }
   if (!k) {
     return false;
   }
-  const int64_t c = W / k;
+  const int64_t c = chunkTiles * 32;
+  // A wrapped split covers Wp > W columns: its views read the row's tiles mod
+  // its width, and its wide results are Wp wide (widenDispatches).
+  const int64_t Wp = k * c;
+  const bool wrapped = Wp != W;
   MLIRContext *ctx = func.getContext();
   mlir::OpBuilder b(ctx);
   SmallVector<Operation *> created;
@@ -997,7 +1019,8 @@ static bool splitWideRows(func::FuncOp func) {
     if (t.getRank() >= 2) {
       results.push_back(r);
     }
-    results.push_back(chunked ? j * (c / 32) + col : col);
+    AffineExpr tile = j * (c / 32) + col;
+    results.push_back(!chunked ? col : wrapped ? tile % tiles : tile);
     return record(b.create<ttir::TileViewOp>(
                       arg.getLoc(), to, arg,
                       AffineMapAttr::get(AffineMap::get(3, 0, results, ctx))))
@@ -1022,8 +1045,10 @@ static bool splitWideRows(func::FuncOp func) {
     auto to = withShape(t, {wide ? k : 1, rows, wide ? c : 1});
     Location loc = arg.getLoc();
     Val x;
-    if (rows == f.rows) {
+    if (rows == f.rows && !(wrapped && wide)) {
       x.v = record(reinterpret(b, loc, arg, to))->getResult(0);
+    } else if (rows == f.rows) {
+      x.v = argView(arg, 0, to, /*chunked=*/true);
     } else if (f.batch == 1) {
       x.v = spread(loc, {argView(arg, 0, to, wide), Kind::Picked, {}, 0});
     } else {
@@ -1080,10 +1105,11 @@ static bool splitWideRows(func::FuncOp func) {
         }
         kept.insert(&op);
         b.setInsertionPointAfter(slice);
+        auto chunks = withShape(resultType, {k, rf->rows, c});
         vals[slice.getResult()] = {
-            record(reinterpret(b, loc, slice.getResult(),
-                               withShape(resultType, {k, rf->rows, c})))
-                ->getResult(0),
+            wrapped ? argView(slice.getResult(), 0, chunks, /*chunked=*/true)
+                    : record(reinterpret(b, loc, slice.getResult(), chunks))
+                          ->getResult(0),
             Kind::Every,
             {}};
         continue;
@@ -1432,7 +1458,7 @@ static bool splitWideRows(func::FuncOp func) {
                           shape[2] == 1 && formOf(to)->cols == 1 &&
                           formOf(to)->batch == 1 && to.getRank() >= 2;
     if (rowValue) {
-      // Returned as wide as the rows ([T, W], every column the row's value:
+      // Returned as wide as the rows ([T, Wp], every column the row's value:
       // the kernel's outputs share one indexing map); finishD2MSubgraphs
       // widens the dispatch's result to match and slices column 0 back (a
       // view of the first tile).
@@ -1443,11 +1469,17 @@ static bool splitWideRows(func::FuncOp func) {
                               b.getDenseI64ArrayAttr({1, 1, c})))
                        ->getResult(0);
       SmallVector<int64_t> wideShape(to.getShape());
-      wideShape.back() = W;
+      wideShape.back() = Wp;
       to = withShape(to, wideShape);
       widened.push_back(static_cast<int64_t>(i));
       it = vals.insert_or_assign(v, Val{wide, Kind::Every, {}}).first;
       shape = mlir::cast<RankedTensorType>(wide.getType()).getShape();
+    } else if (wrapped && formOf(to)->cols == W) {
+      // A wide result of a wrapped split: Wp wide (sliced back as a view).
+      SmallVector<int64_t> wideShape(to.getShape());
+      wideShape.back() = Wp;
+      to = withShape(to, wideShape);
+      widened.push_back(static_cast<int64_t>(i));
     }
     if (it == vals.end() || it->second.kind == Kind::Packed ||
         !it->second.segments.empty() || shape[2] != c || shape[0] != k ||
@@ -1789,10 +1821,11 @@ scalarConstant(ModuleOp moduleOp, Value v) {
 }
 
 // The dispatches of a subgraph splitWideRows widened results of
-// (libtt.widened_results: a row value returned as wide as the rows): their
-// output buffers and results widened, each old use reading column 0: a slice
-// of the first tile marked libtt.dead_input (nothing else reads the widened
-// buffer), which the runtime makes a view of it.
+// (libtt.widened_results: a row value returned as wide as the rows, and the
+// wide results of a wrapped split): their output buffers and results
+// widened, each old use reading the old columns (column 0, or the first W): a
+// slice of the first tiles marked libtt.dead_input (nothing else reads the
+// widened buffer), which the runtime makes a view of it.
 static void widenDispatches(ModuleOp moduleOp, func::FuncOp func) {
   auto widened = func->getAttrOfType<DenseI64ArrayAttr>("libtt.widened_results");
   if (!widened) {
