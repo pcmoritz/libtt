@@ -59,7 +59,8 @@ void prepareForOutlining(ModuleOp module);
 void addLeftoverD2MOnlyOps(ModuleOp module,
                            SmallVectorImpl<SmallVector<Operation *>> &groups);
 // After outlining: fails, naming the op, if an op only D2M runs (no TTNN
-// kernel: ttnn.quantize_rows) was left outside the subgraphs.
+// kernel: ttnn.quantize_rows, ttnn.rms_norm_gated) was left outside the
+// subgraphs.
 LogicalResult checkD2MOnlyOpsOutlined(ModuleOp module);
 
 // Makes each fusion group with head reshapes one the head-major rewrite
@@ -85,6 +86,16 @@ constexpr int64_t kQuantizeRowsTilesPerCore = 32;
 std::optional<int64_t> rowChunks(Operation *op, RankedTensorType type,
                                  int64_t minTiles,
                                  int64_t maxTilesPerCore = kNormTilesPerCore);
+// The gated RMS norms (ttir/ttnn.rms_norm_gated, which only D2M runs: no
+// TTNN kernel) D2M takes: heads of `group` columns in rows [T, H * group]
+// (T one tile row or whole tile rows: decode and prefill) with the gate read
+// from tile-aligned column gateOffset of [T, N]; or whole rows (width =
+// group), one tile row, or up to 8192 rows of up to 1024 columns. TTIR forms
+// the op only for these (RMSNormGatedFusing.cpp); other shapes keep the
+// norm's ops.
+bool gatedNormInD2M(Operation *op, RankedTensorType input, int64_t group,
+                    RankedTensorType gate, int64_t gateOffset);
+
 // A split of rows of `tiles` tiles whose only reductions are maxima: as
 // rowChunks, or wrapped, `chunks` cores (a rectangle) of `tilesPerChunk`
 // tiles each that cover the row past its end (chunks past it read its first

@@ -105,6 +105,45 @@ std::optional<int64_t> rowChunks(Operation *op, RankedTensorType t,
   return std::nullopt;
 }
 
+bool gatedNormInD2M(Operation *op, RankedTensorType input, int64_t group,
+                    RankedTensorType gate, int64_t gateOffset) {
+  const int64_t rank = input.getRank();
+  if (rank < 2 || group <= 0 || group % 32 != 0 ||
+      input.getShape().back() % group != 0 ||
+      !(input.getElementType().isBF16() || input.getElementType().isF32()) ||
+      !(gate.getElementType().isBF16() || gate.getElementType().isF32())) {
+    return false;
+  }
+  // Decode-sized (the outliner's limit): one tile row, few leading indices.
+  auto decode = [](RankedTensorType t) {
+    return t.getRank() >= 2 && t.getDimSize(t.getRank() - 2) <= 32 &&
+           batchOf(t) <= 32;
+  };
+  const int64_t width = input.getShape().back();
+  if (width == group) {
+    // Whole rows, the gate the input's shape: at decode D2M's own row
+    // reductions (up to 32 tiles, 64 in all) or a wide row split over cores;
+    // else rows [R, D] of up to 1024 columns, whole rows on each core
+    // (prefill's heads as rows: up to 8192).
+    if (gateOffset != 0 || gate.getShape() != input.getShape()) {
+      return false;
+    }
+    if (decode(input)) {
+      return (width <= 32 * 32 && tileCount(input) <= 64) ||
+             wideNormChunks(op, input).has_value();
+    }
+    return rank == 2 && width <= 32 * 32 && input.getDimSize(0) <= 8192;
+  }
+  // Heads [T, H * D] (blocks of a head and a tile row: tile
+  // reinterpretations), T one tile row or whole tile rows (prefill: up to the
+  // rows' 8192 heads-times-rows), the gate whole rows [T, N] read from
+  // tile-aligned column gate_offset.
+  const int64_t T = input.getDimSize(0);
+  return rank == 2 && gate.getRank() == 2 && gate.getDimSize(0) == T &&
+         (T <= 32 || (T % 32 == 0 && T * (width / group) <= 8192)) &&
+         gateOffset % 32 == 0 && gateOffset + width <= gate.getDimSize(1);
+}
+
 std::optional<RowSplit> wrappedRowSplit(Operation *op, int64_t tiles,
                                         int64_t maxTilesPerCore) {
   ttcore::DeviceAttr device = ttcore::lookupDevice(op);
@@ -1074,9 +1113,21 @@ static void narrowBeforeHeadSplits(ModuleOp moduleOp) {
 // A wide norm of one row of rows (isolateWideNorms outlines it, with its
 // residual add, alone; splitWideRows splits it).
 static bool isWideNorm(Operation *op) {
+  auto input = cast<RankedTensorType>(op->getOperand(0).getType());
+  if (auto gated = dyn_cast<RMSNormGatedOp>(op);
+      gated && gated.getWeight().getType().getNumElements() !=
+                   input.getShape().back()) {
+    return false;
+  }
   return isa<RMSNormOp, RMSNormGatedOp>(op) &&
-         d2m_fusion::wideNormChunks(
-             op, cast<RankedTensorType>(op->getOperand(0).getType()));
+         d2m_fusion::wideNormChunks(op, input);
+}
+
+// A gated norm of whole rows that are not wide (one tile row, or many rows
+// over cores), or of heads [T, H * D] (blocks of a head and a tile row): its
+// own group, without the quantization of its output.
+static bool isHeadNorm(Operation *op) {
+  return isa<RMSNormGatedOp>(op) && !isWideNorm(op);
 }
 
 // A decode norm of rows D2M takes whole: at most 32 rows of up to 32 tiles
@@ -1229,6 +1280,11 @@ static bool isSplitNorm(Operation *op) {
   return isWideNorm(op) || op->hasAttr("libtt.split_rows");
 }
 
+// The norms (and quantizations) the norms-only mode outlines.
+static bool isNormsOnlyAnchor(Operation *op) {
+  return isSplitNorm(op) || isHeadNorm(op);
+}
+
 // Without an anchor (or a split norm), the ops admitted only for splitting
 // (splitOnly) leave a group at its boundary; a group with one inside is not
 // outlined.
@@ -1359,7 +1415,8 @@ absorbBatchedConsumers(SmallVectorImpl<SmallVector<Operation *>> &groups) {
 // feeds it (taken out of `rest`; `op` last).
 static SmallVector<Operation *> takeNorm(Operation *op,
                                          llvm::SetVector<Operation *> &rest,
-                                         bool withResidual) {
+                                         bool withResidual,
+                                         bool withQuantize = true) {
   SmallVector<Operation *> alone;
   if (op->getNumOperands() > 1) {
     Value weightValue = op->getOperand(1);
@@ -1502,7 +1559,7 @@ static SmallVector<Operation *> takeNorm(Operation *op,
   // The float8 quantization of the norm's output (its own program
   // otherwise): after the norm, of the norm alone.
   for (Operation *u : op->getUsers()) {
-    if (isa<QuantizeRowsOp>(u) && rest.contains(u)) {
+    if (withQuantize && isa<QuantizeRowsOp>(u) && rest.contains(u)) {
       alone.push_back(u);
       rest.remove(u);
     }
@@ -1559,6 +1616,11 @@ static void isolateWideNorms(SmallVectorImpl<SmallVector<Operation *>> &groups) 
     }
     llvm::SetVector<Operation *> rest(group.begin(), group.end());
     for (Operation *op : group) {
+      if (isHeadNorm(op) && rest.contains(op)) {
+        out.push_back(takeNorm(op, rest, /*withResidual=*/false,
+                               /*withQuantize=*/false));
+        continue;
+      }
       bool wideNorm = isWideNorm(op);
       if (!wideNorm && !d2m_fusion::attnResChunks(op)) {
         // A narrow norm with a residual add: alone too, split over cores
@@ -1689,6 +1751,12 @@ void addLeftoverD2MOnlyOps(ModuleOp moduleOp,
                                      kQuantizeRowsTilesPerCore));
       }
       groups.push_back({op});
+    } else if (auto gated = dyn_cast<ttnn::RMSNormGatedOp>(op)) {
+      if (gatedNormInD2M(op, gated.getInput().getType(),
+                         gated.getWeight().getType().getNumElements(),
+                         gated.getGate().getType(), gated.getGateOffset())) {
+        groups.push_back({op});
+      }
     }
   });
 }
@@ -1700,13 +1768,16 @@ LogicalResult checkD2MOnlyOpsOutlined(ModuleOp moduleOp) {
       subgraphs.insert(main);
     }
   });
-  WalkResult result = moduleOp.walk([&](ttnn::QuantizeRowsOp op) {
+  WalkResult result = moduleOp.walk([&](Operation *op) {
+    if (!isa<ttnn::QuantizeRowsOp, ttnn::RMSNormGatedOp>(op)) {
+      return WalkResult::advance();
+    }
     auto func = op->getParentOfType<func::FuncOp>();
     if (func && subgraphs.contains(func)) {
       return WalkResult::advance();
     }
-    op.emitOpError("has no TTNN kernel and was not outlined into a D2M "
-                   "subgraph (d2m_fusion::quantizeRowsChunks)");
+    op->emitOpError("has no TTNN kernel and was not outlined into a D2M "
+                    "subgraph (d2m_fusion::quantizeRowsChunks, gatedNormInD2M)");
     return WalkResult::interrupt();
   });
   return failure(result.wasInterrupted());
@@ -1729,9 +1800,9 @@ void keepWideNormGroups(SmallVectorImpl<SmallVector<Operation *>> &groups) {
         })) {
       return false;
     }
-    return llvm::none_of(group, isSplitNorm) ||
+    return llvm::none_of(group, isNormsOnlyAnchor) ||
            !llvm::all_of(group, [](Operation *op) {
-             return isSplitNorm(op) ||
+             return isNormsOnlyAnchor(op) ||
                     isa<ReshapeOp, AddOp, SubtractOp, MultiplyOp, TypecastOp,
                         QuantizeRowsOp>(op);
            });

@@ -1,10 +1,10 @@
 """The gated RMS norm of linear-attention layers, as SGLang-TorchTPU's Qwen3.5
 and Qwen3.8 gated DeltaNet compute their output (PyTorch's pure RMSNormGated:
-FP32 math on BF16 operands, silu as z / (1 + exp(-z))), runs as one
-ttnn.rms_norm_gated and matches the FP32 math within a BF16 rounding; in the
-decode layer's form it reads the FP32 recurrence output and z in place from
-the qkvz projection, and makes the [tokens, heads * 128] rows out_proj
-reads."""
+FP32 math on BF16 operands, silu as z / (1 + exp(-z))), runs as one D2M
+program (ttnn.rms_norm_gated, outlined) and matches the FP32 math within a
+BF16 rounding; in the decode layer's form it reads the FP32 recurrence output
+and z in place from the qkvz projection, and makes the [tokens, heads * 128]
+rows out_proj reads (a block per head and tile row, prefill too)."""
 
 import jax
 import jax.numpy as jnp
@@ -57,9 +57,9 @@ def test_rms_norm_gated(trace, shape, tmp_path):
     got = np.asarray(run(*(jax.device_put(a, device) for a in (x, z, w))), np.float64)
     want = reference(x, z, w)
     np.testing.assert_allclose(got, want, rtol=2**-7, atol=1e-6)
-    irs = [path.read_text() for path in (tmp_path / "irs").glob("ttnn_*.mlir")]
-    assert irs and any("ttnn.rms_norm_gated" in ir for ir in irs), "the gated norm was not fused"
-    assert not any('"ttnn.rms_norm"' in ir for ir in irs), "an RMS norm ran as its own program"
+    (ir,) = [path.read_text() for path in (tmp_path / "irs").glob("ttnn_[0-9]*.mlir")]
+    assert ir.count('"ttnn.generic"') == 1, "the gated norm did not run as one program"
+    assert '"ttnn.rms_norm"' not in ir, "an RMS norm ran as its own program"
 
 
 HEADS, ALL_HEADS, DIM = 12, 32, 128
@@ -76,7 +76,8 @@ def gdn_output(core, qkvz, w):
     return gated_norm(x, z, w).reshape(tokens, HEADS * DIM)
 
 
-@pytest.mark.parametrize("tokens", [1, 4])
+# Decode, a speculative verify window, and 64- and 256-token prefill chunks.
+@pytest.mark.parametrize("tokens", [1, 4, 16, 64, 256])
 def test_rms_norm_gated_decode_layer(tokens, tmp_path):
     run = jax.jit(
         gdn_output, compiler_options={"optimization_level": "O0", "export_path": str(tmp_path)}
@@ -91,7 +92,9 @@ def test_rms_norm_gated_decode_layer(tokens, tmp_path):
     want = reference(core, z, w).reshape(tokens, HEADS * DIM)
     np.testing.assert_allclose(got, want, rtol=2**-7, atol=1e-6)
     (ir,) = [path.read_text() for path in (tmp_path / "irs").glob("ttnn_[0-9]*.mlir")]
-    assert ir.count('"ttnn.rms_norm_gated"') == 1, "the gated norm was not fused"
+    assert ir.count('"ttnn.generic"') == 1, "the gated norm did not run as one program"
+    for op in ("rms_norm", "silu", "multiply"):
+        assert f'"ttnn.{op}"' not in ir, f"ttnn.{op} ran outside the gated norm's program"
     assert '"ttnn.slice_static"' not in ir, "z was sliced instead of read in place"
 
 

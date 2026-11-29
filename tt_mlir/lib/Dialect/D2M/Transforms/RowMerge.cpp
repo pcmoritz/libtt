@@ -35,6 +35,7 @@
 #include "ttmlir/Dialect/D2M/Analysis/GridAnalysis.h"
 #include "ttmlir/Dialect/D2M/Analysis/TopKShardingStrategy.h"
 #include "ttmlir/Dialect/D2M/IR/D2MGenericRegionOps.h"
+#include "ttmlir/Dialect/TTCore/IR/Utils.h"
 #include "ttmlir/Dialect/D2M/IR/D2MOps.h"
 #include "ttmlir/Dialect/D2M/IR/D2MTraits.h"
 #include "ttmlir/Dialect/D2M/Transforms/Passes.h"
@@ -170,7 +171,41 @@ static void annotateRowMergeCandidates(ModuleOp module) {
         chunked |= op->getName().getStringRef() == "d2m.tile_chunk_allreduce";
       });
     }
-    const bool spread = !chunked && cols > 1 && (rows < 4 || transcendental);
+    bool spread = !chunked && cols > 1 && (rows < 4 || transcendental);
+    // More tile rows than the grid has (a prefill gated norm's 96): a
+    // virtual grid of R rows of cores, R dividing them, each core its rows'
+    // blocks; R times the spread's columns at most the cores (whole rows of
+    // the grid cover them, the extra cores recompute some blocks:
+    // getPhysicalGridExtent). Spread only if that is more cores than whole
+    // rows (it recomputes each row's reductions on every core of its row).
+    // 3072x128: 8x4 cores of 12 rows 73.7 us.
+    int64_t virtualRows = 0;
+    if (ttcore::DeviceAttr device = ttcore::lookupDevice(func);
+        device && !chunked) {
+      ArrayRef<int64_t> grid = device.getWorkerGrid().getShape();
+      if (rows > grid[0]) {
+        auto largestDivisor = [&](int64_t most) {
+          for (int64_t r = std::min(rows, most); r > 1; --r) {
+            if (rows % r == 0) {
+              return r;
+            }
+          }
+          return int64_t{1};
+        };
+        int64_t across = 1;
+        for (int64_t c = std::min(cols, grid[1]); spread && c > 1; --c) {
+          if (cols % c == 0) {
+            across = c;
+            break;
+          }
+        }
+        const int64_t cores = grid[0] * grid[1];
+        const int64_t whole = largestDivisor(cores);
+        const int64_t spreadRows = largestDivisor(cores / across);
+        spread = spread && spreadRows * across > whole;
+        virtualRows = spread ? spreadRows : whole;
+      }
+    }
     // Members feeding a reduction (directly or through other members, also
     // through views) must stay on whole rows.
     llvm::SmallPtrSet<Operation *, 16> feedsReduction;
@@ -213,6 +248,8 @@ static void annotateRowMergeCandidates(ModuleOp module) {
       if (chunked) {
         g->setAttr("d2m.chunk_rows",
                    chunks ? Attribute(chunks) : Attribute(b.getUnitAttr()));
+      } else if (virtualRows) {
+        g->setAttr("d2m.chunk_rows", b.getI64IntegerAttr(virtualRows));
       }
       if (keepRow) {
         g->setAttr("d2m.unsplit_dims", b.getI64ArrayAttr({1}));
@@ -326,7 +363,9 @@ static void mergeRowGroups(ModuleOp module) {
     MLIRContext *ctx = module.getContext();
     const bool spreadGroup = llvm::any_of(
         generics, [&](GenericOp g) { return g.getGrid() != first.getGrid(); });
+    // (A spread group on a virtual grid of rows indexes as spread.)
     const bool chunkGroup =
+        !spreadGroup &&
         mlir::isa_and_nonnull<IntegerAttr>(first->getAttr("d2m.chunk_rows"));
     auto mapFor = [&](Value v) {
       AffineExpr zero = getAffineConstantExpr(0, ctx);

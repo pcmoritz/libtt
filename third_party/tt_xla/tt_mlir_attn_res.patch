@@ -74,16 +74,16 @@ diff --git a/include/ttmlir/Target/TTNN/operations/normalization.fbs b/include/t
 +  out: tt.target.ttnn.TensorRef;
 +}
 +
- table RMSNormGatedOp {
-   input: tt.target.ttnn.TensorRef;
-   gate: tt.target.ttnn.TensorRef;
+ table LayerNormShardedMultiCoreProgramConfig {
+   compute_with_storage_grid_size: tt.target.ttnn.CoreCoord;
+   subblock_w: uint64;
 diff --git a/include/ttmlir/Target/TTNN/program.fbs b/include/ttmlir/Target/TTNN/program.fbs
 --- a/include/ttmlir/Target/TTNN/program.fbs
 +++ b/include/ttmlir/Target/TTNN/program.fbs
-@@ -155,6 +155,7 @@ union OpType {
+@@ -153,6 +153,7 @@ union OpType {
+   RMSNormForwardOp,
    RMSNormPreAllGatherOp,
    RMSNormOp,
-   RMSNormGatedOp,
 +  AttnResOp,
    ReshapeOp,
    SamplingOp,
@@ -148,8 +148,8 @@ diff --git a/lib/Conversion/TTIRToTTNN/TTIRToTTNN.cpp b/lib/Conversion/TTIRToTTN
 diff --git a/lib/Target/TTNN/TTNNToFlatbuffer.cpp b/lib/Target/TTNN/TTNNToFlatbuffer.cpp
 --- a/lib/Target/TTNN/TTNNToFlatbuffer.cpp
 +++ b/lib/Target/TTNN/TTNNToFlatbuffer.cpp
-@@ -2108,6 +2108,29 @@ createOp(FlatbufferObjectCache &cache, RMSNormGatedOp op) {
-       static_cast<uint32_t>(op.getGateOffset()));
+@@ -2094,6 +2094,29 @@ createOp(FlatbufferObjectCache &cache, DitRMSNormUnaryFusedOp op) {
+       computeConfig.value_or(0), output);
  }
  
 +::flatbuffers::Offset<::tt::target::ttnn::AttnResOp>
@@ -178,9 +178,9 @@ diff --git a/lib/Target/TTNN/TTNNToFlatbuffer.cpp b/lib/Target/TTNN/TTNNToFlatbu
  ::flatbuffers::Offset<::tt::target::ttnn::DistributedRMSNormOp>
  createOp(FlatbufferObjectCache &cache, DistributedRMSNormOp op) {
    auto input = cache.at<::tt::target::ttnn::TensorRef>(
-@@ -5771,6 +5794,10 @@ emitTTNNOperation(FlatbufferObjectCache &cache, Operation *op,
-     return createOperation(cache, createOp(cache, rmsNormGatedOp), debugString,
-                            locInfo);
+@@ -5740,6 +5763,10 @@ emitTTNNOperation(FlatbufferObjectCache &cache, Operation *op,
+     return createOperation(cache, createOp(cache, ditRMSNormUnaryFusedOp),
+                            debugString, locInfo);
    }
 +  if (auto attnResOp = dyn_cast<AttnResOp>(op)) {
 +    return createOperation(cache, createOp(cache, attnResOp), debugString,
@@ -197,12 +197,12 @@ diff --git a/runtime/lib/ttnn/program_executor.cpp b/runtime/lib/ttnn/program_ex
  #include "operations/normalization/layer_norm_pre_all_gather.h"
  #include "operations/normalization/rms_norm.h"
 +#include "operations/normalization/attn_res.h"
- #include "operations/normalization/rms_norm_gated.h"
  #include "operations/normalization/rms_norm_pre_all_gather.h"
  #include "operations/normalization/softmax.h"
-@@ -535,6 +536,9 @@ void ProgramExecutor::runOperation(const ::tt::target::ttnn::Operation *op) {
-     return operations::rms_norm_gated::run(op->type_as_RMSNormGatedOp(),
-                                            getContext());
+ #include "operations/pool/pool2d.h"
+@@ -529,6 +530,9 @@ void ProgramExecutor::runOperation(const ::tt::target::ttnn::Operation *op) {
+     return operations::dit_rms_norm_unary_fused::run(
+         op->type_as_DitRMSNormUnaryFusedOp(), getContext());
    }
 +  case ::tt::target::ttnn::OpType::AttnResOp: {
 +    return operations::attn_res::run(op->type_as_AttnResOp(), getContext());

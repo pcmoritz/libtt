@@ -1919,6 +1919,21 @@ diff --git a/lib/Dialect/D2M/Transforms/GenericFusion.cpp b/lib/Dialect/D2M/Tran
 diff --git a/lib/Dialect/D2M/Transforms/GridSelection.cpp b/lib/Dialect/D2M/Transforms/GridSelection.cpp
 --- a/lib/Dialect/D2M/Transforms/GridSelection.cpp
 +++ b/lib/Dialect/D2M/Transforms/GridSelection.cpp
+@@ -56,10 +56,10 @@ deriveVirtualGridAttrs(ArrayRef<int64_t> selectedGrid,
+   AffineMap forwardMap;
+   AffineMap inverseMap;
+   if (requiresVirtualization) {
+-    SmallVector<int64_t> physicalGridShape =
+-        utils::findLegalPhysicalGridForVolume(
+-            ttmlir::utils::volume<int64_t>(selectedGrid),
+-            effectiveTargetGridShape);
++    // libtt: or whole rows covering it (getPhysicalGridExtent).
++    SmallVector<int64_t> physicalGridShape(
++        ttmlir::d2m::utils::grids::getPhysicalGridExtent(
++            selectedGrid, effectiveTargetGridShape));
+     TT_assertv(!physicalGridShape.empty(),
+                "Unable to find 2D rect that can fit virtual grid {} within "
+                "device grid {}",
 @@ -942,6 +942,28 @@ public:
  
    void runOnOperation() override {
@@ -3158,7 +3173,77 @@ diff --git a/lib/Dialect/D2M/Utils/DstRegisterAnalysis.cpp b/lib/Dialect/D2M/Uti
 diff --git a/lib/Dialect/D2M/Utils/Utils.cpp b/lib/Dialect/D2M/Utils/Utils.cpp
 --- a/lib/Dialect/D2M/Utils/Utils.cpp
 +++ b/lib/Dialect/D2M/Utils/Utils.cpp
-@@ -910,9 +910,9 @@ SmallVector<Value> applyMap(Builder &builder, Location loc, AffineMap map,
+@@ -381,6 +381,37 @@ BoundingBox getProjectedBoundingBox(const BoundingBox &source, AffineMap map) {
+   TT_assert(map.getNumSymbols() == 0u);
+   TT_assert(source.start.size() == static_cast<size_t>(map.getNumDims()));
+   TT_assert(source.end.size() == static_cast<size_t>(map.getNumDims()));
++  // libtt: every point of a small box (a grid): the image of its corners is
++  // not the image's bounding box under floordiv / mod maps (a virtual grid on
++  // whole rows of cores covering it, grids::getPhysicalGridExtent).
++  int64_t points = 1;
++  for (auto [lo, hi] : llvm::zip_equal(source.start, source.end)) {
++    points *= hi - lo + 1;
++  }
++  if (points > 0 && points <= 65536 && map.getNumResults() > 0) {
++    SmallVector<int64_t> point(source.start);
++    BoundingBox result;
++    bool first = true;
++    for (int64_t n = 0; n < points; ++n) {
++      SmallVector<int64_t> mapped = map.compose(point);
++      if (first) {
++        result.start = mapped;
++        result.end = mapped;
++        first = false;
++      }
++      for (unsigned i = 0; i < mapped.size(); ++i) {
++        result.start[i] = std::min(result.start[i], mapped[i]);
++        result.end[i] = std::max(result.end[i], mapped[i]);
++      }
++      for (int64_t d = static_cast<int64_t>(point.size()) - 1; d >= 0; --d) {
++        if (++point[d] <= source.end[d]) {
++          break;
++        }
++        point[d] = source.start[d];
++      }
++    }
++    return result;
++  }
+   auto mappedStart = map.compose(source.start);
+   auto mappedEnd = map.compose(source.end);
+   TT_assert(mappedStart.size() == map.getNumResults());
+@@ -571,13 +602,27 @@ getGridMapsFromVirtualGridMapping(AffineMap forwardMap, AffineMap inverseMap,
+     return std::nullopt;
+   }
+ 
+-  SmallVector<int64_t> physicalGridShape =
+-      ttmlir::utils::evalShape(gridFwdMap, gridShape);
++  // libtt: the extent over every cell (a covering grid's last cell is not
++  // its last column).
++  SmallVector<int64_t> lo(gridShape.size(), 0), hi;
++  for (int64_t d : gridShape) {
++    hi.push_back(d - 1);
++  }
++  BoundingBox extent = getProjectedBoundingBox(BoundingBox{lo, hi}, gridFwdMap);
++  SmallVector<int64_t> physicalGridShape;
++  for (int64_t e : extent.end) {
++    physicalGridShape.push_back(e + 1);
++  }
+   ArrayRef<int64_t> physicalWorkerGridShape(physicalGridShape);
+   // The transformed map must cover the same worker count after collapsing the
+   // virtual grid back to physical device/core coordinates.
+-  if (ttmlir::utils::volume<int64_t>(physicalWorkerGridShape.drop_front()) !=
+-      ttmlir::utils::volume<int64_t>(gridShape)) {
++  // libtt: or whole rows covering it, the last one in part
++  // (grids::getPhysicalGridExtent).
++  const int64_t physicalVolume =
++      ttmlir::utils::volume<int64_t>(physicalWorkerGridShape.drop_front());
++  const int64_t virtualVolume = ttmlir::utils::volume<int64_t>(gridShape);
++  if (physicalVolume < virtualVolume ||
++      physicalVolume - virtualVolume >= physicalWorkerGridShape.back()) {
+     return std::nullopt;
+   }
+ 
+@@ -910,9 +955,9 @@ SmallVector<Value> applyMap(Builder &builder, Location loc, AffineMap map,
      // Break the map into respective gridY, gridX, offset "single result"
      // parts. AffineApply only supports single result affine maps.
      map = map.dropResults(0); // Drop the device index.
@@ -3171,6 +3256,33 @@ diff --git a/lib/Dialect/D2M/Utils/Utils.cpp b/lib/Dialect/D2M/Utils/Utils.cpp
      return {affineApply(gridY, index), affineApply(gridX, index),
              affineApply(offset, index)};
    }
+diff --git a/lib/Dialect/D2M/Utils/VirtualGrid.cpp b/lib/Dialect/D2M/Utils/VirtualGrid.cpp
+--- a/lib/Dialect/D2M/Utils/VirtualGrid.cpp
++++ b/lib/Dialect/D2M/Utils/VirtualGrid.cpp
+@@ -98,6 +98,17 @@ bool requiresVirtualGrid(llvm::ArrayRef<int64_t> gridShape,
+          gridShape[1] > deviceGridShape[1];
+ }
+ 
++// libtt: the target grid's whole rows that cover `volume` cores (see
++// getPhysicalGridExtent).
++static llvm::SmallVector<int64_t, 2>
++coveringPhysicalGrid(int64_t volume, llvm::ArrayRef<int64_t> targetGrid) {
++  const int64_t rows = (volume + targetGrid[1] - 1) / targetGrid[1];
++  if (rows > targetGrid[0]) {
++    return {};
++  }
++  return {rows, rows == 1 ? volume : targetGrid[1]};
++}
++
+ llvm::SmallVector<int64_t, 2>
+ getPhysicalGridExtent(llvm::ArrayRef<int64_t> virtualGrid,
+                       llvm::ArrayRef<int64_t> targetGrid) {
+@@ -119,4 +130,5 @@ getPhysicalGridExtent(llvm::ArrayRef<int64_t> virtualGrid,
+   return result;
+ }
+ 
++
+ } // namespace ttmlir::d2m::utils::grids
 diff --git a/lib/Dialect/SFPI/IR/SFPIDialect.cpp b/lib/Dialect/SFPI/IR/SFPIDialect.cpp
 --- a/lib/Dialect/SFPI/IR/SFPIDialect.cpp
 +++ b/lib/Dialect/SFPI/IR/SFPIDialect.cpp

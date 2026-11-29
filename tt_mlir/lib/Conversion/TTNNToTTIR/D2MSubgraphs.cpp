@@ -214,6 +214,77 @@ public:
       }
       return w;
     };
+    if constexpr (std::is_same_v<SrcOp, mlir::tt::ttnn::RMSNormGatedOp>) {
+      // Heads [T, H * D] (D the weight's width), the gate from column
+      // gate_offset of [T, N]: the norm of blocks [B, H, R, D] (B = T / 32
+      // tile rows of R = 32 rows, or one of T rows), the same tiles in the
+      // same order as [T, H * D] (tile (b, h * D / 32 + x) is block (b, h)'s
+      // x-th): tile reinterpretations, no head moves; each head of each tile
+      // row a block (prefill too).
+      const int64_t group =
+          mlir::cast<mlir::RankedTensorType>(adaptor.getWeight().getType())
+              .getNumElements();
+      if (group != width) {
+        const int64_t T = inT.getDimSize(0), H = width / group;
+        const int64_t B = T <= 32 ? 1 : T / 32, R = T <= 32 ? T : 32;
+        auto i32 = [](int64_t v) { return static_cast<int32_t>(v); };
+        auto blockReshape = [&](mlir::Value v,
+                                llvm::ArrayRef<int64_t> shape) -> mlir::Value {
+          auto t = mlir::cast<mlir::RankedTensorType>(v.getType());
+          auto r = rw.create<ttir::ReshapeOp>(
+              loc, retype(t, shape, t.getElementType()), v,
+              rw.getI32ArrayAttr(llvm::to_vector(
+                  llvm::map_range(shape, [&](int64_t d) { return i32(d); }))));
+          r->setAttr("libtt.tile_reinterpret", rw.getUnitAttr());
+          return r;
+        };
+        mlir::Value z = adaptor.getGate();
+        auto zt = mlir::cast<mlir::RankedTensorType>(z.getType());
+        const int64_t offset = static_cast<int64_t>(op.getGateOffset());
+        if (zt.getShape().back() != width) {
+          auto cols = rw.create<ttir::SliceStaticOp>(
+              loc, retype(zt, {T, width}, zt.getElementType()), z,
+              rw.getI32ArrayAttr({0, i32(offset)}),
+              rw.getI32ArrayAttr({i32(T), i32(offset + width)}),
+              rw.getI32ArrayAttr({1, 1}));
+          cols->setAttr("libtt.tile_slice", rw.getUnitAttr());
+          z = cols;
+        }
+        // (The casts after the reinterpretation: one merged generic.)
+        mlir::Value x4 =
+            asF32(blockReshape(adaptor.getInput(), {B, H, R, group}));
+        mlir::Value z4 = asF32(blockReshape(z, {B, H, R, group}));
+        auto t4 = mlir::cast<mlir::RankedTensorType>(x4.getType());
+        auto row4 = retype(t4, {B, H, R, 1}, f32);
+        mlir::Value sum = rw.create<ttir::SumOp>(
+            loc, row4, rw.create<ttir::MultiplyOp>(loc, t4, x4, x4),
+            /*keep_dim=*/true, rw.getI32ArrayAttr({3}));
+        mlir::Value mean = rw.create<ttir::MultiplyOp>(
+            loc, row4, sum, scalar(1.0f / static_cast<float>(group), 4));
+        mlir::Value rstd = rw.create<ttir::RsqrtOp>(
+            loc, row4, rw.create<ttir::AddOp>(loc, row4, mean, scalar(eps, 4)));
+        // (Through the outliner's [1, D] -> [D] weight reshape.)
+        mlir::Value w = adaptor.getWeight();
+        if (auto flat = w.getDefiningOp<ttir::ReshapeOp>();
+            flat && mlir::cast<mlir::RankedTensorType>(flat.getInput().getType())
+                            .getNumElements() == group) {
+          w = flat.getInput();
+        }
+        w = asF32(blockReshape(w, {1, 1, 1, group}));
+        mlir::Value weighted = rw.create<ttir::MultiplyOp>(
+            loc, t4, rw.create<ttir::MultiplyOp>(loc, t4, x4, rstd), w);
+        mlir::Value y = rw.create<ttir::MultiplyOp>(
+            loc, t4, weighted, rw.create<ttir::SiluOp>(loc, t4, z4));
+        if (!outType.getElementType().isF32()) {
+          // (Conservative: a later widening must not fold the rounding away.)
+          y = rw.create<ttir::TypecastOp>(
+              loc, retype(outType, {B, H, R, group}, outType.getElementType()),
+              y, /*conservative_folding=*/true);
+        }
+        rw.replaceOp(op, blockReshape(y, {T, width}));
+        return mlir::success();
+      }
+    }
     mlir::Value x = asF32(adaptor.getInput());
     auto xt = mlir::cast<mlir::RankedTensorType>(x.getType());
     llvm::SmallVector<int64_t> rowShape(xt.getShape());

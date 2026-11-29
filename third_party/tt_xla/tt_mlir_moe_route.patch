@@ -71,8 +71,8 @@ diff --git a/include/ttmlir/Target/TTNN/operations/normalization.fbs b/include/t
 diff --git a/include/ttmlir/Target/TTNN/program.fbs b/include/ttmlir/Target/TTNN/program.fbs
 --- a/include/ttmlir/Target/TTNN/program.fbs
 +++ b/include/ttmlir/Target/TTNN/program.fbs
-@@ -157,6 +157,7 @@ union OpType {
-   RMSNormGatedOp,
+@@ -155,6 +155,7 @@ union OpType {
+   RMSNormOp,
    AttnResOp,
    L2ClipOp,
 +  MoeRouteOp,
@@ -119,8 +119,8 @@ diff --git a/lib/Conversion/TTIRToTTNN/TTIRToTTNN.cpp b/lib/Conversion/TTIRToTTN
 diff --git a/lib/Target/TTNN/TTNNToFlatbuffer.cpp b/lib/Target/TTNN/TTNNToFlatbuffer.cpp
 --- a/lib/Target/TTNN/TTNNToFlatbuffer.cpp
 +++ b/lib/Target/TTNN/TTNNToFlatbuffer.cpp
-@@ -2108,6 +2108,26 @@ createOp(FlatbufferObjectCache &cache, RMSNormGatedOp op) {
-       static_cast<uint32_t>(op.getGateOffset()));
+@@ -2094,6 +2094,26 @@ createOp(FlatbufferObjectCache &cache, DitRMSNormUnaryFusedOp op) {
+       computeConfig.value_or(0), output);
  }
  
 +::flatbuffers::Offset<::tt::target::ttnn::MoeRouteOp>
@@ -146,9 +146,9 @@ diff --git a/lib/Target/TTNN/TTNNToFlatbuffer.cpp b/lib/Target/TTNN/TTNNToFlatbu
  ::flatbuffers::Offset<::tt::target::ttnn::L2ClipOp>
  createOp(FlatbufferObjectCache &cache, L2ClipOp op) {
    auto tensor = [&](Value value) {
-@@ -5816,6 +5836,10 @@ emitTTNNOperation(FlatbufferObjectCache &cache, Operation *op,
-     return createOperation(cache, createOp(cache, rmsNormGatedOp), debugString,
-                            locInfo);
+@@ -5785,6 +5805,10 @@ emitTTNNOperation(FlatbufferObjectCache &cache, Operation *op,
+     return createOperation(cache, createOp(cache, ditRMSNormUnaryFusedOp),
+                            debugString, locInfo);
    }
 +  if (auto moeRouteOp = dyn_cast<MoeRouteOp>(op)) {
 +    return createOperation(cache, createOp(cache, moeRouteOp), debugString,
@@ -165,12 +165,12 @@ diff --git a/runtime/lib/ttnn/program_executor.cpp b/runtime/lib/ttnn/program_ex
  #include "operations/normalization/attn_res.h"
  #include "operations/normalization/l2_clip.h"
 +#include "operations/normalization/moe_route.h"
- #include "operations/normalization/rms_norm_gated.h"
  #include "operations/normalization/rms_norm_pre_all_gather.h"
  #include "operations/normalization/softmax.h"
-@@ -537,6 +538,9 @@ void ProgramExecutor::runOperation(const ::tt::target::ttnn::Operation *op) {
-     return operations::rms_norm_gated::run(op->type_as_RMSNormGatedOp(),
-                                            getContext());
+ #include "operations/pool/pool2d.h"
+@@ -531,6 +532,9 @@ void ProgramExecutor::runOperation(const ::tt::target::ttnn::Operation *op) {
+     return operations::dit_rms_norm_unary_fused::run(
+         op->type_as_DitRMSNormUnaryFusedOp(), getContext());
    }
 +  case ::tt::target::ttnn::OpType::MoeRouteOp: {
 +    return operations::moe_route::run(op->type_as_MoeRouteOp(), getContext());

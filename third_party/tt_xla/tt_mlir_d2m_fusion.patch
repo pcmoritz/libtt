@@ -1062,7 +1062,7 @@ diff --git a/lib/Dialect/D2M/Analysis/GridAnalysis.cpp b/lib/Dialect/D2M/Analysi
      perOperandTargetGrids.push_back(opTarget);
    }
  
-@@ -461,6 +483,26 @@ GenericGridAnalysisResult GridAnalysis::analyzeGenericOp(
+@@ -461,6 +483,28 @@ GenericGridAnalysisResult GridAnalysis::analyzeGenericOp(
      physicalShapes.push_back(physShape);
      auto optimalGrid =
          utils::computeOptimalGrid(operandType, physShape, targetGrid);
@@ -1070,11 +1070,13 @@ diff --git a/lib/Dialect/D2M/Analysis/GridAnalysis.cpp b/lib/Dialect/D2M/Analysi
 +    // one chunk (tile row) per core, on a virtual grid when there are more
 +    // chunks than grid rows.
 +    // With the chunk count (libtt.chunks): k rows of cores, broadcast
-+    // operands on one.
++    // operands on one; a spread member keeps its columns (RowMerge.cpp: rows
++    // past the grid's on a virtual grid).
 +    auto chunkCount = genericOp->getAttrOfType<IntegerAttr>("d2m.chunk_rows");
 +    if (chunkCount && physShape.size() == 2) {
 +      const int64_t k = chunkCount.getInt();
-+      optimalGrid = {physShape[0] % k == 0 ? k : 1, 1};
++      const int64_t columns = optimalGrid.size() == 2 ? optimalGrid[1] : 1;
++      optimalGrid = {physShape[0] % k == 0 ? k : 1, columns};
 +    } else if (genericOp->hasAttr("d2m.chunk_rows") && physShape.size() == 2) {
 +      const int64_t volume = ttmlir::utils::volume<int64_t>(targetGridShape);
 +      for (int64_t f = std::min(physShape[0], volume); f >= 1; --f) {
@@ -1323,6 +1325,24 @@ diff --git a/lib/Dialect/D2M/Utils/DstRegisterAnalysis.cpp b/lib/Dialect/D2M/Uti
    if (!singleTileOutputValues.empty()) {
      generic.emitOpError(
          "expected all linalg.generic outputs in a region to have shard size 1");
+diff --git a/lib/Dialect/D2M/Utils/VirtualGrid.cpp b/lib/Dialect/D2M/Utils/VirtualGrid.cpp
+--- a/lib/Dialect/D2M/Utils/VirtualGrid.cpp
++++ b/lib/Dialect/D2M/Utils/VirtualGrid.cpp
+@@ -123,6 +123,14 @@ getPhysicalGridExtent(llvm::ArrayRef<int64_t> virtualGrid,
+ 
+   auto result =
+       mlir::tt::d2m::utils::findLegalPhysicalGridForVolume(volume, targetGrid);
++  if (result.empty()) {
++    // libtt: no rectangle of exactly that many cores: whole rows of the
++    // target grid covering it (createCoreVirtMaps fills them row-major; the
++    // inverse map takes each extra core to a cell another core has, which it
++    // computes again: only for kernels without cross-core exchanges, the
++    // rows of a d2m.chunk_rows count, RowMerge.cpp).
++    result = coveringPhysicalGrid(volume, targetGrid);
++  }
+   TT_assertv(!result.empty(),
+              "Virtual grid volume {} has no valid 2D factorization within "
+              "target grid [{}, {}]",
 diff --git a/lib/Dialect/TTIR/Transforms/DecomposeComplexReshape.cpp b/lib/Dialect/TTIR/Transforms/DecomposeComplexReshape.cpp
 --- a/lib/Dialect/TTIR/Transforms/DecomposeComplexReshape.cpp
 +++ b/lib/Dialect/TTIR/Transforms/DecomposeComplexReshape.cpp
@@ -1531,7 +1551,7 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialec
  #include "ttmlir/Dialect/TTCore/IR/TTCoreOpsTypes.h"
  #include "ttmlir/Dialect/TTCore/IR/Utils.h"
  #include "ttmlir/Dialect/TTNN/IR/TTNNOps.h"
-@@ -67,14 +68,276 @@ public:
+@@ -67,14 +68,272 @@ public:
      if (!op) {
        return false;
      }
@@ -1558,12 +1578,21 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialec
 +      return d2m_fusion::quantizeRowsChunks(op, quantize.getInput().getType())
 +          .has_value();
 +    }
++    // libtt: gated RMS norms, which only D2M runs (decode heads, or rows up
++    // to prefill sizes: d2m_fusion::gatedNormInD2M), decomposed in
++    // TTNN->TTIR.
++    if (auto gated = dyn_cast<RMSNormGatedOp>(op)) {
++      return d2m_fusion::gatedNormInD2M(
++          op, gated.getInput().getType(),
++          gated.getWeight().getType().getNumElements(),
++          gated.getGate().getType(), gated.getGateOffset());
++    }
 +    // libtt: ops D2M takes only split over cores with their group
 +    // (d2m_fusion::isSplitRowOp: low-rank decode matmuls, whose weights are
 +    // whole rows, last-dim concats, batch repeats, slices and reshapes).
 +    if (d2m_fusion::isSplitRowOp(op)) {
-       return true;
-     }
++      return true;
++    }
 +    // Keep large tensors on TTNN: the generic currently stages whole
 +    // operands in L1 on one core.
 +    for (Value v : llvm::concat<Value>(op->getOperands(), op->getResults())) {
@@ -1757,24 +1786,11 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialec
 +                  ReciprocalOp, TanhOp>(op)) {
 +      return true;
 +    }
-+    // libtt: RMS norms (and the SiLU-gated one) over whole
-+    // rows of up to 32 tiles with a row-wide weight, decomposed in
-+    // TTNN->TTIR (TTNNToTTIRNormDecomposition).
-+    if (mlir::isa<RMSNormOp, RMSNormGatedOp>(op)) {
++    // libtt: RMS norms over whole rows of up to 32 tiles with a row-wide
++    // weight, decomposed in TTNN->TTIR (TTNNToTTIRNormDecomposition).
++    if (auto norm = dyn_cast<RMSNormOp>(op)) {
 +      auto input = cast<RankedTensorType>(op->getOperand(0).getType());
-+      Value weight, bias, gate;
-+      if (auto norm = dyn_cast<RMSNormOp>(op)) {
-+        weight = norm.getWeight();
-+        bias = norm.getBias();
-+      } else {
-+        auto gated = cast<RMSNormGatedOp>(op);
-+        weight = gated.getWeight();
-+        gate = gated.getGate();
-+        if (gated.getGateOffset() != 0 ||
-+            gate.getType() != op->getOperand(0).getType()) {
-+          return false;
-+        }
-+      }
++      Value weight = norm.getWeight(), bias = norm.getBias();
 +      // Decode-sized: larger ones overflowed L1 (whole rows per core), but
 +      // for one tile row of more than 32 tiles, reduced in chunks over cores
 +      // (d2m_fusion::wideNormChunks). The weight is optional (Inkling 2's
@@ -1787,8 +1803,8 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialec
 +                         input.getShape().back())) {
 +        return false;
 +      }
-+      return true;
-+    }
+       return true;
+     }
 +    // libtt: Inkling 2's attention residuals at decode over a wide row
 +    // (d2m_fusion::attnResChunks), decomposed in TTNN->TTIR.
 +    if (mlir::isa<AttnResOp>(op)) {
@@ -1814,7 +1830,7 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialec
      // Eltwise binary ops.
      if (mlir::isa<AddOp, DivideOp, MultiplyOp, SubtractOp, EqualOp, NotEqualOp,
                    GreaterEqualOp, LessEqualOp, LessThanOp, GreaterThanOp,
-@@ -84,7 +347,7 @@ public:
+@@ -84,7 +343,7 @@ public:
        return true;
      }
  
@@ -1823,7 +1839,7 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialec
        return true;
      }
  
-@@ -139,7 +402,12 @@ private:
+@@ -139,7 +398,12 @@ private:
        }
        FusionGroup group = buildFusionGroup(exitOp);
  
@@ -1837,7 +1853,7 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialec
          for (Operation *op : group) {
            visitedOps.insert(op);
          }
-@@ -256,12 +524,24 @@ public:
+@@ -256,12 +520,24 @@ public:
  
    void runOnOperation() final {
      ModuleOp moduleOp = getOperation();
@@ -1865,7 +1881,7 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialec
  
      IRRewriter rewriter(&getContext());
      for (unsigned groupIdx = 0; groupIdx < fusionGroups.size(); ++groupIdx) {
-@@ -270,6 +550,10 @@ public:
+@@ -270,6 +546,10 @@ public:
          return;
        }
      }
@@ -1876,7 +1892,7 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialec
    }
  
  private:
-@@ -386,7 +670,14 @@ private:
+@@ -386,7 +666,14 @@ private:
      // Create private function at module scope.
      auto funcOp = func::FuncOp::create(loc, funcName, funcType);
      funcOp.setPrivate();
@@ -1892,7 +1908,7 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialec
      Block *funcBlock = funcOp.addEntryBlock();
      rewriter.setInsertionPointToStart(funcBlock);
  
-@@ -417,6 +708,25 @@ private:
+@@ -417,6 +704,25 @@ private:
            r.setShapeAttr(rewriter.getI32ArrayAttr(
                llvm::to_vector_of<int32_t>(r.getResult().getType().getShape())));
          }
@@ -1918,7 +1934,7 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialec
        }
      }
      llvm::SmallVector<Value> returnValues;
-@@ -461,3 +771,11 @@ private:
+@@ -461,3 +767,11 @@ private:
  } // namespace
  
  } // namespace mlir::tt::ttnn
@@ -2037,7 +2053,7 @@ diff --git a/lib/Target/TTKernel/TTKernelToCpp.cpp b/lib/Target/TTKernel/TTKerne
 diff --git a/lib/Target/TTNN/TTNNToFlatbuffer.cpp b/lib/Target/TTNN/TTNNToFlatbuffer.cpp
 --- a/lib/Target/TTNN/TTNNToFlatbuffer.cpp
 +++ b/lib/Target/TTNN/TTNNToFlatbuffer.cpp
-@@ -3544,8 +3544,9 @@ createSliceOp(FlatbufferObjectCache &cache, SliceOp op) {
+@@ -3530,8 +3530,9 @@ createSliceOp(FlatbufferObjectCache &cache, SliceOp op) {
    auto step =
        mlir::tt::toFlatbuffer<mlir::IntegerAttr, int64_t>(cache, op.getStep());
  
