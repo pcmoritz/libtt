@@ -91,6 +91,41 @@ diff --git a/include/ttmlir/Dialect/TTNN/IR/TTNNOpsEnums.td b/include/ttmlir/Dia
  def TTNN_UnaryOpType_Erfinv  : I32EnumAttrCase<"Erfinv", 44, "erfinv">;
  def TTNN_UnaryOpType_I0  : I32EnumAttrCase<"I0", 45, "i0">;
  def TTNN_UnaryOpType_I1  : I32EnumAttrCase<"I1", 46, "i1">;
+diff --git a/include/ttmlir/Support/IRHasher.h b/include/ttmlir/Support/IRHasher.h
+--- a/include/ttmlir/Support/IRHasher.h
++++ b/include/ttmlir/Support/IRHasher.h
+@@ -7,6 +7,7 @@
+ 
+ #include "mlir/Dialect/Func/IR/FuncOps.h"
+ #include "mlir/IR/BuiltinOps.h"
++#include "mlir/IR/SymbolTable.h"
+ #include "mlir/Interfaces/SideEffectInterfaces.h"
+ #include "llvm/ADT/DenseMap.h"
+ #include "llvm/ADT/STLExtras.h"
+@@ -66,6 +67,23 @@ inline std::string hashFuncOp(func::FuncOp func) {
+ 
+   func.print(os, flags);
+ 
++  // Generic programs reference kernel functions through attributes rather
++  // than func.call. Their bodies must participate in the cache key too:
++  // generated symbol names can be identical for different computations.
++  if (auto uses = SymbolTable::getSymbolUses(func)) {
++    for (const SymbolTable::SymbolUse &use : *uses) {
++      if (isa<func::CallOp>(use.getUser())) {
++        continue; // Already included through callee_hash above.
++      }
++      if (auto callee = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(
++              use.getUser(), use.getSymbolRef());
++          callee && callee != func) {
++        os << "\nreferenced_function " << use.getSymbolRef() << ' '
++           << hashFuncOp(callee);
++      }
++    }
++  }
++
+   auto digest = llvm::SHA256::hash(llvm::ArrayRef<uint8_t>(
+       reinterpret_cast<const uint8_t *>(irBuffer.data()), irBuffer.size()));
+ 
 diff --git a/include/ttmlir/Target/TTKernel/TTKernelIncludesMap.h b/include/ttmlir/Target/TTKernel/TTKernelIncludesMap.h
 --- a/include/ttmlir/Target/TTKernel/TTKernelIncludesMap.h
 +++ b/include/ttmlir/Target/TTKernel/TTKernelIncludesMap.h

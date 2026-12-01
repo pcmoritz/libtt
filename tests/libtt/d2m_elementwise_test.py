@@ -167,6 +167,28 @@ def test_broadcast_layouts(operand, result, d2m, tmp_path):
     check(got, [x * w + z], BF16_TOL)
 
 
+def weight(w):
+    """Marks w as a weight, prepared once (const-eval) rather than per call."""
+    return jax.ffi.ffi_call("tt.weight_dtype_override", jax.ShapeDtypeStruct(w.shape, w.dtype))(
+        w, **{"ttcore.weight_dtype": "bf16"}
+    )
+
+
+# Const-eval results are cached under a hash of the const-eval function, which
+# left out the D2M kernels it calls: two programs preparing the same weights
+# with exp and with tanh shared one result (the second got exp's).
+def test_const_eval_kernels(tmp_path):
+    x = inputs((32, 256), count=1)[0]
+    p, q, r = inputs((256, 256), seed=1)
+    for i, (jf, nf) in enumerate([(jnp.exp, np.exp), (jnp.tanh, np.tanh)]):
+        got, generics = run_d2m(
+            lambda x, p, q, r: x @ (jf(weight(p)) * weight(q) + weight(r)), [x, p, q, r], tmp_path / str(i)
+        )
+        assert generics >= 1
+        xd, pd, qd, rd = as_f64([x, p, q, r])
+        check(got, [xd @ (nf(pd) * qd + rd)], 3e-2)
+
+
 # FPU binaries and the kernel profiler header use tt-metal's current API (no
 # kernel compiled before).
 @pytest.mark.parametrize("shape", [(32, 32), (1024, 1024), (3, 7, 96)])
