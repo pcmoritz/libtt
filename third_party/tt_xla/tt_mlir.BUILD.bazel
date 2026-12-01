@@ -1324,11 +1324,13 @@ cc_library(
             # enable_create_d2m_subgraphs, elementwise chains) compiled to
             # generated kernels.
             "lib/Dialect/D2M/**/*.cpp",
+            "lib/Dialect/SFPI/**/*.cpp",
             "lib/Conversion/TTIRToD2M/**/*.cpp",
             "lib/Conversion/D2MToTTKernel/**/*.cpp",
             "lib/Conversion/D2MToTTNN/**/*.cpp",
             "lib/Conversion/D2MToTTMetal/**/*.cpp",
             "lib/Conversion/TTKernelToEmitC/**/*.cpp",
+            "lib/Conversion/SFPIToEmitC/**/*.cpp",
             "lib/Conversion/ArithToD2MTileOps/**/*.cpp",
             "lib/Conversion/MathToD2MTileOps/**/*.cpp",
             "lib/Target/TTKernel/**/*.cpp",

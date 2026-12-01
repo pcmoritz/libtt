@@ -164,9 +164,9 @@ public:
 };
 
 // The most rows any value of the subgraph has in a tile row (its
-// second-to-last dim). At most 16 (decode), the DMAs of its kernels move
-// only those rows (D2MToTTKernel); the padding rows of the results are left
-// unspecified.
+// second-to-last dim). At most 16 (decode), the SFPU chains of its kernels
+// compute only those rows (D2MToTTKernel); the padding rows of the results
+// are left unspecified.
 void annotateTileRows(func::FuncOp f) {
   int64_t rows = 1;
   auto visit = [&](Value v) {

@@ -70,6 +70,21 @@ struct RowLayout {
 RowLayout rowMergeLayout(int64_t rows, int64_t cols, bool transcendental,
                          ArrayRef<int64_t> grid);
 
+//===----------------------------------------------------------------------===//
+// ConvertD2MToTTKernel (lib/Conversion/D2MToTTKernel/SFPUChains.cpp)
+//===----------------------------------------------------------------------===//
+
+// Fuses runs of elementwise SFPU tile ops into one pass of SFPI ops each
+// (a ttkernel.invoke_sfpi region), in compute kernels with FP32 DST.
+void fuseSFPUChains(func::FuncOp kernel);
+
+//===----------------------------------------------------------------------===//
+// TTKernelToCpp (lib/Target/TTKernel/SFPUHelpers.cpp)
+//===----------------------------------------------------------------------===//
+
+// C++ emitted into kernels with fused SFPU chains: the helpers they call.
+llvm::StringRef sfpuChainHelpers();
+
 } // namespace mlir::tt::d2m_fusion
 
 #endif // TTMLIR_D2MFUSION_H
