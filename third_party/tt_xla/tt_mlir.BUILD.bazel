@@ -1320,8 +1320,8 @@ cc_library(
             "lib/Dialect/TTKernel/**/*.cpp",
             "lib/Dialect/TTMetal/**/*.cpp",
             "lib/Dialect/TTNN/**/*.cpp",
-            # The D2M stack, for ttnn.d2m_subgraph: with
-            # enable_create_d2m_subgraphs, elementwise chains compiled to
+            # The D2M stack, for ttnn.d2m_subgraph: gated RMS norms (and with
+            # enable_create_d2m_subgraphs, elementwise chains) compiled to
             # generated kernels.
             "lib/Dialect/D2M/**/*.cpp",
             "lib/Conversion/TTIRToD2M/**/*.cpp",

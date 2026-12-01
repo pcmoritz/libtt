@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ttmlir/Dialect/TTIR/Transforms/Fusing/RMSNormGatedFusing.h"
+#include "ttmlir/D2MFusion.h"
 
 #include <optional>
 #include <tuple>
@@ -183,13 +184,14 @@ RMSNormGatedFusing::matchAndRewrite(MultiplyOp op,
     }
     // The op makes a typecast result in its type, and a reshape of it to
     // rows of several groups (heads) in that layout.
-    Operation *root = op;
+    Operation *rowsRoot = op;
     Type element = type.getElementType();
     if (auto cast = dyn_cast_or_null<TypecastOp>(singleUser(op.getResult()));
         cast && isFloat(cast.getResult())) {
-      root = cast;
+      rowsRoot = cast;
       element = typeOf(cast.getResult()).getElementType();
     }
+    Operation *root = rowsRoot;
     while (auto reshape =
                dyn_cast_or_null<ReshapeOp>(singleUser(root->getResult(0)))) {
       if (typeOf(reshape.getResult()).getRank() == 0 ||
@@ -198,16 +200,37 @@ RMSNormGatedFusing::matchAndRewrite(MultiplyOp op,
       }
       root = reshape;
     }
-    ArrayRef<int64_t> shape = typeOf(root->getResult(0)).getShape();
-    const int64_t width = shape.back();
-    // A gate of whole rows of a wider tensor (with the output's leading
-    // dimensions) is read in place from its columns.
+    // Only D2M runs the op (no TTNN kernel), so it forms one in a shape D2M
+    // takes (d2m_fusion::gatedNormInD2M): the rows of heads (a gate of whole
+    // rows of a wider tensor read in place from its columns), else the rows
+    // before those reshapes (prefill: one head a row); else the ops stay.
     const Location loc = op.getLoc();
+    std::optional<std::pair<Value, int64_t>> columns;
+    bool inPlace = false;
+    auto takes = [&](Operation *candidate) {
+      ArrayRef<int64_t> shape = typeOf(candidate->getResult(0)).getShape();
+      const int64_t width = shape.back();
+      columns = columnsOf(gate, product(shape.drop_back()), width);
+      inPlace = columns && columns->second % 32 == 0 &&
+                typeOf(columns->first).getShape().drop_back() ==
+                    shape.drop_back();
+      RankedTensorType gateType =
+          inPlace ? typeOf(columns->first)
+                  : RankedTensorType::get(shape, typeOf(gate).getElementType());
+      return d2m_fusion::gatedNormInD2M(
+          RankedTensorType::get(shape, typeOf(input).getElementType()),
+          group, gateType, inPlace ? columns->second : 0);
+    };
+    if (!takes(root)) {
+      if (root == rowsRoot || !takes(rowsRoot)) {
+        continue;
+      }
+      root = rowsRoot;
+    }
+    ArrayRef<int64_t> shape = typeOf(root->getResult(0)).getShape();
     rewriter.setInsertionPoint(root);
     int64_t gateOffset = 0;
-    auto columns = columnsOf(gate, product(shape.drop_back()), width);
-    if (columns && columns->second % 32 == 0 &&
-        typeOf(columns->first).getShape().drop_back() == shape.drop_back()) {
+    if (inPlace) {
       std::tie(gate, gateOffset) = *columns;
     } else {
       gate = withShape(rewriter, loc, gate, shape);
@@ -215,7 +238,8 @@ RMSNormGatedFusing::matchAndRewrite(MultiplyOp op,
     auto fused = rewriter.create<RMSNormGatedOp>(
         loc, RankedTensorType::get(shape, element, type.getEncoding()),
         withShape(rewriter, loc, input, shape), gate,
-        weight, norm.getEpsilonAttr(),
+        // (The weight as one row [1, D]: D2M's subgraph arguments are rows.)
+        withShape(rewriter, loc, weight, {1, group}), norm.getEpsilonAttr(),
         rewriter.getI64IntegerAttr(gateOffset));
     rewriter.replaceOp(root, fused.getResult());
     return success();

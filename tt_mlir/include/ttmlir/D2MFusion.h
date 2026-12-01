@@ -1,0 +1,57 @@
+// SPDX-FileCopyrightText: © 2026 libtt authors
+// SPDX-License-Identifier: Apache-2.0
+
+// libtt's extensions of tt-mlir's D2M subgraph fusion (TTNN ops outlined into
+// D2M subgraphs and compiled to generated kernels), in pipeline order. Each
+// group is called from the upstream pass named in its heading
+// (tt_mlir_d2m.patch); the definitions are in the libtt sources named there.
+// Gated RMS norms (ttnn.rms_norm_gated, which has no TTNN kernel) always go
+// through it; with D2M fusion on (enable_create_d2m_subgraphs), upstream's
+// elementwise chains too.
+
+#ifndef TTMLIR_D2MFUSION_H
+#define TTMLIR_D2MFUSION_H
+
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/PatternMatch.h"
+#include "mlir/Transforms/DialectConversion.h"
+
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringRef.h"
+
+#include <cstdint>
+
+namespace mlir::tt::d2m_fusion {
+
+//===----------------------------------------------------------------------===//
+// TTNNCreateD2MSubgraphs (lib/Dialect/TTNN/Transforms/D2MSubgraphGroups.cpp)
+//===----------------------------------------------------------------------===//
+
+// Whether D2M takes a gated RMS norm of `input` over groups of `group`
+// columns, its gate read from column `gate_offset` of `gate`: libtt's TTIR
+// fusion forms ttir.rms_norm_gated only then (the op has no TTNN kernel).
+bool gatedNormInD2M(RankedTensorType input, int64_t group,
+                    RankedTensorType gate, int64_t gateOffset);
+// Each gated RMS norm, a group of its own.
+SmallVector<SmallVector<Operation *>> gatedNormGroups(ModuleOp module);
+// Fails on a gated RMS norm left after the D2M stage (outside the D2M
+// subgraphs): its flatbuffer would hold no op.
+LogicalResult checkD2MOnlyOpsOutlined(ModuleOp module);
+
+//===----------------------------------------------------------------------===//
+// ConvertTTNNToTTIR (lib/Conversion/TTNNToTTIR/D2MSubgraphs.cpp)
+//===----------------------------------------------------------------------===//
+
+// Gated RMS norms as their FP32 primitives.
+void populateD2MSubgraphPatterns(MLIRContext *ctx, RewritePatternSet &patterns,
+                                 TypeConverter &typeConverter);
+// After the conversion: each subgraph's tile rows (libtt.tile_rows) and
+// identical subgraphs deduplicated.
+void finishD2MSubgraphs(ModuleOp module, ArrayRef<func::FuncOp> d2mSubgraphs);
+
+} // namespace mlir::tt::d2m_fusion
+
+#endif // TTMLIR_D2MFUSION_H

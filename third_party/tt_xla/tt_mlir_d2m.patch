@@ -49,6 +49,49 @@ diff --git a/include/ttmlir/Dialect/D2M/Utils/DstRegisterAnalysis.h b/include/tt
  struct DSTPackingPerResultInfo {
    int64_t numDstFlips = 0;
    int64_t numTilesPerFlip = 0;
+diff --git a/include/ttmlir/Dialect/TTIR/Transforms/EraseInverseOps/EraseInverseOps.h b/include/ttmlir/Dialect/TTIR/Transforms/EraseInverseOps/EraseInverseOps.h
+--- a/include/ttmlir/Dialect/TTIR/Transforms/EraseInverseOps/EraseInverseOps.h
++++ b/include/ttmlir/Dialect/TTIR/Transforms/EraseInverseOps/EraseInverseOps.h
+@@ -60,7 +60,10 @@ protected:
+           continue;
+         }
+         if constexpr (std::is_same_v<TMOpType, ttir::ReshapeOp>) {
+-          if (isHighRankReductionReshape(tmUser)) {
++          // libtt: tile reinterpretations (D2M subgraphs) are placed on
++          // purpose.
++          if (isHighRankReductionReshape(tmUser) ||
++              tmUser->hasAttr("libtt.tile_reinterpret")) {
+             continue;
+           }
+         }
+@@ -97,7 +100,8 @@ protected:
+           continue;
+         }
+         if constexpr (std::is_same_v<TMOpType, ttir::ReshapeOp>) {
+-          if (isHighRankReductionReshape(tmOperand)) {
++          if (isHighRankReductionReshape(tmOperand) ||
++              tmOperand->hasAttr("libtt.tile_reinterpret")) {
+             continue;
+           }
+         }
+diff --git a/include/ttmlir/Dialect/TTNN/Transforms/Passes.td b/include/ttmlir/Dialect/TTNN/Transforms/Passes.td
+--- a/include/ttmlir/Dialect/TTNN/Transforms/Passes.td
++++ b/include/ttmlir/Dialect/TTNN/Transforms/Passes.td
+@@ -388,7 +388,14 @@ def TTNNCreateD2MSubgraphs: Pass<"ttnn-create-d2m-subgraphs", "::mlir::ModuleOp"
+     with a `ttnn.d2m_subgraph` op. Fusion through the D2M pipeline is done in D2MGenericFusion pass.
+ 
+     Right now, this is limited to eltwise chains.
++
++    libtt: gated RMS norms (ttnn.rms_norm_gated, which has no TTNN kernel)
++    are always outlined, each alone; with gated-norms-only, nothing else is.
+   }];
++  let options = [
++    Option<"gatedNormsOnly", "gated-norms-only", "bool", /*default=*/"false",
++           "Outline only gated RMS norms (libtt).">
++  ];
+ }
+ 
+ def TTNNTraceHoistTransform : Pass<"ttnn-trace-hoist-transform", "::mlir::ModuleOp"> {
 diff --git a/lib/Conversion/D2MToTTKernel/D2MToTTKernel.cpp b/lib/Conversion/D2MToTTKernel/D2MToTTKernel.cpp
 --- a/lib/Conversion/D2MToTTKernel/D2MToTTKernel.cpp
 +++ b/lib/Conversion/D2MToTTKernel/D2MToTTKernel.cpp
@@ -340,6 +383,92 @@ diff --git a/lib/Conversion/D2MToTTKernel/D2MToTTKernel.cpp b/lib/Conversion/D2M
      rewriter.eraseOp(op);
      return success();
    }
+@@ -2578,6 +2691,40 @@ static void createNocAsyncWrite(OpBuilder &rewriter, Location loc,
+       loc, srcLocalL1Addr, dst.coreXY, dstBankId, dst.address, size, nocId);
+ }
+ 
++// libtt: a DMA of whole BF16 or FP32 tiles whose rows from `libtt.rows` on
++// are padding (GenericRegionsToFuncs) moves only the rows that exist, as the
++// hand-written row kernels do: per tile, those rows of faces 0 and 1 (and of
++// faces 2 and 3 past 16 rows); a T = 1 row is 1/32 of the bytes. `emit` gets
++// each piece's byte offset in the transfer and its size. False: one transfer.
++static bool emitRowTransfers(OpBuilder &rewriter, Location loc, Operation *op,
++                             Type elementType, size_t sizeBytes,
++                             llvm::function_ref<void(Value, Value)> emit) {
++  auto rows = op->getAttrOfType<IntegerAttr>("libtt.rows");
++  auto tile = mlir::dyn_cast<ttcore::TileType>(elementType);
++  if (!rows || !tile || rows.getInt() < 1 || rows.getInt() >= 32 ||
++      tile.getHeight() != 32 || tile.getWidth() != 32 ||
++      (tile.getDataType() != ttcore::DataType::BFloat16 &&
++       tile.getDataType() != ttcore::DataType::Float32)) {
++    return false;
++  }
++  const int64_t tileBytes = tile.getSizeBytes();
++  if (tileBytes == 0 || sizeBytes % tileBytes != 0) {
++    return false;
++  }
++  const int64_t faceBytes = tileBytes / 4, rowBytes = faceBytes / 16;
++  const int64_t r = rows.getInt();
++  for (int64_t t = 0; t < static_cast<int64_t>(sizeBytes) / tileBytes; ++t) {
++    for (int64_t face = 0; face < 4; ++face) {
++      int64_t n = face < 2 ? std::min<int64_t>(r, 16) : r - 16;
++      if (n > 0) {
++        emit(intConstant<int32_t>(rewriter, loc, t * tileBytes + face * faceBytes),
++             intConstant<int32_t>(rewriter, loc, n * rowBytes));
++      }
++    }
++  }
++  return true;
++}
++
+ static Value loadI32FromNocPacketThroughScratch(
+     OpBuilder &rewriter, Location loc, Value scratchCb, const NocEndpoint &src,
+     Value laneI32, Value transferSizeBytes, Value onePage, Value nocId) {
+@@ -2807,7 +2954,19 @@ public:
+       auto srcEndpoint =
+           buildNocEndpoint(rewriter, loc, adaptor.getSrc(), op.getSrcIndices(),
+                            chipDesc, op.getSrcMemorySpace());
+-      createNocAsyncRead(rewriter, loc, srcEndpoint, dstL1Addr, size, nocId);
++      if (!emitRowTransfers(
++              rewriter, loc, op, op.getSrcMemRefType().getElementType(),
++              op.getSizeBytes(), [&](Value offset, Value pieceSize) {
++                NocEndpoint piece = srcEndpoint;
++                piece.address = rewriter.create<arith::AddIOp>(
++                    loc, srcEndpoint.address, offset);
++                createNocAsyncRead(
++                    rewriter, loc, piece,
++                    rewriter.create<arith::AddIOp>(loc, dstL1Addr, offset),
++                    pieceSize, nocId);
++              })) {
++        createNocAsyncRead(rewriter, loc, srcEndpoint, dstL1Addr, size, nocId);
++      }
+     }
+ 
+     rewriter.replaceOpWithNewOp<d2m::NullTxOp>(op, op.getResult().getType());
+@@ -2976,8 +3135,21 @@ public:
+                                           chipDesc, op.getDstMemorySpace());
+       auto size =
+           intConstant<int32_t>(rewriter, op->getLoc(), op.getSizeBytes());
+-      createNocAsyncWrite(rewriter, op.getLoc(), srcL1Addr, dstEndpoint, size,
+-                          nocId);
++      if (!emitRowTransfers(
++              rewriter, op.getLoc(), op, op.getSrcMemRefType().getElementType(),
++              op.getSizeBytes(), [&](Value offset, Value pieceSize) {
++                NocEndpoint piece = dstEndpoint;
++                piece.address = rewriter.create<arith::AddIOp>(
++                    op.getLoc(), dstEndpoint.address, offset);
++                createNocAsyncWrite(
++                    rewriter, op.getLoc(),
++                    rewriter.create<arith::AddIOp>(op.getLoc(), srcL1Addr,
++                                                   offset),
++                    piece, pieceSize, nocId);
++              })) {
++        createNocAsyncWrite(rewriter, op.getLoc(), srcL1Addr, dstEndpoint, size,
++                            nocId);
++      }
+     }
+ 
+     rewriter.replaceOpWithNewOp<d2m::NullTxOp>(op, op.getResult().getType());
 diff --git a/lib/Conversion/D2MToTTKernel/D2MToTTKernelPass.cpp b/lib/Conversion/D2MToTTKernel/D2MToTTKernelPass.cpp
 --- a/lib/Conversion/D2MToTTKernel/D2MToTTKernelPass.cpp
 +++ b/lib/Conversion/D2MToTTKernel/D2MToTTKernelPass.cpp
@@ -432,6 +561,62 @@ diff --git a/lib/Conversion/D2MToTTNN/D2MToTTNN.cpp b/lib/Conversion/D2MToTTNN/D
            /*unpack_to_dest_mode*/ unpackToDestModes,
            /*bfp8_pack_precise*/ false,
            /*math_approx_mode*/ false, kernelCRTArgs, kernelCTArgs);
+@@ -1149,6 +1152,47 @@ static LogicalResult cleanupAndVerify(ModuleOp moduleOp,
+ // Entry Point
+ // ===----------------------------------------------------------------------===//
+ 
++// libtt: a subgraph can return a tile reinterpretation of its generic's
++// output buffer (a gated RMS norm's [B, H, R, D] blocks as [T, H * D], see
++// libtt's D2MSubgraphs.cpp). The buffer takes the function's result type when
++// both have the same element type, tile pages and buffer placement.
++static void retypeReinterpretedReturns(ModuleOp moduleOp) {
++  moduleOp.walk([](func::ReturnOp ret) {
++    auto func = ret->getParentOfType<func::FuncOp>();
++    if (!func) {
++      return;
++    }
++    ArrayRef<Type> results = func.getFunctionType().getResults();
++    for (auto [i, v] : llvm::enumerate(ret.getOperands())) {
++      if (i >= results.size() || v.getType() == results[i]) {
++        continue;
++      }
++      auto empty = v.getDefiningOp<ttnn::EmptyOp>();
++      auto have = mlir::dyn_cast<RankedTensorType>(v.getType());
++      auto want = mlir::dyn_cast<RankedTensorType>(results[i]);
++      if (!empty || !have || !want ||
++          have.getElementType() != want.getElementType()) {
++        continue;
++      }
++      auto hl = mlir::dyn_cast<ttnn::TTNNLayoutAttr>(have.getEncoding());
++      auto wl = mlir::dyn_cast<ttnn::TTNNLayoutAttr>(want.getEncoding());
++      if (!hl || !wl) {
++        continue;
++      }
++      MemRefType hm = hl.getMemref(), wm = wl.getMemref();
++      if (hm.getElementType() != wm.getElementType() ||
++          hm.getNumElements() != wm.getNumElements() ||
++          hl.getBufferType() != wl.getBufferType() ||
++          hl.getMemLayout() != wl.getMemLayout()) {
++        continue;
++      }
++      empty.getResult().setType(want);
++      empty.setShapeAttr(
++          ttnn::ShapeAttr::get(func.getContext(), want.getShape()));
++    }
++  });
++}
++
+ LogicalResult runD2MToTTNNConversion(ModuleOp moduleOp,
+                                      ttmetal::MathFidelity mathFidelity) {
+   DenseMap<Value, Value> valueMapping;
+@@ -1167,6 +1211,7 @@ LogicalResult runD2MToTTNNConversion(ModuleOp moduleOp,
+   if (failed(cleanupAndVerify(moduleOp, valueMapping))) {
+     return failure();
+   }
++  retypeReinterpretedReturns(moduleOp);
+   return success();
+ }
+ 
 diff --git a/lib/Conversion/TTIRToD2M/TTIRToD2M.cpp b/lib/Conversion/TTIRToD2M/TTIRToD2M.cpp
 --- a/lib/Conversion/TTIRToD2M/TTIRToD2M.cpp
 +++ b/lib/Conversion/TTIRToD2M/TTIRToD2M.cpp
@@ -535,6 +720,119 @@ diff --git a/lib/Conversion/TTIRToD2M/TTIRToD2M.cpp b/lib/Conversion/TTIRToD2M/T
                 [&](std::size_t index, bool dropped) { dims[index] = dropped; });
  
      bool reduceSecondToLast = dims[rank - 2]; // "C" in tile terminology
+@@ -4339,8 +4381,26 @@ public:
+     }
+ 
+     TensorManipulationInfo info = LogicalInfoFn(op);
++    // libtt: a tile reinterpretation (libtt.tile_reinterpret, libtt's
++    // D2MSubgraphs.cpp) keeps every tile and the tiles' row-major order:
++    // device coordinates map through the linear tile index.
++    bool reinterpret = false;
++    if constexpr (std::is_same_v<TensorManipulationOp, ttir::ReshapeOp>) {
++      reinterpret = op->hasAttr("libtt.tile_reinterpret");
++    }
++    // libtt: a tile-aligned column slice of whole rows [T, N] (T <= 32)
++    // (libtt.tile_slice): the output's tiles at a constant tile offset.
++    bool tileSlice = false;
++    if constexpr (std::is_same_v<TensorManipulationOp, ttir::SliceStaticOp>) {
++      tileSlice = op->hasAttr("libtt.tile_slice");
++    }
++    if (reinterpret || tileSlice) {
++      info.canBeTilized = true;
++    }
+     AffineMap deviceMap =
+-        projectLogicalMapToUnitDeviceSpace(rewriter, info.map);
++        reinterpret || tileSlice
++            ? AffineMap()
++            : projectLogicalMapToUnitDeviceSpace(rewriter, info.map);
+ 
+     auto origInputs = adaptor.getOperands();
+     auto origOutputs =
+@@ -4359,6 +4419,43 @@ public:
+         layout.getDimAlignments());
+     auto newOutTy = RankedTensorType::get(outTy.getShape(),
+                                           outTy.getElementType(), newLayout);
++    if (reinterpret) {
++      auto inShape =
++          mlir::cast<RankedTensorType>(inputs[0].getType()).getShape();
++      ArrayRef<int64_t> outShape = outTy.getShape();
++      size_t outRank = outShape.size() / 2, inRank = inShape.size() / 2;
++      ArrayRef<int64_t> outShard = outShape.drop_front(outRank);
++      ArrayRef<int64_t> inShard = inShape.drop_front(inRank);
++      MLIRContext *ctx = rewriter.getContext();
++      AffineExpr linear = getAffineConstantExpr(0, ctx);
++      for (size_t i = 0; i < outRank; ++i) {
++        linear = linear * outShard[i] + getAffineDimExpr(outRank + i, ctx);
++      }
++      SmallVector<AffineExpr> results(inRank, getAffineConstantExpr(0, ctx));
++      int64_t stride = 1;
++      SmallVector<AffineExpr> shardExprs(inRank);
++      for (int64_t i = inRank - 1; i >= 0; --i) {
++        shardExprs[i] = (linear.floorDiv(stride)) % inShard[i];
++        stride *= inShard[i];
++      }
++      llvm::append_range(results, shardExprs);
++      deviceMap = AffineMap::get(2 * outRank, 0, results, ctx);
++    }
++    if constexpr (std::is_same_v<TensorManipulationOp, ttir::SliceStaticOp>) {
++      if (tileSlice) {
++        ArrayRef<int64_t> outShape = outTy.getShape();
++        size_t rank = outShape.size() / 2;
++        assert(rank == 2 && "libtt.tile_slice is a rank-2 slice");
++        auto begins = extractFromIntegerArrayAttr<int32_t>(op.getBegins());
++        MLIRContext *ctx = rewriter.getContext();
++        SmallVector<AffineExpr> results(rank, getAffineConstantExpr(0, ctx));
++        for (size_t i = 0; i < rank; ++i) {
++          results.push_back(getAffineDimExpr(rank + i, ctx) +
++                            begins[begins.size() - rank + i] / 32);
++        }
++        deviceMap = AffineMap::get(2 * rank, 0, results, ctx);
++      }
++    }
+ 
+     // Express the data rearrangement as a view. The allocator will later
+     // decide whether to insert a CB allocation for any GenericOp that
+diff --git a/lib/Conversion/TTNNToTTIR/TTNNToTTIRPass.cpp b/lib/Conversion/TTNNToTTIR/TTNNToTTIRPass.cpp
+--- a/lib/Conversion/TTNNToTTIR/TTNNToTTIRPass.cpp
++++ b/lib/Conversion/TTNNToTTIR/TTNNToTTIRPass.cpp
+@@ -3,6 +3,7 @@
+ // SPDX-License-Identifier: Apache-2.0
+ 
+ #include "ttmlir/Conversion/TTNNToTTIR/TTNNToTTIR.h"
++#include "ttmlir/D2MFusion.h"
+ 
+ #include "ttmlir/Dialect/TTCore/IR/TTCore.h"
+ #include "ttmlir/Dialect/TTIR/IR/TTIR.h"
+@@ -94,7 +95,10 @@ struct ConvertTTNNToTTIRPass
+     if (failed(
+             applyFullConversion(getOperation(), target, std::move(patterns)))) {
+       signalPassFailure();
++      return;
+     }
++    d2m_fusion::finishD2MSubgraphs(getOperation(),
++                                   llvm::to_vector(d2mSubgraphs));
+   }
+ 
+ private:
+diff --git a/lib/Conversion/TTNNToTTIR/TTNNToTTIRPatterns.cpp b/lib/Conversion/TTNNToTTIR/TTNNToTTIRPatterns.cpp
+--- a/lib/Conversion/TTNNToTTIR/TTNNToTTIRPatterns.cpp
++++ b/lib/Conversion/TTNNToTTIR/TTNNToTTIRPatterns.cpp
+@@ -3,6 +3,7 @@
+ // SPDX-License-Identifier: Apache-2.0
+ 
+ #include "ttmlir/Conversion/TTNNToTTIR/TTNNToTTIR.h"
++#include "ttmlir/D2MFusion.h"
+ #include "ttmlir/Dialect/TTIR/IR/TTIROps.h"
+ #include "ttmlir/Dialect/TTIR/Utils/Utils.h"
+ #include "ttmlir/Dialect/TTNN/IR/TTNNOps.h"
+@@ -493,6 +494,7 @@ void populateTTNNToTTIRPatterns(MLIRContext *ctx, RewritePatternSet &patterns,
+                                 TypeConverter &typeConverter) {
+   addElementwiseUnaryOpsConversionPatterns(ctx, patterns, typeConverter);
+   addElementwiseBinaryOpsConversionPatterns(ctx, patterns, typeConverter);
++  d2m_fusion::populateD2MSubgraphPatterns(ctx, patterns, typeConverter);
+   addReductionOpsConversionPatterns(ctx, patterns, typeConverter);
+   patterns.add<TTNNMatmulToTTIRMatmulConversionPattern>(typeConverter, ctx);
+   patterns.add<TTNNFullOpToTTIRFullOpConversionPattern>(typeConverter, ctx);
 diff --git a/lib/Dialect/D2M/Analysis/BlockFactorAnalysis.cpp b/lib/Dialect/D2M/Analysis/BlockFactorAnalysis.cpp
 --- a/lib/Dialect/D2M/Analysis/BlockFactorAnalysis.cpp
 +++ b/lib/Dialect/D2M/Analysis/BlockFactorAnalysis.cpp
@@ -600,6 +898,77 @@ diff --git a/lib/Dialect/D2M/IR/D2MGenericRegionOps.cpp b/lib/Dialect/D2M/IR/D2M
    }
    return mlir::success();
  }
+diff --git a/lib/Dialect/D2M/Transforms/GenericRegionsToFuncs.cpp b/lib/Dialect/D2M/Transforms/GenericRegionsToFuncs.cpp
+--- a/lib/Dialect/D2M/Transforms/GenericRegionsToFuncs.cpp
++++ b/lib/Dialect/D2M/Transforms/GenericRegionsToFuncs.cpp
+@@ -129,6 +129,41 @@ static int32_t resolveDmCoreIndex(ThreadAttr thread,
+   return dmCoreIndex;
+ }
+ 
++// libtt: in a generic of a subgraph whose values have at most `rows` rows per
++// tile row (libtt.tile_rows; matmul weights excepted, so not with matmuls),
++// the DRAM DMAs move only those rows (D2MToTTKernel's emitRowTransfers): the
++// padding rows a kernel reads are left as L1 held them. Only where no op
++// mixes rows (column reductions down the rows, transposes); its outputs'
++// padding rows in DRAM are not written.
++static void markRowDMAs(GenericOp generic, IntegerAttr rows) {
++  bool mixes = false;
++  generic->walk([&](Operation *op) {
++    if (mlir::isa<TileMatmulOp, TileMatmulBlockOp, TileTransposeOp>(op)) {
++      mixes = true;
++    }
++    if (auto dim = op->getAttrOfType<ReduceDimAttr>("reduce_dim")) {
++      mixes |= dim.getValue() != ReduceDim::R;
++    }
++  });
++  if (mixes) {
++    return;
++  }
++  generic->walk([&](Operation *op) {
++    if (auto read = mlir::dyn_cast<DMAReadOp>(op)) {
++      if (read.isFullyIndexed() && !read.isSrcLocal() &&
++          read.getSrcMemorySpace() == ttcore::MemorySpace::DeviceDRAM) {
++        op->setAttr("libtt.rows", rows);
++      }
++    } else if (auto write = mlir::dyn_cast<DMAWriteOp>(op)) {
++      if (write.isFullyIndexed() && write.isDstRemote() && !write.isMcast() &&
++          write.getStartDevice().empty() &&
++          write.getDstMemorySpace() == ttcore::MemorySpace::DeviceDRAM) {
++        op->setAttr("libtt.rows", rows);
++      }
++    }
++  });
++}
++
+ static void materializeCapturedConstants(func::FuncOp func) {
+   OpBuilder builder(func.getContext());
+   Block &body = func.getBody().front();
+@@ -168,6 +203,11 @@ public:
+     int unique = 0;
+     moduleOp->walk([&](GenericOp generic) {
+       annotateCoreIndexOpsWithPhysicalToVirtualMaps(generic);
++      if (auto parent = generic->getParentOfType<func::FuncOp>()) {
++        if (auto rows = parent->getAttrOfType<IntegerAttr>("libtt.tile_rows")) {
++          markRowDMAs(generic, rows);
++        }
++      }
+       materializeCoreCoordinateOperandsInPhysicalSpace(generic, builder);
+ 
+       SmallVector<Attribute> threads;
+@@ -199,6 +239,13 @@ public:
+                               {}));
+         func.setPrivate();
+         func->setAttr(d2m::ThreadAttr::name, threadAttrWithoutSym);
++        // libtt: the row count of a D2M subgraph's values (TTNNToTTIR) for
++        // its kernels.
++        if (auto parent = generic->getParentOfType<func::FuncOp>()) {
++          if (Attribute rows = parent->getAttr("libtt.tile_rows")) {
++            func->setAttr("libtt.tile_rows", rows);
++          }
++        }
+         if (physicalCBPortMap) {
+           func->setAttr(getPhysicalCBPortMapAttrName(), physicalCBPortMap);
+         }
 diff --git a/lib/Dialect/D2M/Transforms/GridSelection.cpp b/lib/Dialect/D2M/Transforms/GridSelection.cpp
 --- a/lib/Dialect/D2M/Transforms/GridSelection.cpp
 +++ b/lib/Dialect/D2M/Transforms/GridSelection.cpp
@@ -1476,6 +1845,21 @@ diff --git a/lib/Dialect/TTIR/IR/TTIROps.cpp b/lib/Dialect/TTIR/IR/TTIROps.cpp
      rewriter.replaceOp(op, producerOp.getInput());
      return success();
    });
+diff --git a/lib/Dialect/TTIR/Transforms/DecomposeComplexReshape.cpp b/lib/Dialect/TTIR/Transforms/DecomposeComplexReshape.cpp
+--- a/lib/Dialect/TTIR/Transforms/DecomposeComplexReshape.cpp
++++ b/lib/Dialect/TTIR/Transforms/DecomposeComplexReshape.cpp
+@@ -179,6 +179,11 @@ public:
+   void runOnOperation() final {
+     llvm::SmallVector<std::pair<ttir::ReshapeOp, DecomposeType>> opsToProcess;
+     getOperation()->walk([&](ttir::ReshapeOp op) {
++      // libtt: a tile reinterpretation keeps every tile in place (a view),
++      // it is no transpose.
++      if (op->hasAttr("libtt.tile_reinterpret")) {
++        return;
++      }
+       auto inputShape =
+           mlir::cast<RankedTensorType>(op.getInput().getType()).getShape();
+       auto outputShape =
 diff --git a/lib/Dialect/TTKernel/IR/TTKernelOps.cpp b/lib/Dialect/TTKernel/IR/TTKernelOps.cpp
 --- a/lib/Dialect/TTKernel/IR/TTKernelOps.cpp
 +++ b/lib/Dialect/TTKernel/IR/TTKernelOps.cpp
@@ -1549,15 +1933,119 @@ diff --git a/lib/Dialect/TTNN/Interfaces/TTNNOpModelInterface.cpp b/lib/Dialect/
 diff --git a/lib/Dialect/TTNN/Pipelines/TTNNPipelines.cpp b/lib/Dialect/TTNN/Pipelines/TTNNPipelines.cpp
 --- a/lib/Dialect/TTNN/Pipelines/TTNNPipelines.cpp
 +++ b/lib/Dialect/TTNN/Pipelines/TTNNPipelines.cpp
-@@ -11,6 +11,7 @@
+@@ -10,12 +10,15 @@
+ #include "ttmlir/Conversion/TTNNToEmitC/TTNNToEmitC.h"
  #include "ttmlir/Conversion/TTNNToEmitPy/TTNNToEmitPy.h"
  #include "ttmlir/Conversion/TTNNToTTIR/TTNNToTTIR.h"
++#include "ttmlir/D2MFusion.h"
  #include "ttmlir/Dialect/D2M/Pipelines/D2MPipelines.h"
 +#include "ttmlir/Dialect/TTKernel/Transforms/Passes.h"
  #include "ttmlir/Dialect/TTCore/IR/TTCoreOps.h"
  #include "ttmlir/Dialect/TTCore/Transforms/Passes.h"
  #include "ttmlir/Dialect/TTCore/Utils/PopulateArgumentTypes.h"
-@@ -797,10 +798,18 @@ void createTTNNPipelineD2MPass(OpPassManager &pm,
+ #include "ttmlir/Dialect/TTIR/Pipelines/TTIRPipelines.h"
+ #include "ttmlir/Dialect/TTIR/Transforms/Passes.h"
++#include "ttmlir/Dialect/TTNN/IR/TTNNOps.h"
+ #include "ttmlir/Dialect/TTNN/Transforms/DevicePassesWrapper.h"
+ #include "ttmlir/Dialect/TTNN/Transforms/Passes.h"
+ #include "ttmlir/Transforms/Passes.h"
+@@ -35,6 +38,63 @@ std::unique_ptr<Pass> createTTIRPhysicalLayoutsPass();
+ } // namespace mlir::tt::ttir
+ 
+ namespace mlir::tt::ttnn {
++namespace {
++// libtt: the D2M stage (subgraph lowering, collapse, cleanup) as a dynamic
++// pipeline that runs only on modules with D2M subgraphs: building and
++// initializing its passes costs ~6 ms per compile, and most programs have
++// none. Then no op only D2M runs may be left.
++class RunD2MStageIfSubgraphs
++    : public PassWrapper<RunD2MStageIfSubgraphs, OperationPass<ModuleOp>> {
++public:
++  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(RunD2MStageIfSubgraphs)
++
++  explicit RunD2MStageIfSubgraphs(bool elementwiseFusion)
++      : elementwiseFusion(elementwiseFusion) {}
++  RunD2MStageIfSubgraphs(const RunD2MStageIfSubgraphs &other)
++      : PassWrapper(other), elementwiseFusion(other.elementwiseFusion) {}
++
++  StringRef getArgument() const final {
++    return "ttnn-run-d2m-stage-if-subgraphs";
++  }
++  StringRef getName() const final { return "TTNNRunD2MStageIfSubgraphs"; }
++
++  void getDependentDialects(DialectRegistry &registry) const override {
++    buildStage().getDependentDialects(registry);
++  }
++
++  void runOnOperation() final {
++    bool any = false;
++    getOperation().walk([&](D2MSubgraphOp) {
++      any = true;
++      return WalkResult::interrupt();
++    });
++    if (any) {
++      OpPassManager stage = buildStage();
++      if (failed(runPipeline(stage, getOperation()))) {
++        signalPassFailure();
++        return;
++      }
++    }
++    if (failed(d2m_fusion::checkD2MOnlyOpsOutlined(getOperation()))) {
++      signalPassFailure();
++    }
++  }
++
++private:
++  OpPassManager buildStage() const {
++    OpPassManager pm(ModuleOp::getOperationName());
++    TTNNPipelineD2MPassOptions d2mOptions;
++    d2mOptions.enableElementwiseFusion = elementwiseFusion;
++    createTTNNPipelineD2MPass(pm, d2mOptions);
++    pm.addPass(createTTNNCollaspeD2M());
++    pm.addPass(createCanonicalizerPass());
++    return pm;
++  }
++
++  bool elementwiseFusion;
++};
++} // namespace
++
+ //===----------------------------------------------------------------------===//
+ // Helper functions which combine multiple passes into logical groupings.
+ //===----------------------------------------------------------------------===//
+@@ -526,8 +586,12 @@ void createTTIRToTTNNCommonPipeline(
+                "enabled. Automatically enabling Optimizer as a dependency.\n";
+       }
+       options.optimizerPassEnabled = true;
+-      devicePm.addPass(tt::ttnn::createTTNNCreateD2MSubgraphs());
+     }
++    // libtt: gated RMS norms run only in D2M (D2M lowers the default TTNN
++    // layouts as well as optimized ones): the subgraph passes always run,
++    // with D2M fusion off for those alone.
++    devicePm.addPass(tt::ttnn::createTTNNCreateD2MSubgraphs(
++        {/*gatedNormsOnly=*/!options.enableCreateD2MSubgraphs}));
+ 
+     // Const-eval pass which should pick up any const-evalable ops created in
+     // TTNN workarounds, weight dtype conversion, or any TTNN pass after the
+@@ -549,13 +613,10 @@ void createTTIRToTTNNCommonPipeline(
+     // and the pass falls back to TILE_WIDTH for c_in_block.
+     devicePm.addPass(mlir::tt::ttnn::createTTNNPrepareConv3dWeights());
+ 
+-    if (options.enableCreateD2MSubgraphs) {
+-      TTNNPipelineD2MPassOptions d2mOptions;
+-      d2mOptions.enableElementwiseFusion = options.enableD2MElementwiseFusion;
+-      createTTNNPipelineD2MPass(devicePm, d2mOptions);
+-      devicePm.addPass(createTTNNCollaspeD2M());
+-      devicePm.addPass(createCanonicalizerPass());
+-    }
++    // (A gated norm's ops fuse into one generic: fusion on.)
++    devicePm.addPass(std::make_unique<RunD2MStageIfSubgraphs>(
++        options.enableD2MElementwiseFusion ||
++        !options.enableCreateD2MSubgraphs));
+ 
+     // We need to re-run const-eval to pick up const prepare conv2d weight ops
+     // split during the analysis passes.
+@@ -797,10 +858,18 @@ void createTTNNPipelineD2MPass(OpPassManager &pm,
    ttmetal::D2MPipelineOptions ttmetalOptions;
    ttmetalOptions.ttnnMode = true;
    ttmetalOptions.enableElementwiseFusion = options.enableElementwiseFusion;
@@ -1577,6 +2065,64 @@ diff --git a/lib/Dialect/TTNN/Pipelines/TTNNPipelines.cpp b/lib/Dialect/TTNN/Pip
  }
  
  //===----------------------------------------------------------------------===//
+diff --git a/lib/Dialect/TTNN/Transforms/TTNNCollaspeD2M.cpp b/lib/Dialect/TTNN/Transforms/TTNNCollaspeD2M.cpp
+--- a/lib/Dialect/TTNN/Transforms/TTNNCollaspeD2M.cpp
++++ b/lib/Dialect/TTNN/Transforms/TTNNCollaspeD2M.cpp
+@@ -2,6 +2,7 @@
+ //
+ // SPDX-License-Identifier: Apache-2.0
+ 
++#include "llvm/ADT/SetVector.h"
+ #include "ttmlir/Dialect/TTNN/IR/TTNNOps.h"
+ #include "ttmlir/Dialect/TTNN/Transforms/Passes.h"
+ 
+@@ -25,7 +26,8 @@ public:
+ 
+   void runOnOperation() final {
+     ModuleOp moduleOp = getOperation();
+-    SmallVector<func::FuncOp> funcsToDelete;
++    // libtt: deduplicated subgraphs have several dispatches per function.
++    llvm::SetVector<func::FuncOp> funcsToDelete;
+ 
+     moduleOp.walk([&](D2MSubgraphOp dispatchOp) {
+       func::FuncOp mainFunc = dispatchOp.getD2MMainFunc();
+@@ -33,7 +35,7 @@ public:
+         signalPassFailure();
+         return;
+       }
+-      funcsToDelete.push_back(mainFunc);
++      funcsToDelete.insert(mainFunc);
+     });
+ 
+     for (func::FuncOp func : funcsToDelete) {
+diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp
+--- a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp
++++ b/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp
+@@ -3,6 +3,7 @@
+ // SPDX-License-Identifier: Apache-2.0
+ 
+ #include "ttmlir/Conversion/TTNNToTTIR/TTNNToTTIR.h"
++#include "ttmlir/D2MFusion.h"
+ #include "ttmlir/Dialect/TTCore/IR/TTCoreOpsTypes.h"
+ #include "ttmlir/Dialect/TTCore/IR/Utils.h"
+ #include "ttmlir/Dialect/TTNN/IR/TTNNOps.h"
+@@ -237,8 +238,14 @@ public:
+   void runOnOperation() final {
+     ModuleOp moduleOp = getOperation();
+ 
+-    ElementwiseFusionAnalysis analysis(moduleOp);
+-    auto fusionGroups = analysis.getFusionGroups();
++    // libtt: gated RMS norms (no TTNN kernel) each alone, then (unless
++    // gated-norms-only) the elementwise chains.
++    llvm::SmallVector<llvm::SmallVector<Operation *>> fusionGroups =
++        d2m_fusion::gatedNormGroups(moduleOp);
++    if (!gatedNormsOnly) {
++      ElementwiseFusionAnalysis analysis(moduleOp);
++      llvm::append_range(fusionGroups, analysis.getFusionGroups());
++    }
+     if (fusionGroups.empty()) {
+       return;
+     }
 diff --git a/lib/Dialect/TTNN/Transforms/TTNNTraceHoistTransform.cpp b/lib/Dialect/TTNN/Transforms/TTNNTraceHoistTransform.cpp
 --- a/lib/Dialect/TTNN/Transforms/TTNNTraceHoistTransform.cpp
 +++ b/lib/Dialect/TTNN/Transforms/TTNNTraceHoistTransform.cpp
