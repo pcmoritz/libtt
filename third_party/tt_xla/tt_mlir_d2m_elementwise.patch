@@ -10,14 +10,15 @@ diff --git a/include/ttmlir/Conversion/TTNNToTTIR/TTNNToTTIR.h b/include/ttmlir/
  #include "mlir/Pass/Pass.h"
  #include "mlir/Transforms/DialectConversion.h"
  
-@@ -22,6 +24,11 @@ void populateTTNNToTTIRPatterns(MLIRContext *ctx, RewritePatternSet &patterns,
+@@ -22,6 +24,12 @@ void populateTTNNToTTIRPatterns(MLIRContext *ctx, RewritePatternSet &patterns,
  
  std::unique_ptr<OperationPass<ModuleOp>> createConvertTTNNToTTIRPass();
  
-+// libtt: the TTIR op that computes an activation TTNNFusing fused into a
-+// binary op (its input_tensor_a/b_activations or activations), or "" when the
-+// conversion cannot rebuild it.
-+llvm::StringRef getTTIRActivationName(ttnn::UnaryWithParamAttr activation);
++// libtt: the op an activation TTNNFusing fused into a binary op (its
++// input_tensor_a/b_activations or activations) stands for: its UnaryOpType's
++// name, which names the op in TTNN and TTIR ("exp": ttnn.exp, ttir.exp), or ""
++// for an activation with parameters.
++llvm::StringRef getActivationOpName(ttnn::UnaryWithParamAttr activation);
 +
  } // namespace mlir::tt
  
@@ -67,6 +68,29 @@ diff --git a/include/ttmlir/Dialect/TTKernel/IR/TTKernelOps.td b/include/ttmlir/
      }];
  }
  
+diff --git a/include/ttmlir/Dialect/TTNN/IR/TTNNOpsEnums.td b/include/ttmlir/Dialect/TTNN/IR/TTNNOpsEnums.td
+--- a/include/ttmlir/Dialect/TTNN/IR/TTNNOpsEnums.td
++++ b/include/ttmlir/Dialect/TTNN/IR/TTNNOpsEnums.td
+@@ -82,7 +82,8 @@ def TTNN_ReduceType: I32EnumAttr<"ReduceType", "TTNN Reduce Operation Type",
+ }
+ 
+ def TTNN_UnaryOpType_Exp  : I32EnumAttrCase<"Exp", 0, "exp">;
+-def TTNN_UnaryOpType_Recip  : I32EnumAttrCase<"Recip", 1, "recip">;
++// libtt: named as its op (ttnn.reciprocal), as the other unary types are.
++def TTNN_UnaryOpType_Recip  : I32EnumAttrCase<"Recip", 1, "reciprocal">;
+ def TTNN_UnaryOpType_Gelu  : I32EnumAttrCase<"Gelu", 2, "gelu">;
+ def TTNN_UnaryOpType_Relu  : I32EnumAttrCase<"Relu", 3, "relu">;
+ def TTNN_UnaryOpType_Sqrt  : I32EnumAttrCase<"Sqrt", 4, "sqrt">;
+@@ -124,7 +125,8 @@ def TTNN_UnaryOpType_IsPosInf  : I32EnumAttrCase<"IsPosInf", 39, "is_pos_inf">;
+ def TTNN_UnaryOpType_IsNegInf  : I32EnumAttrCase<"IsNegInf", 40, "is_neg_inf">;
+ def TTNN_UnaryOpType_IsNan  : I32EnumAttrCase<"IsNan", 41, "is_nan">;
+ def TTNN_UnaryOpType_LogicalNotUnary  : I32EnumAttrCase<"LogicalNotUnary", 42, "logical_not_unary">;
+-def TTNN_UnaryOpType_IsFinite  : I32EnumAttrCase<"IsFinite", 43, "is_finite">;
++// libtt: named as its op (ttnn.isfinite).
++def TTNN_UnaryOpType_IsFinite  : I32EnumAttrCase<"IsFinite", 43, "isfinite">;
+ def TTNN_UnaryOpType_Erfinv  : I32EnumAttrCase<"Erfinv", 44, "erfinv">;
+ def TTNN_UnaryOpType_I0  : I32EnumAttrCase<"I0", 45, "i0">;
+ def TTNN_UnaryOpType_I1  : I32EnumAttrCase<"I1", 46, "i1">;
 diff --git a/include/ttmlir/Target/TTKernel/TTKernelIncludesMap.h b/include/ttmlir/Target/TTKernel/TTKernelIncludesMap.h
 --- a/include/ttmlir/Target/TTKernel/TTKernelIncludesMap.h
 +++ b/include/ttmlir/Target/TTKernel/TTKernelIncludesMap.h
@@ -412,7 +436,7 @@ diff --git a/lib/Conversion/TTKernelToEmitC/TTKernelToEmitC.cpp b/lib/Conversion
 diff --git a/lib/Conversion/TTNNToTTIR/TTNNToTTIRPatterns.cpp b/lib/Conversion/TTNNToTTIR/TTNNToTTIRPatterns.cpp
 --- a/lib/Conversion/TTNNToTTIR/TTNNToTTIRPatterns.cpp
 +++ b/lib/Conversion/TTNNToTTIR/TTNNToTTIRPatterns.cpp
-@@ -38,13 +38,72 @@ public:
+@@ -38,13 +38,73 @@ public:
    }
  };
  
@@ -425,12 +449,13 @@ diff --git a/lib/Conversion/TTNNToTTIR/TTNNToTTIRPatterns.cpp b/lib/Conversion/T
 +                                    mlir::Value value) {
 +  for (mlir::Attribute attr : acts ? acts.getValue()
 +                                   : llvm::ArrayRef<mlir::Attribute>{}) {
-+    llvm::StringRef name = mlir::tt::getTTIRActivationName(
++    llvm::StringRef name = mlir::tt::getActivationOpName(
 +        mlir::cast<mlir::tt::ttnn::UnaryWithParamAttr>(attr));
-+    if (name.empty()) {
++    mlir::OperationName op(("ttir." + name).str(), rewriter.getContext());
++    if (name.empty() || !op.isRegistered()) {
 +      return nullptr;
 +    }
-+    mlir::OperationState state(loc, ("ttir." + name).str());
++    mlir::OperationState state(loc, op);
 +    state.addOperands(value);
 +    state.addTypes(value.getType());
 +    value = rewriter.create(state)->getResult(0);
@@ -486,71 +511,17 @@ diff --git a/lib/Conversion/TTNNToTTIR/TTNNToTTIRPatterns.cpp b/lib/Conversion/T
  };
  
  template <typename SrcOp, typename DestOp>
-@@ -442,3 +501,65 @@ void populateTTNNToTTIRPatterns(MLIRContext *ctx, RewritePatternSet &patterns,
+@@ -442,3 +502,11 @@ void populateTTNNToTTIRPatterns(MLIRContext *ctx, RewritePatternSet &patterns,
  }
  
  } // namespace mlir::tt
 +
 +llvm::StringRef
-+mlir::tt::getTTIRActivationName(ttnn::UnaryWithParamAttr activation) {
++mlir::tt::getActivationOpName(ttnn::UnaryWithParamAttr activation) {
 +  if (!activation.getParams().empty()) {
 +    return "";
 +  }
-+  using ttnn::UnaryOpType;
-+  switch (activation.getOpType()) {
-+  case UnaryOpType::Abs:
-+    return "abs";
-+  case UnaryOpType::Ceil:
-+    return "ceil";
-+  case UnaryOpType::Sign:
-+    return "sign";
-+  case UnaryOpType::Cos:
-+    return "cos";
-+  case UnaryOpType::Exp:
-+    return "exp";
-+  case UnaryOpType::Erf:
-+    return "erf";
-+  case UnaryOpType::Erfc:
-+    return "erfc";
-+  case UnaryOpType::Floor:
-+    return "floor";
-+  case UnaryOpType::Gelu:
-+    return "gelu";
-+  case UnaryOpType::IsFinite:
-+    return "isfinite";
-+  case UnaryOpType::BitwiseNot:
-+    return "bitwise_not";
-+  case UnaryOpType::Neg:
-+    return "neg";
-+  case UnaryOpType::Tan:
-+    return "tan";
-+  case UnaryOpType::Tanh:
-+    return "tanh";
-+  case UnaryOpType::Recip:
-+    return "reciprocal";
-+  case UnaryOpType::Relu:
-+    return "relu";
-+  case UnaryOpType::Sin:
-+    return "sin";
-+  case UnaryOpType::Sqrt:
-+    return "sqrt";
-+  case UnaryOpType::Rsqrt:
-+    return "rsqrt";
-+  case UnaryOpType::Sigmoid:
-+    return "sigmoid";
-+  case UnaryOpType::Hardsigmoid:
-+    return "hardsigmoid";
-+  case UnaryOpType::Silu:
-+    return "silu";
-+  case UnaryOpType::Log:
-+    return "log";
-+  case UnaryOpType::Log1p:
-+    return "log1p";
-+  case UnaryOpType::Expm1:
-+    return "expm1";
-+  default:
-+    return "";
-+  }
++  return ttnn::stringifyUnaryOpType(activation.getOpType());
 +}
 diff --git a/lib/Dialect/D2M/IR/D2MDialect.cpp b/lib/Dialect/D2M/IR/D2MDialect.cpp
 --- a/lib/Dialect/D2M/IR/D2MDialect.cpp
@@ -655,7 +626,7 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialec
  
  namespace mlir::tt::ttnn {
  #define GEN_PASS_DEF_TTNNCREATED2MSUBGRAPHS
-@@ -40,8 +42,44 @@ public:
+@@ -40,25 +42,81 @@ public:
  
    llvm::ArrayRef<FusionGroup> getFusionGroups() const { return fusionGroups; }
  
@@ -695,19 +666,37 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialec
 +    return true;
 +  }
 +
++  template <typename... Ops>
++  struct OpSet {
++    static bool contains(Operation *op) { return mlir::isa<Ops...>(op); }
++    static bool contains(StringRef name) {
++      return ((name == Ops::getOperationName()) || ...);
++    }
++  };
++  // Eltwise unary ops.
++  using UnaryOps =
++      OpSet<AbsOp, CbrtOp, CeilOp, SignOp, CosOp, ExpOp, ErfOp, ErfcOp,
++            FloorOp, GeluOp, IsFiniteOp, LogicalNotOp, BitwiseNotOp, NegOp,
++            TanOp, TanhOp, ReciprocalOp, ReluOp, SinOp, SqrtOp, RsqrtOp,
++            SigmoidOp, HardsigmoidOp, SiluOp, MishOp, LogOp, Log1pOp, Expm1Op>;
++
    static bool isAllowedToBeFused(Operation *op) {
 -    if (!op) {
 +    if (!op || !hasD2MBroadcasts(op)) {
        return false;
      }
-     // Eltwise unary ops.
-@@ -52,13 +90,23 @@ public:
-                   Log1pOp, Expm1Op>(op)) {
+-    // Eltwise unary ops.
+-    if (mlir::isa<AbsOp, CbrtOp, CeilOp, SignOp, CosOp, ExpOp, ErfOp, ErfcOp,
+-                  FloorOp, GeluOp, IsFiniteOp, LogicalNotOp, BitwiseNotOp,
+-                  NegOp, TanOp, TanhOp, ReciprocalOp, ReluOp, SinOp, SqrtOp,
+-                  RsqrtOp, SigmoidOp, HardsigmoidOp, SiluOp, MishOp, LogOp,
+-                  Log1pOp, Expm1Op>(op)) {
++    if (UnaryOps::contains(op)) {
        return true;
      }
 -    // Eltwise binary ops.
 +    // Eltwise binary ops, with any activations TTNNFusing fused into them
-+    // that ConvertTTNNToTTIR rebuilds.
++    // for unary ops above (ConvertTTNNToTTIR rebuilds them).
      if (mlir::isa<AddOp, DivideOp, MultiplyOp, SubtractOp, EqualOp, NotEqualOp,
                    GreaterEqualOp, LessEqualOp, LessThanOp, GreaterThanOp,
                    LogicalAndOp, LogicalOrOp, LogicalXorOp, LogicalRightShiftOp,
@@ -715,15 +704,16 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialec
                    RemainderOp, LogicalLeftShiftOp, Atan2Op, PowTensorOp>(op)) {
 -      return true;
 +      auto acts = mlir::dyn_cast<ElementwiseBinaryActivations>(op);
-+      auto rebuilt = [](ArrayAttr list) {
++      auto taken = [](ArrayAttr list) {
 +        return !list || llvm::all_of(list, [](Attribute a) {
-+          return !getTTIRActivationName(mlir::cast<UnaryWithParamAttr>(a))
-+                      .empty();
++          StringRef name =
++              getActivationOpName(mlir::cast<UnaryWithParamAttr>(a));
++          return !name.empty() && UnaryOps::contains(("ttnn." + name).str());
 +        });
 +      };
-+      return !acts || (rebuilt(acts.getInputTensorAActivations()) &&
-+                       rebuilt(acts.getInputTensorBActivations()) &&
-+                       rebuilt(acts.getActivations()));
++      return !acts || (taken(acts.getInputTensorAActivations()) &&
++                       taken(acts.getInputTensorBActivations()) &&
++                       taken(acts.getActivations()));
      }
  
      if (mlir::isa<ClampTensorOp>(op)) {
