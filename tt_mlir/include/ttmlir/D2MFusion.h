@@ -52,6 +52,24 @@ void populateD2MSubgraphPatterns(MLIRContext *ctx, RewritePatternSet &patterns,
 // identical subgraphs deduplicated.
 void finishD2MSubgraphs(ModuleOp module, ArrayRef<func::FuncOp> d2mSubgraphs);
 
+//===----------------------------------------------------------------------===//
+// D2MGridSelection, D2MGenericFusion (lib/Dialect/D2M/Transforms/)
+//===----------------------------------------------------------------------===//
+
+// RowMerge.cpp: marks the generics of functions that hold whole rows per core
+// (d2m.unsplit_dims), then merges each such function's generics into one.
+void annotateRowMergeCandidates(ModuleOp module);
+void mergeRowGroups(ModuleOp module);
+// How a merged row group of rows x cols tiles (with a transcendental op or
+// not) is laid out on a grid of cores: spread over the columns or on whole
+// rows, and the rows of its virtual grid (0: none).
+struct RowLayout {
+  bool spread;
+  int64_t virtualRows;
+};
+RowLayout rowMergeLayout(int64_t rows, int64_t cols, bool transcendental,
+                         ArrayRef<int64_t> grid);
+
 } // namespace mlir::tt::d2m_fusion
 
 #endif // TTMLIR_D2MFUSION_H

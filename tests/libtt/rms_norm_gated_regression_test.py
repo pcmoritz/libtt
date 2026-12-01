@@ -1,7 +1,7 @@
 """The gated RMS norm of linear-attention layers, as SGLang-TorchTPU's Qwen3.5
 and Qwen3.8 gated DeltaNet compute their output (PyTorch's pure RMSNormGated:
-FP32 math on BF16 operands, silu as z / (1 + exp(-z))), runs through D2M
-(ttnn.rms_norm_gated, outlined) and matches the FP32 math within a
+FP32 math on BF16 operands, silu as z / (1 + exp(-z))), runs as one D2M
+program (ttnn.rms_norm_gated, outlined) and matches the FP32 math within a
 BF16 rounding; in the decode layer's form it reads the FP32 recurrence output
 and z in place from the qkvz projection, and makes the [tokens, heads * 128]
 rows out_proj reads (a block per head and tile row, prefill too)."""
@@ -58,7 +58,7 @@ def test_rms_norm_gated(trace, shape, tmp_path):
     want = reference(x, z, w)
     np.testing.assert_allclose(got, want, rtol=2**-7, atol=1e-6)
     (ir,) = [path.read_text() for path in (tmp_path / "irs").glob("ttnn_[0-9]*.mlir")]
-    assert '"ttnn.generic"' in ir, "the gated norm did not run through D2M"
+    assert ir.count('"ttnn.generic"') == 1, "the gated norm did not run as one program"
     assert '"ttnn.rms_norm"' not in ir, "an RMS norm ran as its own program"
 
 
@@ -92,7 +92,7 @@ def test_rms_norm_gated_decode_layer(tokens, tmp_path):
     want = reference(core, z, w).reshape(tokens, HEADS * DIM)
     np.testing.assert_allclose(got, want, rtol=2**-7, atol=1e-6)
     (ir,) = [path.read_text() for path in (tmp_path / "irs").glob("ttnn_[0-9]*.mlir")]
-    assert '"ttnn.generic"' in ir, "the gated norm did not run through D2M"
+    assert ir.count('"ttnn.generic"') == 1, "the gated norm did not run as one program"
     for op in ("rms_norm", "silu", "multiply"):
         assert f'"ttnn.{op}"' not in ir, f"ttnn.{op} ran outside the gated norm's program"
     assert '"ttnn.slice_static"' not in ir, "z was sliced instead of read in place"

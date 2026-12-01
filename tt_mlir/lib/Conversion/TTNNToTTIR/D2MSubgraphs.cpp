@@ -12,6 +12,8 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/Transforms/DialectConversion.h"
+#include "ttmlir/Dialect/TTCore/IR/TTCoreOpsTypes.h"
+#include "ttmlir/Dialect/TTCore/IR/Utils.h"
 #include "ttmlir/Dialect/TTIR/IR/TTIROps.h"
 #include "ttmlir/Dialect/TTNN/IR/TTNNOps.h"
 #include "ttmlir/Dialect/TTNN/IR/TTNNOpsAttrs.h"
@@ -103,8 +105,23 @@ public:
       z = reinterpret(z, shape);
     }
     const int64_t r = shape.size();
-    // (The casts after the reinterpretations.)
-    x = asF32(x);
+    // (The casts after the reinterpretations: one merged generic.) Where
+    // RowMerge spreads the rows over cores, the sum of squares stays on whole
+    // rows and the epilogue spreads: each gets its own cast of x.
+    int64_t rows = (shape[r - 2] + 31) / 32;
+    for (int64_t d = 0; d < r - 2; ++d) {
+      rows *= shape[d];
+    }
+    ArrayRef<int64_t> grid;
+    if (ttcore::DeviceAttr device = ttcore::lookupDevice(op)) {
+      grid = device.getWorkerGrid().getShape();
+    }
+    const bool spread =
+        rowMergeLayout(rows, (shape[r - 1] + 31) / 32, /*transcendental=*/true,
+                       grid)
+            .spread;
+    Value xIn = x;
+    x = asF32(xIn);
     z = asF32(z);
     // The weight as one row [1, ..., 1, D] (the same tiles).
     SmallVector<int64_t> wShape(r, 1);
@@ -119,8 +136,11 @@ public:
           loc, RankedTensorType::get(SmallVector<int64_t>(r, 1), f32),
           SmallVector<int32_t>(r, 1), rw.getF32FloatAttr(value));
     };
+    // (The sum's cast right before its use: the members' order sets the
+    // kernels' operand order.)
+    Value xSum = spread ? asF32(xIn) : x;
     Value sum = rw.create<ttir::SumOp>(
-        loc, rowType, rw.create<ttir::MultiplyOp>(loc, t, x, x),
+        loc, rowType, rw.create<ttir::MultiplyOp>(loc, t, xSum, xSum),
         /*keep_dim=*/true, rw.getI32ArrayAttr({static_cast<int32_t>(r - 1)}));
     Value mean = rw.create<ttir::MultiplyOp>(
         loc, rowType, sum, scalar(1.0f / static_cast<float>(group)));
