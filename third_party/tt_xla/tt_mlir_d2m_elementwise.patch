@@ -1,0 +1,767 @@
+diff --git a/include/ttmlir/Conversion/TTNNToTTIR/TTNNToTTIR.h b/include/ttmlir/Conversion/TTNNToTTIR/TTNNToTTIR.h
+--- a/include/ttmlir/Conversion/TTNNToTTIR/TTNNToTTIR.h
++++ b/include/ttmlir/Conversion/TTNNToTTIR/TTNNToTTIR.h
+@@ -5,6 +5,8 @@
+ #ifndef TTMLIR_CONVERSION_TTNNTOTTIR_TTNNTOTTIR_H
+ #define TTMLIR_CONVERSION_TTNNTOTTIR_TTNNTOTTIR_H
+ 
++#include "ttmlir/Dialect/TTNN/IR/TTNNOpsAttrs.h"
++
+ #include "mlir/Pass/Pass.h"
+ #include "mlir/Transforms/DialectConversion.h"
+ 
+@@ -22,6 +24,12 @@ void populateTTNNToTTIRPatterns(MLIRContext *ctx, RewritePatternSet &patterns,
+ 
+ std::unique_ptr<OperationPass<ModuleOp>> createConvertTTNNToTTIRPass();
+ 
++// libtt: the op an activation TTNNFusing fused into a binary op (its
++// input_tensor_a/b_activations or activations) stands for: its UnaryOpType's
++// name, which names the op in TTNN and TTIR ("exp": ttnn.exp, ttir.exp), or ""
++// for an activation with parameters.
++llvm::StringRef getActivationOpName(ttnn::UnaryWithParamAttr activation);
++
+ } // namespace mlir::tt
+ 
+ #endif // TTMLIR_CONVERSION_TTNNTOTTIR_TTNNTOTTIR_H
+diff --git a/include/ttmlir/Dialect/TTKernel/IR/TTKernelOps.td b/include/ttmlir/Dialect/TTKernel/IR/TTKernelOps.td
+--- a/include/ttmlir/Dialect/TTKernel/IR/TTKernelOps.td
++++ b/include/ttmlir/Dialect/TTKernel/IR/TTKernelOps.td
+@@ -190,6 +190,17 @@ def TTKernel_PackReconfigDataFormatOp : TTKernel_Op<"pack_reconfig_data_format">
+     }];
+ }
+ 
++// libtt: tt-metal's unary_bcast_init no longer configures the unpackers, so
++// broadcasts reconfigure both source formats (16-bit operands broadcast
++// through srcB).
++def TTKernel_ReconfigDataFormatSrcBOp : TTKernel_Op<"reconfig_data_format_srcb"> {
++    let summary = "Reconfigure Src B data format for the given input CB.";
++    let arguments = (ins TTKernel_CB:$in_cb);
++    let assemblyFormat = [{
++      `(` $in_cb `)` attr-dict `:` functional-type(operands, results)
++    }];
++}
++
+ def TTKernel_ReconfigDataFormatSrcAOp : TTKernel_Op<"reconfig_data_format_srca"> {
+     let summary = "Reconfigure Src A data format for the given input CB.";
+     let description = [{
+@@ -623,12 +634,21 @@ def TTKernel_UnaryBcastInitOp : TTKernel_InitOp<"unary_bcast_init"> {
+     }];
+ 
+     let arguments = (ins TTKernel_CB:$in_cb,
+-                         TTKernel_CB:$out_cb,
++                         Optional<TTKernel_CB>:$out_cb,
+                          TTKernel_BcastTypeAttr:$bcast_type
+                         );
+ 
+     let assemblyFormat = [{
+-      `(` $in_cb `,` $out_cb `,` $bcast_type `)` attr-dict `:` functional-type(operands, results)
++      `(` $in_cb `,` ($out_cb^ `,`)? $bcast_type `)` attr-dict `:` functional-type(operands, results)
++    }];
++}
++
++def TTKernel_UnaryBcastUninitOp : TTKernel_InitOp<"unary_bcast_uninit"> {
++    let summary = "Restore unpack/math state after a unary broadcast";
++    let arguments = (ins TTKernel_CB:$in_cb,
++                         TTKernel_BcastTypeAttr:$bcast_type);
++    let assemblyFormat = [{
++      `(` $in_cb `,` $bcast_type `)` attr-dict `:` functional-type(operands, results)
+     }];
+ }
+ 
+diff --git a/include/ttmlir/Dialect/TTNN/IR/TTNNOpsEnums.td b/include/ttmlir/Dialect/TTNN/IR/TTNNOpsEnums.td
+--- a/include/ttmlir/Dialect/TTNN/IR/TTNNOpsEnums.td
++++ b/include/ttmlir/Dialect/TTNN/IR/TTNNOpsEnums.td
+@@ -82,7 +82,8 @@ def TTNN_ReduceType: I32EnumAttr<"ReduceType", "TTNN Reduce Operation Type",
+ }
+ 
+ def TTNN_UnaryOpType_Exp  : I32EnumAttrCase<"Exp", 0, "exp">;
+-def TTNN_UnaryOpType_Recip  : I32EnumAttrCase<"Recip", 1, "recip">;
++// libtt: named as its op (ttnn.reciprocal), as the other unary types are.
++def TTNN_UnaryOpType_Recip  : I32EnumAttrCase<"Recip", 1, "reciprocal">;
+ def TTNN_UnaryOpType_Gelu  : I32EnumAttrCase<"Gelu", 2, "gelu">;
+ def TTNN_UnaryOpType_Relu  : I32EnumAttrCase<"Relu", 3, "relu">;
+ def TTNN_UnaryOpType_Sqrt  : I32EnumAttrCase<"Sqrt", 4, "sqrt">;
+@@ -124,7 +125,8 @@ def TTNN_UnaryOpType_IsPosInf  : I32EnumAttrCase<"IsPosInf", 39, "is_pos_inf">;
+ def TTNN_UnaryOpType_IsNegInf  : I32EnumAttrCase<"IsNegInf", 40, "is_neg_inf">;
+ def TTNN_UnaryOpType_IsNan  : I32EnumAttrCase<"IsNan", 41, "is_nan">;
+ def TTNN_UnaryOpType_LogicalNotUnary  : I32EnumAttrCase<"LogicalNotUnary", 42, "logical_not_unary">;
+-def TTNN_UnaryOpType_IsFinite  : I32EnumAttrCase<"IsFinite", 43, "is_finite">;
++// libtt: named as its op (ttnn.isfinite).
++def TTNN_UnaryOpType_IsFinite  : I32EnumAttrCase<"IsFinite", 43, "isfinite">;
+ def TTNN_UnaryOpType_Erfinv  : I32EnumAttrCase<"Erfinv", 44, "erfinv">;
+ def TTNN_UnaryOpType_I0  : I32EnumAttrCase<"I0", 45, "i0">;
+ def TTNN_UnaryOpType_I1  : I32EnumAttrCase<"I1", 46, "i1">;
+diff --git a/include/ttmlir/Support/IRHasher.h b/include/ttmlir/Support/IRHasher.h
+--- a/include/ttmlir/Support/IRHasher.h
++++ b/include/ttmlir/Support/IRHasher.h
+@@ -7,6 +7,7 @@
+ 
+ #include "mlir/Dialect/Func/IR/FuncOps.h"
+ #include "mlir/IR/BuiltinOps.h"
++#include "mlir/IR/SymbolTable.h"
+ #include "mlir/Interfaces/SideEffectInterfaces.h"
+ #include "llvm/ADT/DenseMap.h"
+ #include "llvm/ADT/STLExtras.h"
+@@ -66,6 +67,23 @@ inline std::string hashFuncOp(func::FuncOp func) {
+ 
+   func.print(os, flags);
+ 
++  // Generic programs reference kernel functions through attributes rather
++  // than func.call. Their bodies must participate in the cache key too:
++  // generated symbol names can be identical for different computations.
++  if (auto uses = SymbolTable::getSymbolUses(func)) {
++    for (const SymbolTable::SymbolUse &use : *uses) {
++      if (isa<func::CallOp>(use.getUser())) {
++        continue; // Already included through callee_hash above.
++      }
++      if (auto callee = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(
++              use.getUser(), use.getSymbolRef());
++          callee && callee != func) {
++        os << "\nreferenced_function " << use.getSymbolRef() << ' '
++           << hashFuncOp(callee);
++      }
++    }
++  }
++
+   auto digest = llvm::SHA256::hash(llvm::ArrayRef<uint8_t>(
+       reinterpret_cast<const uint8_t *>(irBuffer.data()), irBuffer.size()));
+ 
+diff --git a/include/ttmlir/Target/TTKernel/TTKernelIncludesMap.h b/include/ttmlir/Target/TTKernel/TTKernelIncludesMap.h
+--- a/include/ttmlir/Target/TTKernel/TTKernelIncludesMap.h
++++ b/include/ttmlir/Target/TTKernel/TTKernelIncludesMap.h
+@@ -26,7 +26,6 @@ inline const llvm::StringMap<HeaderRequirement> &getCalleeToHeadersMap() {
+         {"compute_kernel_hw_startup",                      {"api/compute/compute_kernel_hw_startup.h", ""}},
+         {"init_sfpu",                                      {"api/compute/eltwise_unary/eltwise_unary.h", ""}},
+         {"unary_op_init_common",                           {"api/compute/eltwise_unary/eltwise_unary.h", ""}},
+-        {"binary_op_init_common",                          {"api/compute/eltwise_binary.h", ""}},
+         {"get_arg_val",                                    {"api/compute/common.h", "api/dataflow/dataflow_api.h"}},
+         {"get_common_arg_val",                             {"api/compute/common.h", "api/dataflow/dataflow_api.h"}},
+         // The TTKernelToEmitC pass inserts this as a LiteralOp, so the TTKernelToCpp pass won't hit this entry.
+@@ -60,7 +59,7 @@ inline const llvm::StringMap<HeaderRequirement> &getCalleeToHeadersMap() {
+         {"add_int_tile",                                   {"api/compute/add_int_sfpu.h", ""}},
+         {"add_int_tile_init",                              {"api/compute/add_int_sfpu.h", ""}},
+         {"add_tiles",                                      {"api/compute/eltwise_binary.h", ""}},
+-        {"add_tiles_init",                                 {"api/compute/eltwise_binary.h", ""}},
++        {"binary_tiles_init",                              {"api/compute/eltwise_binary.h", ""}},
+         {"add_unary_tile",                                 {"api/compute/eltwise_unary/binop_with_scalar.h", ""}},
+         {"add_unary_tile_int32",                           {"api/compute/eltwise_unary/binop_with_scalar.h", ""}},
+         {"asin_tile",                                      {"api/compute/eltwise_unary/trigonometry.h", ""}},
+@@ -70,8 +69,12 @@ inline const llvm::StringMap<HeaderRequirement> &getCalleeToHeadersMap() {
+         {"atan_tile",                                      {"api/compute/eltwise_unary/trigonometry.h", ""}},
+         {"atan_tile_init",                                 {"api/compute/eltwise_unary/trigonometry.h", ""}},
+         {"binary_bitwise_tile_init",                       {"api/compute/binary_bitwise_sfpu.h", ""}},
+-        {"binary_dest_reuse_tiles",                        {"api/compute/eltwise_binary.h", ""}},
+-        {"binary_dest_reuse_tiles_init",                   {"api/compute/eltwise_binary.h", ""}},
++        {"add_reuse_dest_tiles",                           {"api/compute/eltwise_binary.h", ""}},
++        {"sub_reuse_dest_tiles",                           {"api/compute/eltwise_binary.h", ""}},
++        {"mul_reuse_dest_tiles",                           {"api/compute/eltwise_binary.h", ""}},
++        {"add_reuse_dest_init",                            {"api/compute/eltwise_binary.h", ""}},
++        {"sub_reuse_dest_init",                            {"api/compute/eltwise_binary.h", ""}},
++        {"mul_reuse_dest_init",                            {"api/compute/eltwise_binary.h", ""}},
+         {"binary_left_shift_tile",                         {"api/compute/binary_shift.h", ""}},
+         {"binary_logical_right_shift_tile",                {"api/compute/binary_shift.h", ""}},
+         {"binary_max_int32_tile",                          {"api/compute/binary_max_min.h", ""}},
+@@ -171,7 +174,6 @@ inline const llvm::StringMap<HeaderRequirement> &getCalleeToHeadersMap() {
+         {"mul_int_tile",                                   {"api/compute/mul_int_sfpu.h", ""}},
+         {"mul_int_tile_init",                              {"api/compute/mul_int_sfpu.h", ""}},
+         {"mul_tiles",                                      {"api/compute/eltwise_binary.h", ""}},
+-        {"mul_tiles_init",                                 {"api/compute/eltwise_binary.h", ""}},
+         {"mul_unary_tile",                                 {"api/compute/eltwise_unary/binop_with_scalar.h", ""}},
+         {"negative_tile",                                  {"api/compute/eltwise_unary/negative.h", ""}},
+         {"negative_tile_init",                             {"api/compute/eltwise_unary/negative.h", ""}},
+@@ -188,6 +190,7 @@ inline const llvm::StringMap<HeaderRequirement> &getCalleeToHeadersMap() {
+         {"pack_untilize_init",                             {"api/compute/pack_untilize.h", ""}},
+         {"pack_untilize_uninit",                           {"api/compute/pack_untilize.h", ""}},
+         {"reconfig_data_format_srca",                      {"api/compute/reconfig_data_format.h", ""}},
++        {"reconfig_data_format_srcb",                      {"api/compute/reconfig_data_format.h", ""}},
+         {"power_binary_tile",                              {"api/compute/eltwise_binary_sfpu.h", ""}},
+         {"power_binary_tile_init",                         {"api/compute/eltwise_binary_sfpu.h", ""}},
+         {"power_tile",                                     {"api/compute/compute_kernel_api.h", ""}},
+@@ -230,7 +233,6 @@ inline const llvm::StringMap<HeaderRequirement> &getCalleeToHeadersMap() {
+         {"sub_int_tile",                                   {"api/compute/sub_int_sfpu.h", ""}},
+         {"sub_int_tile_init",                              {"api/compute/sub_int_sfpu.h", ""}},
+         {"sub_tiles",                                      {"api/compute/eltwise_binary.h", ""}},
+-        {"sub_tiles_init",                                 {"api/compute/eltwise_binary.h", ""}},
+         {"sub_unary_tile",                                 {"api/compute/eltwise_unary/binop_with_scalar.h", ""}},
+         {"sub_unary_tile_int32",                           {"api/compute/eltwise_unary/binop_with_scalar.h", ""}},
+         {"tan_tile",                                       {"api/compute/eltwise_unary/trigonometry.h", ""}},
+@@ -251,6 +253,7 @@ inline const llvm::StringMap<HeaderRequirement> &getCalleeToHeadersMap() {
+         {"typecast_tile_init",                             {"api/compute/eltwise_unary/typecast.h", ""}},
+         {"unary_bcast",                                    {"api/compute/bcast.h", ""}},
+         {"unary_bcast_init",                               {"api/compute/bcast.h", ""}},
++        {"unary_bcast_uninit",                             {"api/compute/bcast.h", ""}},
+         {"untilize_block",                                 {"api/compute/untilize.h", ""}},
+         {"untilize_init",                                  {"api/compute/untilize.h", ""}},
+         {"untilize_uninit",                                {"api/compute/untilize.h", ""}},
+diff --git a/lib/Conversion/D2MToTTKernel/D2MToTTKernel.cpp b/lib/Conversion/D2MToTTKernel/D2MToTTKernel.cpp
+--- a/lib/Conversion/D2MToTTKernel/D2MToTTKernel.cpp
++++ b/lib/Conversion/D2MToTTKernel/D2MToTTKernel.cpp
+@@ -497,6 +497,14 @@ static Value getInCB(ConversionPatternRewriter &rewriter, Operation *op) {
+   return getRemappedFirstL1Cb(rewriter, op, /*forInput=*/true);
+ }
+ 
++// libtt: a BF16 <-> FP32 typecast (no SFPU op in D2M, see its lowering).
++static bool isBF16FP32Cast(ttcore::DataType in, ttcore::DataType out) {
++  return (in == ttcore::DataType::BFloat16 &&
++          out == ttcore::DataType::Float32) ||
++         (in == ttcore::DataType::Float32 &&
++          out == ttcore::DataType::BFloat16);
++}
++
+ static Value getOutCB(ConversionPatternRewriter &rewriter, Operation *op) {
+   return getRemappedFirstL1Cb(rewriter, op, /*forInput=*/false);
+ }
+@@ -1198,10 +1206,26 @@ public:
+       auto cb = getCB(rewriter, op.getInput());
+       auto dstIdx = getDstIdxFromResult(op.getResult());
+       ensureDominatesInsertionPoint(rewriter, dstIdx);
+-      rewriter.create<ttkernel::UnaryBcastInitOp>(op->getLoc(), cb, cb,
++      // tt-metal's unary_bcast_init no longer starts the hardware: start it
++      // with the other startups (hoisted; it resets the DST half-buffer
++      // synchronization, so never between register loads), configure both
++      // source formats for this CB as the full init did, and restore the
++      // unpacker after the broadcast.
++      auto insertionPoint = rewriter.getInsertionPoint();
++      auto outCB = getOutCB(rewriter, op);
++      setInsertionPointAfterOperands(rewriter, {cb, outCB},
++                                     /*allowHoisting=*/true);
++      rewriter.create<ttkernel::ComputeKernelHWStartupOp>(op->getLoc(), cb,
++                                                          nullptr, outCB);
++      rewriter.setInsertionPoint(insertionPoint->getBlock(), insertionPoint);
++      rewriter.create<ttkernel::ReconfigDataFormatSrcAOp>(op->getLoc(), cb);
++      rewriter.create<ttkernel::ReconfigDataFormatSrcBOp>(op->getLoc(), cb);
++      rewriter.create<ttkernel::UnaryBcastInitOp>(op->getLoc(), cb, nullptr,
+                                                   bcastType);
+       rewriter.create<ttkernel::UnaryBcastTileOp>(
+           op->getLoc(), cb, adaptor.getInput(), dstIdx, bcastType);
++      rewriter.create<ttkernel::UnaryBcastUninitOp>(op->getLoc(), cb,
++                                                    bcastType);
+     } else if constexpr (arity == 2) {
+       auto dstIdx = getDstIdxFromResult(op.getResult());
+       ensureDominatesInsertionPoint(rewriter, dstIdx);
+@@ -1423,8 +1447,14 @@ public:
+           mlir::cast<ttcore::TileType>(op.getInput().getType()).getDataType();
+       const auto outDtype =
+           mlir::cast<ttcore::TileType>(op.getResult().getType()).getDataType();
+-      rewriter.create<ttkernel::TypecastTileInitOp>(op->getLoc(), inDtype,
+-                                                    outDtype);
++      // libtt: BF16 <-> FP32 is a format change in D2M: the unpacker widens
++      // a BF16 CB into the 32-bit DST and the packer narrows into a BF16 CB.
++      // libtt's tt-metal typecasts for these pairs work on TTNN's raw UInt16
++      // tiles instead (they made infinities of D2M's values).
++      if (!isBF16FP32Cast(inDtype, outDtype)) {
++        rewriter.create<ttkernel::TypecastTileInitOp>(op->getLoc(), inDtype,
++                                                      outDtype);
++      }
+     } else {
+       rewriter.create<InitOp>(op->getLoc());
+     }
+@@ -1439,8 +1469,10 @@ public:
+           mlir::cast<ttcore::TileType>(op.getInput().getType()).getDataType();
+       const auto outDtype =
+           mlir::cast<ttcore::TileType>(op.getResult().getType()).getDataType();
+-      rewriter.create<ttkernel::TypecastTileOp>(
+-          op->getLoc(), adaptor.getInput(), inDtype, outDtype);
++      if (!isBF16FP32Cast(inDtype, outDtype)) {
++        rewriter.create<ttkernel::TypecastTileOp>(
++            op->getLoc(), adaptor.getInput(), inDtype, outDtype);
++      }
+     } else if constexpr (std::is_same_v<SFPUOp, ttkernel::ClampScalarTileOp>) {
+       auto loc = op->getLoc();
+       // The hardware clamp API takes i32 params for both int and float clamps.
+diff --git a/lib/Conversion/D2MToTTNN/D2MToTTNN.cpp b/lib/Conversion/D2MToTTNN/D2MToTTNN.cpp
+--- a/lib/Conversion/D2MToTTNN/D2MToTTNN.cpp
++++ b/lib/Conversion/D2MToTTNN/D2MToTTNN.cpp
+@@ -11,6 +11,7 @@
+ #include "ttmlir/Dialect/TTCore/IR/TTCoreOpsTypes.h"
+ #include "ttmlir/Dialect/TTCore/IR/Utils.h"
+ #include "ttmlir/Dialect/TTIR/IR/TTIROps.h"
++#include "ttmlir/Dialect/TTKernel/IR/TTKernelOps.h"
+ #include "ttmlir/Dialect/TTKernel/IR/TTKernelOpsTypes.h"
+ #include "ttmlir/Dialect/TTNN/IR/TTNNOps.h"
+ #include "ttmlir/Dialect/TTNN/IR/TTNNOpsAttrs.h"
+@@ -302,7 +303,52 @@ static SmallVector<mlir::Attribute> createKernelDescriptors(
+     const llvm::DenseMap<size_t, size_t> &semIndexMap,
+     const DenseMap<uint32_t, uint32_t> &additionalArgMapping,
+     const DenseMap<size_t, size_t> &cbOperandIndexToPortMapping,
+-    const ttcore::Arch arch) {
++    const ttcore::Arch arch, ArrayRef<ttnn::KernelCBAttr> cbDescriptors) {
++  // libtt: 32-bit circular buffers need a 32-bit DST (the DST allocation
++  // already assumes it, see getDstLogicalSizeTiles) and are unpacked straight
++  // to DST: through SrcA/SrcB they keep about 19 bits. FPU ops cannot read an
++  // unpack-to-DST Float32 CB through SrcA/SrcB: in a kernel with FPU ops,
++  // Float32 CBs keep the default.
++  bool fpuOps = false;
++  for (Attribute thread : threads) {
++    auto threadAttr = mlir::cast<d2m::ThreadAttr>(thread);
++    if (threadAttr.getThreadType() != d2m::ThreadType::Compute) {
++      continue;
++    }
++    symbolTable
++        .lookup<mlir::func::FuncOp>(
++            threadAttr.getKernelSymbol().getRootReference())
++        .walk([&](Operation *op) {
++          fpuOps |= op->hasTrait<ttkernel::TTKernelFPUOpTrait>() &&
++                    !mlir::isa<ttkernel::UnaryBcastTileOp>(op);
++        });
++  }
++  bool fp32DestAccum = false;
++  SmallVector<ttnn::ComputeKernelUnpackToDestMode> unpackToDestModes;
++  for (ttnn::KernelCBAttr cb : cbDescriptors) {
++    for (ttnn::KernelCBFormatAttr format : cb.getFormats()) {
++      ttcore::DataType dtype = format.getDtype();
++      if (dtype != ttcore::DataType::Float32 &&
++          dtype != ttcore::DataType::Int32 &&
++          dtype != ttcore::DataType::UInt32) {
++        continue;
++      }
++      fp32DestAccum = true;
++      uint32_t port = format.getBufferIndex();
++      if (dtype == ttcore::DataType::Float32 && fpuOps) {
++        continue;
++      }
++      if (unpackToDestModes.size() <= port) {
++        unpackToDestModes.resize(port + 1,
++                                 ttnn::ComputeKernelUnpackToDestMode::Default);
++      }
++      unpackToDestModes[port] = ttnn::ComputeKernelUnpackToDestMode::Fp32;
++    }
++  }
++  if (unpackToDestModes.empty()) {
++    unpackToDestModes.push_back(ttnn::ComputeKernelUnpackToDestMode::Default);
++  }
++
+   SmallVector<mlir::Attribute> kernelConfigs(threads.size());
+   for (const auto [i, thread] : llvm::enumerate(threads)) {
+     const d2m::ThreadAttr threadAttr = mlir::cast<d2m::ThreadAttr>(thread);
+@@ -337,12 +383,9 @@ static SmallVector<mlir::Attribute> createKernelDescriptors(
+       // TODO (vtangTT) #5032: support lowering to different compute configs.
+       kernelConfigs[i] = builder.getAttr<ttnn::ComputeKernelAttr>(
+           kernelSymbol, coreRangeSet,
+-          /*math_fidelity*/ convertMathFidelity(mathFidelity),
+-          /*fp32DestAccum*/ false,
++          /*math_fidelity*/ convertMathFidelity(mathFidelity), fp32DestAccum,
+           /*dst_full_sync_en*/ false,
+-          /*unpack_to_dest_mode*/
+-          ArrayRef<ttnn::ComputeKernelUnpackToDestMode>{
+-              ttnn::ComputeKernelUnpackToDestMode::Default},
++          /*unpack_to_dest_mode*/ unpackToDestModes,
+           /*bfp8_pack_precise*/ false,
+           /*math_approx_mode*/ false, kernelCRTArgs, kernelCTArgs);
+       break;
+@@ -729,7 +772,8 @@ static LogicalResult convertSingleGeneric(d2m::GenericOp op,
+   const auto arch = ttcore::getOpChipDescAttr(op).getArch().getValue();
+   SmallVector<mlir::Attribute> kernelDescriptors = createKernelDescriptors(
+       rewriter, op.getThreads(), coreRangeSet, opSymTable, mathFidelity,
+-      semIndexMap, additionalArgMapping, cbOperandIndexToPortMapping, arch);
++      semIndexMap, additionalArgMapping, cbOperandIndexToPortMapping, arch,
++      cbDescriptors);
+ 
+   ttnn::ProgramAttr program = ttnn::ProgramAttr::get(
+       ctx, kernelDescriptors, cbDescriptors, semaphoreDescriptors);
+diff --git a/lib/Conversion/TTKernelToEmitC/TTKernelToEmitC.cpp b/lib/Conversion/TTKernelToEmitC/TTKernelToEmitC.cpp
+--- a/lib/Conversion/TTKernelToEmitC/TTKernelToEmitC.cpp
++++ b/lib/Conversion/TTKernelToEmitC/TTKernelToEmitC.cpp
+@@ -736,6 +736,38 @@ public:
+       : OpConversionPattern<SourceOp>(typeConverter, ctx), opName(opName) {}
+ 
+   std::string getOpName(SourceOp op) const {
++    // libtt: tt-metal's binary API as of its 2026 rename: the hardware
++    // startup, binary_tiles_init<full_init, type> and the per-type reuse-DST
++    // calls replace binary_op_init_common, {add,sub,mul}_tiles_init and
++    // binary_dest_reuse_tiles{,_init}.
++    if constexpr (std::is_same_v<SourceOp, ttkernel::BinaryOpInitCommonOp>) {
++      return "compute_kernel_hw_startup";
++    } else if constexpr (std::is_same_v<SourceOp, ttkernel::AddTilesInitOp> ||
++                         std::is_same_v<SourceOp, ttkernel::SubTilesInitOp> ||
++                         std::is_same_v<SourceOp, ttkernel::MulTilesInitOp>) {
++      return "binary_tiles_init";
++    } else if constexpr (std::is_same_v<SourceOp,
++                                        ttkernel::BinaryDestReuseTilesInitOp> ||
++                         std::is_same_v<SourceOp,
++                                        ttkernel::BinaryDestReuseTilesOp>) {
++      StringRef type;
++      switch (op.getEltwiseBinaryType()) {
++      case ttkernel::EltwiseBinaryType::Add:
++        type = "add";
++        break;
++      case ttkernel::EltwiseBinaryType::Sub:
++        type = "sub";
++        break;
++      case ttkernel::EltwiseBinaryType::Mul:
++        type = "mul";
++        break;
++      }
++      return (type + (std::is_same_v<SourceOp,
++                                     ttkernel::BinaryDestReuseTilesInitOp>
++                          ? "_reuse_dest_init"
++                          : "_reuse_dest_tiles"))
++          .str();
++    }
+     auto name =
+         opName.empty() ? op.getOperation()->getName().getStringRef() : opName;
+     return getTTKernelCalleeName(name);
+@@ -859,6 +891,8 @@ public:
+           datatypeToDataformatEnumNameOpaqueAttr(builder, op.getDataFormat()));
+       return ArrayAttr::get(op.getContext(), template_args);
+     } else if constexpr (std::is_same_v<SourceOp, ttkernel::UnaryBcastInitOp> ||
++                         std::is_same_v<SourceOp,
++                                        ttkernel::UnaryBcastUninitOp> ||
+                          std::is_same_v<SourceOp, ttkernel::UnaryBcastTileOp>) {
+       SmallVector<Attribute, 1> template_args;
+       template_args.push_back(emitc::OpaqueAttr::get(
+@@ -895,25 +929,26 @@ public:
+       template_args.push_back(
+           datatypeToDataformatEnumValueOpaqueAttr(builder, op.getOutDtype()));
+       return ArrayAttr::get(op.getContext(), template_args);
++    } else if constexpr (std::is_same_v<SourceOp, ttkernel::AddTilesInitOp> ||
++                         std::is_same_v<SourceOp, ttkernel::SubTilesInitOp> ||
++                         std::is_same_v<SourceOp, ttkernel::MulTilesInitOp>) {
++      // binary_tiles_init<full_init, type> (see getOpName).
++      StringRef eltwiseType =
++          std::is_same_v<SourceOp, ttkernel::AddTilesInitOp>
++              ? "EltwiseBinaryType::ELWADD"
++              : (std::is_same_v<SourceOp, ttkernel::SubTilesInitOp>
++                     ? "EltwiseBinaryType::ELWSUB"
++                     : "EltwiseBinaryType::ELWMUL");
++      return ArrayAttr::get(
++          op.getContext(),
++          {emitc::OpaqueAttr::get(op.getContext(), "true"),
++           emitc::OpaqueAttr::get(op.getContext(), eltwiseType)});
+     } else if constexpr (std::is_same_v<SourceOp,
+                                         ttkernel::BinaryDestReuseTilesInitOp> ||
+                          std::is_same_v<SourceOp,
+                                         ttkernel::BinaryDestReuseTilesOp>) {
+-      SmallVector<Attribute, 2> template_args;
+-      StringRef eltwiseType;
+-      switch (op.getEltwiseBinaryType()) {
+-      case ttkernel::EltwiseBinaryType::Add:
+-        eltwiseType = "EltwiseBinaryType::ELWADD";
+-        break;
+-      case ttkernel::EltwiseBinaryType::Sub:
+-        eltwiseType = "EltwiseBinaryType::ELWSUB";
+-        break;
+-      case ttkernel::EltwiseBinaryType::Mul:
+-        eltwiseType = "EltwiseBinaryType::ELWMUL";
+-        break;
+-      }
+-      template_args.push_back(
+-          emitc::OpaqueAttr::get(op.getContext(), eltwiseType));
++      // {add,sub,mul}_reuse_dest_{init,tiles}<reuse> (see getOpName).
++      SmallVector<Attribute, 1> template_args;
+       StringRef reuseType =
+           op.getReuseType() == ttkernel::BinaryDestReuseType::DestToSrcA
+               ? "EltwiseBinaryReuseDestType::DEST_TO_SRCA"
+@@ -2686,6 +2721,7 @@ public:
+         TTKernelToEmitCOpaqueRewriter<ttkernel::PackUntilizeInitOp>,
+         TTKernelToEmitCOpaqueRewriter<ttkernel::PackUntilizeUninitOp>,
+         TTKernelToEmitCOpaqueRewriter<ttkernel::ReconfigDataFormatSrcAOp>,
++        TTKernelToEmitCOpaqueRewriter<ttkernel::ReconfigDataFormatSrcBOp>,
+         TTKernelToEmitCOpaqueRewriter<
+             ttkernel::ExperimentalPackUntilizeBlockOp>,
+ 
+@@ -2889,6 +2925,7 @@ public:
+         TTKernelToEmitCOpaqueRewriter<ttkernel::ExperimentalWriteColMaskTileOp>,
+         TTKernelToEmitCOpaqueRewriter<ttkernel::ExperimentalFillArangeTileOp>,
+         TTKernelToEmitCOpaqueRewriter<ttkernel::UnaryBcastInitOp>,
++        TTKernelToEmitCOpaqueRewriter<ttkernel::UnaryBcastUninitOp>,
+         TTKernelToEmitCOpaqueRewriter<ttkernel::UnaryBcastTileOp>,
+         TTKernelToEmitCOpaqueRewriter<ttkernel::WhereTileInitOp>,
+         TTKernelToEmitCOpaqueRewriter<ttkernel::WhereTileOp>,
+diff --git a/lib/Conversion/TTNNToTTIR/TTNNToTTIRPatterns.cpp b/lib/Conversion/TTNNToTTIR/TTNNToTTIRPatterns.cpp
+--- a/lib/Conversion/TTNNToTTIR/TTNNToTTIRPatterns.cpp
++++ b/lib/Conversion/TTNNToTTIR/TTNNToTTIRPatterns.cpp
+@@ -38,13 +38,73 @@ public:
+   }
+ };
+ 
++// libtt: a binary op's fused activations (TTNNFusing) as the TTIR unary ops
++// they stand for, in their order: each of input_tensor_a_activations on the
++// first operand, input_tensor_b_activations on the second, activations on
++// the result. Dropping them computed x * y for exp(x) * y.
++static mlir::Value applyActivations(mlir::ConversionPatternRewriter &rewriter,
++                                    mlir::Location loc, mlir::ArrayAttr acts,
++                                    mlir::Value value) {
++  for (mlir::Attribute attr : acts ? acts.getValue()
++                                   : llvm::ArrayRef<mlir::Attribute>{}) {
++    llvm::StringRef name = mlir::tt::getActivationOpName(
++        mlir::cast<mlir::tt::ttnn::UnaryWithParamAttr>(attr));
++    mlir::OperationName op(("ttir." + name).str(), rewriter.getContext());
++    if (name.empty() || !op.isRegistered()) {
++      return nullptr;
++    }
++    mlir::OperationState state(loc, op);
++    state.addOperands(value);
++    state.addTypes(value.getType());
++    value = rewriter.create(state)->getResult(0);
++  }
++  return value;
++}
++
+ template <typename SrcOp, typename DestOp>
+ class TTNNToTTIRElementwiseConversionPattern
+     : public TTNNToTTIROpConversionPattern<SrcOp, DestOp> {
+ public:
+   using TTNNToTTIROpConversionPattern<SrcOp,
+                                       DestOp>::TTNNToTTIROpConversionPattern;
+-  // Reuse base; this exists simply for clarity and potential future extensions
++
++  mlir::LogicalResult
++  matchAndRewrite(SrcOp srcOp, typename SrcOp::Adaptor adaptor,
++                  mlir::ConversionPatternRewriter &rewriter) const override {
++    auto acts = mlir::dyn_cast<mlir::tt::ttnn::ElementwiseBinaryActivations>(
++        srcOp.getOperation());
++    auto none = [](mlir::ArrayAttr a) { return !a || a.empty(); };
++    if (!acts || (none(acts.getInputTensorAActivations()) &&
++                  none(acts.getInputTensorBActivations()) &&
++                  none(acts.getActivations()))) {
++      return TTNNToTTIROpConversionPattern<SrcOp, DestOp>::matchAndRewrite(
++          srcOp, adaptor, rewriter);
++    }
++    auto outputType = mlir::cast<mlir::RankedTensorType>(
++        this->getTypeConverter()->convertType(srcOp.getResult().getType()));
++    mlir::Location loc = srcOp.getLoc();
++    llvm::SmallVector<mlir::Value> operands(adaptor.getOperands());
++    if (operands.size() != 2) {
++      return mlir::failure();
++    }
++    operands[0] = applyActivations(rewriter, loc,
++                                   acts.getInputTensorAActivations(),
++                                   operands[0]);
++    operands[1] = applyActivations(rewriter, loc,
++                                   acts.getInputTensorBActivations(),
++                                   operands[1]);
++    if (!operands[0] || !operands[1]) {
++      return rewriter.notifyMatchFailure(srcOp, "unsupported activation");
++    }
++    mlir::Value result =
++        rewriter.create<DestOp>(loc, outputType, operands).getResult();
++    result = applyActivations(rewriter, loc, acts.getActivations(), result);
++    if (!result) {
++      return rewriter.notifyMatchFailure(srcOp, "unsupported activation");
++    }
++    rewriter.replaceOp(srcOp, result);
++    return mlir::success();
++  }
+ };
+ 
+ template <typename SrcOp, typename DestOp>
+@@ -442,3 +502,11 @@ void populateTTNNToTTIRPatterns(MLIRContext *ctx, RewritePatternSet &patterns,
+ }
+ 
+ } // namespace mlir::tt
++
++llvm::StringRef
++mlir::tt::getActivationOpName(ttnn::UnaryWithParamAttr activation) {
++  if (!activation.getParams().empty()) {
++    return "";
++  }
++  return ttnn::stringifyUnaryOpType(activation.getOpType());
++}
+diff --git a/lib/Dialect/D2M/IR/D2MDialect.cpp b/lib/Dialect/D2M/IR/D2MDialect.cpp
+--- a/lib/Dialect/D2M/IR/D2MDialect.cpp
++++ b/lib/Dialect/D2M/IR/D2MDialect.cpp
+@@ -14,7 +14,6 @@
+ #include "mlir/Dialect/Tensor/IR/Tensor.h"
+ #include "mlir/IR/DialectImplementation.h"
+ #include "mlir/IR/OpImplementation.h"
+-#include "mlir/InitAllDialects.h"
+ #include "mlir/Interfaces/FoldInterfaces.h"
+ #include "llvm/ADT/TypeSwitch.h"
+ 
+diff --git a/lib/Dialect/D2M/IR/D2MGenericRegionOps.cpp b/lib/Dialect/D2M/IR/D2MGenericRegionOps.cpp
+--- a/lib/Dialect/D2M/IR/D2MGenericRegionOps.cpp
++++ b/lib/Dialect/D2M/IR/D2MGenericRegionOps.cpp
+@@ -2300,12 +2300,16 @@ getOperandsLoadFromDstRegisterFPUOrSFPUBinary(Operation *op) {
+   auto lhsType = op->getOperand(0).getType();
+   auto rhsType = op->getOperand(1).getType();
+ 
+-  // If either operand is a float32, use SFPU to maintain accuracy. Load both
+-  // operands from DST.
+-  if (mlir::tt::ttcore::getDataType(lhsType) ==
+-          mlir::tt::ttcore::DataType::Float32 ||
+-      mlir::tt::ttcore::getDataType(rhsType) ==
+-          mlir::tt::ttcore::DataType::Float32) {
++  // 32-bit arithmetic uses SFPU, including integers (libtt: an int32 operand
++  // from DST, such as a broadcast constant, went to the FPU path, which reads
++  // CBs: (a + b) * 3 gave 3). Load both operands from DST.
++  auto needsSFPU = [](Type type) {
++    auto dtype = mlir::tt::ttcore::getDataType(type);
++    return dtype == mlir::tt::ttcore::DataType::Float32 ||
++           dtype == mlir::tt::ttcore::DataType::Int32 ||
++           dtype == mlir::tt::ttcore::DataType::UInt32;
++  };
++  if (needsSFPU(lhsType) || needsSFPU(rhsType)) {
+     return {0, 1};
+   }
+ 
+diff --git a/lib/Dialect/D2M/Transforms/GenericFusion.cpp b/lib/Dialect/D2M/Transforms/GenericFusion.cpp
+--- a/lib/Dialect/D2M/Transforms/GenericFusion.cpp
++++ b/lib/Dialect/D2M/Transforms/GenericFusion.cpp
+@@ -137,11 +137,27 @@ static bool producerResultUsedOnlyByConsumer(GenericOp producer,
+   return true;
+ }
+ 
++// libtt: createFusedGeneric takes every operand's alloc from the regions of
++// both generics. A generic reading one value through two operands (x * x)
++// has none for the second (both of its region's loads name that value), and
++// fusing it dereferenced the null alloc.
++static bool hasOperandAllocs(GenericOp gOp) {
++  for (unsigned i = 0; i < gOp->getNumOperands(); ++i) {
++    if (!GenericOp::getOperandAlloc(gOp.getRegion(0), i)) {
++      return false;
++    }
++  }
++  return true;
++}
++
+ // Checks shared by all fusion variants: CB/DST budget, blocking compatibility,
+ // and rank/permutation constraints on the indexing maps.
+ static bool passesSharedFusionShapeChecks(OpOperand *fusionTargetOperand,
+                                           GenericOp producer,
+                                           GenericOp consumer) {
++  if (!hasOperandAllocs(producer) || !hasOperandAllocs(consumer)) {
++    return false;
++  }
+   if (!producer.hasCompatibleBlocking(consumer)) {
+     return false;
+   }
+diff --git a/lib/Dialect/D2M/Utils/Utils.cpp b/lib/Dialect/D2M/Utils/Utils.cpp
+--- a/lib/Dialect/D2M/Utils/Utils.cpp
++++ b/lib/Dialect/D2M/Utils/Utils.cpp
+@@ -910,9 +910,9 @@ SmallVector<Value> applyMap(Builder &builder, Location loc, AffineMap map,
+     // Break the map into respective gridY, gridX, offset "single result"
+     // parts. AffineApply only supports single result affine maps.
+     map = map.dropResults(0); // Drop the device index.
+-    auto gridY = map.dropResults({1, 2});
+-    auto gridX = map.dropResults({0, 2});
+-    auto offset = map.dropResults({0, 1});
++    auto gridY = map.dropResults(llvm::ArrayRef<int64_t>({1, 2}));
++    auto gridX = map.dropResults(llvm::ArrayRef<int64_t>({0, 2}));
++    auto offset = map.dropResults(llvm::ArrayRef<int64_t>({0, 1}));
+     return {affineApply(gridY, index), affineApply(gridX, index),
+             affineApply(offset, index)};
+   }
+diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp
+--- a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp
++++ b/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp
+@@ -2,6 +2,7 @@
+ //
+ // SPDX-License-Identifier: Apache-2.0
+ 
++#include "ttmlir/Conversion/TTNNToTTIR/TTNNToTTIR.h"
+ #include "ttmlir/Dialect/TTCore/IR/TTCoreOpsTypes.h"
+ #include "ttmlir/Dialect/TTCore/IR/Utils.h"
+ #include "ttmlir/Dialect/TTNN/IR/TTNNOps.h"
+@@ -19,6 +20,7 @@
+ #include "llvm/ADT/DenseSet.h"
+ #include "llvm/ADT/SetVector.h"
+ #include "llvm/ADT/SmallVector.h"
++#include "llvm/Support/MathExtras.h"
+ 
+ namespace mlir::tt::ttnn {
+ #define GEN_PASS_DEF_TTNNCREATED2MSUBGRAPHS
+@@ -40,25 +42,81 @@ public:
+ 
+   llvm::ArrayRef<FusionGroup> getFusionGroups() const { return fusionGroups; }
+ 
++  // libtt: D2M reads a broadcast operand's tiles through the collapsed grid
++  // of tile rows (leading dims x tile rows of the second-to-last dim). That
++  // is right for an operand of one tile row, or of the result's tile rows
++  // (broadcasts within tiles); others, such as [3, 1, 128] or [1, 64, 128]
++  // against [3, 64, 128], came out wrong, so those ops stay on TTNN.
++  static bool hasD2MBroadcasts(Operation *op) {
++    if (op->getNumResults() != 1) {
++      return true;
++    }
++    auto result = mlir::dyn_cast<RankedTensorType>(op->getResult(0).getType());
++    if (!result || result.getRank() < 2) {
++      return true;
++    }
++    const int64_t rank = result.getRank();
++    auto tileRows = [&](ArrayRef<int64_t> shape) {
++      SmallVector<int64_t> rows(shape.drop_back(2));
++      rows.push_back(llvm::divideCeil(shape[rank - 2], 32));
++      return rows;
++    };
++    const SmallVector<int64_t> resultRows = tileRows(result.getShape());
++    for (Value operand : op->getOperands()) {
++      auto type = mlir::dyn_cast<RankedTensorType>(operand.getType());
++      if (!type || type.getRank() > rank) {
++        continue;
++      }
++      SmallVector<int64_t> shape(rank - type.getRank(), 1);
++      llvm::append_range(shape, type.getShape());
++      SmallVector<int64_t> rows = tileRows(shape);
++      if (rows != resultRows &&
++          llvm::any_of(rows, [](int64_t n) { return n != 1; })) {
++        return false;
++      }
++    }
++    return true;
++  }
++
++  template <typename... Ops>
++  struct OpSet {
++    static bool contains(Operation *op) { return mlir::isa<Ops...>(op); }
++    static bool contains(StringRef name) {
++      return ((name == Ops::getOperationName()) || ...);
++    }
++  };
++  // Eltwise unary ops.
++  using UnaryOps =
++      OpSet<AbsOp, CbrtOp, CeilOp, SignOp, CosOp, ExpOp, ErfOp, ErfcOp,
++            FloorOp, GeluOp, IsFiniteOp, LogicalNotOp, BitwiseNotOp, NegOp,
++            TanOp, TanhOp, ReciprocalOp, ReluOp, SinOp, SqrtOp, RsqrtOp,
++            SigmoidOp, HardsigmoidOp, SiluOp, MishOp, LogOp, Log1pOp, Expm1Op>;
++
+   static bool isAllowedToBeFused(Operation *op) {
+-    if (!op) {
++    if (!op || !hasD2MBroadcasts(op)) {
+       return false;
+     }
+-    // Eltwise unary ops.
+-    if (mlir::isa<AbsOp, CbrtOp, CeilOp, SignOp, CosOp, ExpOp, ErfOp, ErfcOp,
+-                  FloorOp, GeluOp, IsFiniteOp, LogicalNotOp, BitwiseNotOp,
+-                  NegOp, TanOp, TanhOp, ReciprocalOp, ReluOp, SinOp, SqrtOp,
+-                  RsqrtOp, SigmoidOp, HardsigmoidOp, SiluOp, MishOp, LogOp,
+-                  Log1pOp, Expm1Op>(op)) {
++    if (UnaryOps::contains(op)) {
+       return true;
+     }
+-    // Eltwise binary ops.
++    // Eltwise binary ops, with any activations TTNNFusing fused into them
++    // for unary ops above (ConvertTTNNToTTIR rebuilds them).
+     if (mlir::isa<AddOp, DivideOp, MultiplyOp, SubtractOp, EqualOp, NotEqualOp,
+                   GreaterEqualOp, LessEqualOp, LessThanOp, GreaterThanOp,
+                   LogicalAndOp, LogicalOrOp, LogicalXorOp, LogicalRightShiftOp,
+                   BitwiseAndOp, BitwiseOrOp, BitwiseXorOp, MaximumOp, MinimumOp,
+                   RemainderOp, LogicalLeftShiftOp, Atan2Op, PowTensorOp>(op)) {
+-      return true;
++      auto acts = mlir::dyn_cast<ElementwiseBinaryActivations>(op);
++      auto taken = [](ArrayAttr list) {
++        return !list || llvm::all_of(list, [](Attribute a) {
++          StringRef name =
++              getActivationOpName(mlir::cast<UnaryWithParamAttr>(a));
++          return !name.empty() && UnaryOps::contains(("ttnn." + name).str());
++        });
++      };
++      return !acts || (taken(acts.getInputTensorAActivations()) &&
++                       taken(acts.getInputTensorBActivations()) &&
++                       taken(acts.getActivations()));
+     }
+ 
+     if (mlir::isa<ClampTensorOp>(op)) {
+diff --git a/lib/Target/TTKernel/TTKernelToCpp.cpp b/lib/Target/TTKernel/TTKernelToCpp.cpp
+--- a/lib/Target/TTKernel/TTKernelToCpp.cpp
++++ b/lib/Target/TTKernel/TTKernelToCpp.cpp
+@@ -63,7 +63,8 @@ public:
+     }
+ 
+     // TODO(wenbinlyuTT): make this conditional, originally from #4680.
+-    headers.insert("tools/profiler/kernel_profiler.hpp");
++    // tt-metal keeps the kernel profiler's API in api/debug.
++    headers.insert("api/debug/kernel_profiler.hpp");
+ 
+     const auto &headerMap = getCalleeToHeadersMap();
+ 
