@@ -1882,6 +1882,73 @@ diff --git a/lib/Dialect/D2M/Transforms/SFPUTileLoopFission.cpp b/lib/Dialect/D2
          // Use a worklist to process all loops (original and newly created).
          // Each fission creates a new loop that may also need fissioning.
          SmallVector<affine::AffineForOp> worklist;
+diff --git a/lib/Dialect/D2M/Transforms/ScheduleDMA.cpp b/lib/Dialect/D2M/Transforms/ScheduleDMA.cpp
+--- a/lib/Dialect/D2M/Transforms/ScheduleDMA.cpp
++++ b/lib/Dialect/D2M/Transforms/ScheduleDMA.cpp
+@@ -11,6 +11,7 @@
+ #include "ttmlir/Dialect/TTCore/IR/TTCoreOpsTypes.h"
+ #include "ttmlir/Dialect/TTCore/IR/Utils.h"
+ 
++#include "mlir/Dialect/Func/IR/FuncOps.h"
+ #include "mlir/Dialect/SCF/IR/SCF.h"
+ #include "mlir/IR/IRMapping.h"
+ #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+@@ -177,6 +178,35 @@ assignCBsToThreads(const DenseMap<unsigned, size_t> &cbWorkloads,
+   return assignments;
+ }
+ 
++// libtt: without multicasts, the loads on one thread and the stores on the
++// other, as tt-metal's reader and writer kernels; assignNoCsToThreads then
++// gives the loads NoC0. Balancing by DMA op count put a block of reads (one op
++// in a loop) on NoC1 with the stores: on Blackhole, DRAM reads on NoC1 cost a
++// gated norm's 5-tile reads ~2 us more. Empty when a CB is both loaded and
++// stored, or no CB is stored.
++static SmallVector<DMAThreadAssignment> readersAndWriters(
++    const SmallVectorImpl<std::pair<Operation *, unsigned>> &dmaOps) {
++  SmallVector<DMAThreadAssignment> assignments(2);
++  for (const auto &[op, cbIdx] : dmaOps) {
++    auto load = mlir::dyn_cast<RemoteLoadOp>(op);
++    if ((load && load.isMcast()) ||
++        (!load && !mlir::isa<RemoteStoreOp>(op))) {
++      return {};
++    }
++    DMAThreadAssignment &mine = assignments[load ? 0 : 1];
++    if (assignments[load ? 1 : 0].assignedCBs.contains(cbIdx)) {
++      return {};
++    }
++    mine.assignedCBs.insert(cbIdx);
++    ++mine.workload;
++  }
++  if (assignments[0].assignedCBs.empty() ||
++      assignments[1].assignedCBs.empty()) {
++    return {};
++  }
++  return assignments;
++}
++
+ // Check if an operation should be kept in a thread based on CB assignments.
+ // Returns true if the operation uses a CB assigned to this thread.
+ static bool shouldKeepOpForThread(Operation *op,
+@@ -300,8 +330,18 @@ public:
+     }
+ 
+     // Assign CBs to threads.
++    // libtt: not for decode subgraphs (libtt.tile_rows): their row DMAs are
++    // many small reads, which two threads issue faster (T = 1 gated norm:
++    // 4.16 vs 4.75 us).
++    auto parent = generic->getParentOfType<func::FuncOp>();
++    bool rowDMAs = parent && parent->hasAttr("libtt.tile_rows");
+     SmallVector<DMAThreadAssignment> assignments =
+-        assignCBsToThreads(cbWorkloads, numThreadsToUse);
++        numThreadsToUse == 2 && !rowDMAs
++            ? readersAndWriters(dmaOps)
++            : SmallVector<DMAThreadAssignment>();
++    if (assignments.empty()) {
++      assignments = assignCBsToThreads(cbWorkloads, numThreadsToUse);
++    }
+ 
+     assignDmCoreIndices(assignments, dmaOps, numDatamovementThreads);
+ 
 diff --git a/lib/Dialect/D2M/Utils/DstRegisterAnalysis.cpp b/lib/Dialect/D2M/Utils/DstRegisterAnalysis.cpp
 --- a/lib/Dialect/D2M/Utils/DstRegisterAnalysis.cpp
 +++ b/lib/Dialect/D2M/Utils/DstRegisterAnalysis.cpp

@@ -109,6 +109,36 @@ public:
   }
 
   int getNumOps() const { return ops.size(); }
+  // DST tiles (constant indices) the chain writes that nothing reads after
+  // it: their stores are left out.
+  llvm::DenseSet<int64_t> dead;
+  // Every op of the chain is libtt.row_bcast (mergeDstSections): its tiles
+  // hold each row's value in all of its columns, so one vector per band of
+  // four rows is computed and stored to the band's four vectors.
+  bool rowBcast = false;
+  // The constant DST tiles the chain's ops write.
+  SmallVector<int64_t> writtenTiles() const {
+    SmallVector<int64_t> r;
+    for (Operation *op : ops) {
+      Value idx;
+      if (auto m = dyn_cast<ttkernel::MulBinaryTilesOp>(op)) {
+        idx = m.getOdstIndex();
+      } else if (auto m = dyn_cast<ttkernel::AddBinaryTilesOp>(op)) {
+        idx = m.getOdstIndex();
+      } else if (auto f = fills.lookup(op).second) {
+        idx = f.getDstIndex();
+      } else if (auto m = dyn_cast<ttkernel::FillTileOp>(op)) {
+        idx = m.getDstIndex();
+      } else {
+        idx = op->getOperand(0);
+      }
+      if (std::optional<int64_t> c = getConstantIntValue(idx)) {
+        r.push_back(*c);
+      }
+    }
+    return r;
+  }
+
   // libtt.tile_rows: every value of the kernel has at most this many rows
   // in each tile row (1..16, decode); only those rows are computed.
   int64_t tileRows = 0;
@@ -126,7 +156,15 @@ public:
           loc, TypeRange{}, callee, ValueRange{},
           args.empty() ? ArrayAttr() : b.getArrayAttr(args), ArrayAttr());
     };
-    if (tileRows > 0) {
+    if (rowBcast) {
+      // Band k (rows 4k .. 4k + 3): the even and odd vectors of faces 0 and
+      // 1 (k < 4) or 2 and 3; the rows that exist only.
+      const int rows = tileRows > 0 ? tileRows : 32;
+      for (int k = 0; 4 * k < rows; ++k) {
+        const int v = (k < 4 ? 0 : 16) + 2 * (k % 4);
+        buildPass(b, loc, v, {v, v + 1, v + 8, v + 9});
+      }
+    } else if (tileRows > 0) {
       // FP32 DST lane layout: vector d (0..7) of face f is dst_reg offset
       // 8 * f + d of a tile and holds rows 4 * (d / 2) .. + 3, the even
       // (d even) or odd columns of the face (faces 0, 1: rows 0..15, columns
@@ -188,8 +226,10 @@ private:
   }
 
   // One pass of the chain over vector `off` of each tile: each slot loaded
-  // once, written slots stored at the end.
-  void buildPass(OpBuilder &b, Location loc, int off) {
+  // once, written slots stored at the end (to vector `off`, or to each of
+  // `stores`).
+  void buildPass(OpBuilder &b, Location loc, int off,
+                 ArrayRef<int> stores = {}) {
     Type vec = VectorType::get({4, 8}, b.getF32Type());
     std::map<int, Value> current;
     llvm::DenseSet<int> written;
@@ -267,8 +307,12 @@ private:
       }
     }
     for (auto [k, v] : current) {
-      if (written.contains(k)) {
-        b.create<sfpi::StoreOp>(loc, v, address(b, loc, k, off),
+      std::optional<int64_t> tile = getConstantIntValue(slotValues[k]);
+      if (!written.contains(k) || (tile && dead.contains(*tile))) {
+        continue;
+      }
+      for (int to : stores.empty() ? ArrayRef<int>(off) : stores) {
+        b.create<sfpi::StoreOp>(loc, v, address(b, loc, k, to),
                                 sfpi::STORE_MOD0::FMT_SRCB,
                                 sfpi::STORE_ADDR_MODE::NOINC);
       }
@@ -281,6 +325,99 @@ private:
   llvm::DenseMap<int64_t, int> constSlots;
   llvm::DenseMap<Value, int> valueSlots;
 };
+
+// How `op` (and the ops in its regions) uses DST tile `tile`: it may read
+// it, it overwrites it whole first (copies, broadcasts, fills), or neither.
+// Unknown uses and non-constant indices read.
+enum class TileUse { None, Write, Read };
+TileUse tileUse(Operation *op, int64_t tile) {
+  if (op->getNumRegions()) {
+    bool read = false;
+    op->walk([&](Operation *inner) {
+      if (inner == op) {
+        return;
+      }
+      if (auto load = dyn_cast<sfpi::LoadOp>(inner)) {
+        std::optional<int64_t> a = getConstantIntValue(load->getOperand(0));
+        read |= !a || *a / 64 == tile;
+      } else if (auto call = dyn_cast<sfpi::CallOp>(inner)) {
+        for (Value v : call->getOperands()) {
+          if (v.getType().isIndex()) {
+            std::optional<int64_t> c = getConstantIntValue(v);
+            read |= !c || *c == tile;
+          }
+        }
+      } else if (inner->getDialect() &&
+                 inner->getDialect()->getNamespace() == "sfpi") {
+        // Stores and arithmetic: no read of a DST tile.
+      } else if (auto operands = dstTileOperands(inner)) {
+        for (OpOperand *o : *operands) {
+          std::optional<int64_t> c = getConstantIntValue(o->get());
+          read |= !c || *c == tile;
+        }
+      } else {
+        read = true;
+      }
+    });
+    return read ? TileUse::Read : TileUse::None;
+  }
+  std::optional<SmallVector<OpOperand *>> operands = dstTileOperands(op);
+  if (!operands) {
+    return TileUse::Read;
+  }
+  bool named = false;
+  for (OpOperand *o : *operands) {
+    std::optional<int64_t> c = getConstantIntValue(o->get());
+    if (!c) {
+      return TileUse::Read;
+    }
+    named |= *c == tile;
+  }
+  if (!named) {
+    return TileUse::None;
+  }
+  return isa<ttkernel::CopyTileOp, ttkernel::UnaryBcastTileOp,
+             ttkernel::FillTileOp>(op)
+             ? TileUse::Write
+             : TileUse::Read;
+}
+
+// Whether DST tile `tile` may be read after `op` (in program order, around
+// enclosing loops' next iterations and out of them) before being overwritten.
+bool readAfter(Operation *op, int64_t tile) {
+  for (Operation *cur = op;;) {
+    for (Operation *o = cur->getNextNode(); o; o = o->getNextNode()) {
+      TileUse use = tileUse(o, tile);
+      if (use == TileUse::Read) {
+        return true;
+      }
+      if (use == TileUse::Write) {
+        return false;
+      }
+    }
+    Operation *parent = cur->getParentOp();
+    if (!parent || isa<func::FuncOp>(parent)) {
+      return false;
+    }
+    if (isa<scf::ForOp>(parent)) {
+      // The next iteration: from the body's start, overwritten before `cur`
+      // or (conservatively) read.
+      TileUse use = TileUse::None;
+      for (Operation &o : *cur->getBlock()) {
+        if (&o == cur || use != TileUse::None) {
+          break;
+        }
+        use = tileUse(&o, tile);
+      }
+      if (use != TileUse::Write) {
+        return true;
+      }
+    } else if (!isa<scf::IfOp, ttkernel::InvokeSFPIOp>(parent)) {
+      return true;
+    }
+    cur = parent;
+  }
+}
 
 // Whether a compute kernel uses FP32 DST (32-bit CBs).
 bool usesFp32Dst(func::FuncOp funcOp) {
@@ -309,49 +446,12 @@ void fuseSFPUChains(func::FuncOp funcOp) {
   if (!usesFp32Dst(funcOp)) {
     return;
   }
+  mergeDstSections(funcOp);
   SmallVector<Block *> blocks;
   funcOp.walk([&](Block *b) { blocks.push_back(b); });
   int64_t tileRows = 0;
   if (auto rows = funcOp->getAttrOfType<IntegerAttr>("libtt.tile_rows")) {
     tileRows = rows.getInt();
-  }
-  // FP32 row sums on the rows that exist (their tile-op calls cover whole
-  // tiles).
-  if (tileRows > 0) {
-    SmallVector<Operation *> calls;
-    funcOp.walk([&](Operation *op) {
-      auto reduce = dyn_cast<ttkernel::SFPUReduceTileOp>(op);
-      if (reduce && reduce.getReduceType() == ttkernel::ReduceType::Sum &&
-          reduce.getDataFormat() == ttcore::DataType::Float32 &&
-          reduce.getReduceDim() == ttkernel::ReduceDim::Row) {
-        calls.push_back(op);
-      }
-    });
-    for (Operation *op : calls) {
-      OpBuilder b(op);
-      Location loc = op->getLoc();
-      auto region = b.create<ttkernel::InvokeSFPIOp>(loc);
-      region->setAttr("libtt.sfpu_helpers", b.getUnitAttr());
-      b.createBlock(&region.getRegion());
-      Value rows =
-          b.create<arith::ConstantOp>(loc, b.getI32IntegerAttr(tileRows));
-      b.create<sfpi::CallOp>(
-          loc, TypeRange{}, "libtt_sfpu::row_sum",
-          ValueRange{cast<ttkernel::SFPUReduceTileOp>(op).getDstIndex(), rows});
-      op->erase();
-    }
-    // Their inits, when no SFPU reduce is left.
-    SmallVector<Operation *> inits;
-    bool reduces = false;
-    funcOp.walk([&](Operation *op) {
-      if (isa<ttkernel::SFPUReduceInitOp>(op)) {
-        inits.push_back(op);
-      }
-      reduces |= isa<ttkernel::SFPUReduceTileOp>(op);
-    });
-    for (Operation *init : reduces ? SmallVector<Operation *>{} : inits) {
-      init->erase();
-    }
   }
   for (Block *block : blocks) {
     SmallVector<Operation *> run;
@@ -361,10 +461,12 @@ void fuseSFPUChains(func::FuncOp funcOp) {
       }
       SFPUChainEmitter emitter;
       emitter.tileRows = tileRows;
+      emitter.rowBcast = true;
       Operation *last = nullptr;
       for (Operation *op : run) {
         if (!SFPUChainEmitter::isInit(op)) {
           emitter.add(op);
+          emitter.rowBcast &= op->hasAttr("libtt.row_bcast");
           last = op;
         }
       }
@@ -372,7 +474,13 @@ void fuseSFPUChains(func::FuncOp funcOp) {
       // always (tt-metal's typecast writes raw UInt16, see isChainOp).
       if (last && (emitter.getNumOps() >= 2 ||
                    (emitter.getNumOps() == 1 &&
-                    (tileRows > 0 || isa<ttkernel::TypecastTileOp>(last))))) {
+                    (tileRows > 0 || emitter.rowBcast ||
+                     isa<ttkernel::TypecastTileOp>(last))))) {
+        for (int64_t tile : emitter.writtenTiles()) {
+          if (!readAfter(last, tile)) {
+            emitter.dead.insert(tile);
+          }
+        }
         emitter.emit(last->getNextNode());
         // Inits after the last fused op belong to whatever follows.
         for (Operation *op : run) {

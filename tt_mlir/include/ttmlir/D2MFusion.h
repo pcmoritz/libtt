@@ -23,6 +23,7 @@
 #include "llvm/ADT/StringRef.h"
 
 #include <cstdint>
+#include <optional>
 
 namespace mlir::tt::d2m_fusion {
 
@@ -74,6 +75,14 @@ RowLayout rowMergeLayout(int64_t rows, int64_t cols, bool transcendental,
 // ConvertD2MToTTKernel (lib/Conversion/D2MToTTKernel/SFPUChains.cpp)
 //===----------------------------------------------------------------------===//
 
+// DstSections.cpp: in compute kernels with FP32 DST, FP32 row sums as
+// row-broadcast SFPI sums, sections that only copy a CB tile dropped, and
+// sections merged with the next one when it reads their packed tiles only
+// (the values stay in DST). fuseSFPUChains runs it first.
+void mergeDstSections(func::FuncOp kernel);
+// The DST tile index operands of a TTKernel compute op, or nullopt for an op
+// that may use DST tiles in ways DstSections.cpp does not know.
+std::optional<SmallVector<OpOperand *>> dstTileOperands(Operation *op);
 // Fuses runs of elementwise SFPU tile ops into one pass of SFPI ops each
 // (a ttkernel.invoke_sfpi region), in compute kernels with FP32 DST.
 void fuseSFPUChains(func::FuncOp kernel);

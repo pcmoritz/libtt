@@ -83,18 +83,24 @@ sfpi_inline sfpi::vFloat sum_lanes8f(sfpi::vFloat v) {
   v += rotate8f(r);
   return v;
 }
-// sfpu_reduce<SUM, Float32, REDUCE_ROW> on rows < rows (<= 16): each row's
-// sum over its 32 columns in column 0 (the even columns of face 0 hold it).
+// sfpu_reduce<SUM, Float32, REDUCE_ROW> on rows < rows (<= 32) of tile t,
+// each row's sum over its 32 columns left in all of its columns. Band b (rows
+// 4b .. 4b + 3) is the even and odd vectors of faces 0 and 1 (b < 4) or 2
+// and 3.
 sfpi_inline void row_sum(uint32_t t, uint32_t rows) {
-#pragma GCC unroll 4
-  for (uint32_t b = 0; b < 4; ++b) {
+#pragma GCC unroll 8
+  for (uint32_t b = 0; b < 8; ++b) {
     if (4 * b < rows) {
-      sfpi::vFloat a = sfpi::dst_reg[t * 32 + 2 * b];
-      sfpi::vFloat c = sfpi::dst_reg[t * 32 + 2 * b + 1];
-      sfpi::vFloat d = sfpi::dst_reg[t * 32 + 8 + 2 * b];
-      sfpi::vFloat e = sfpi::dst_reg[t * 32 + 8 + 2 * b + 1];
-      sfpi::vFloat v = (a + c) + (d + e);
-      sfpi::dst_reg[t * 32 + 2 * b] = sum_lanes8f(v);
+      const uint32_t v = t * 32 + (b < 4 ? 0 : 16) + 2 * (b % 4);
+      sfpi::vFloat a = sfpi::dst_reg[v];
+      sfpi::vFloat c = sfpi::dst_reg[v + 1];
+      sfpi::vFloat d = sfpi::dst_reg[v + 8];
+      sfpi::vFloat e = sfpi::dst_reg[v + 9];
+      sfpi::vFloat sum = sum_lanes8f((a + c) + (d + e));
+      sfpi::dst_reg[v] = sum;
+      sfpi::dst_reg[v + 1] = sum;
+      sfpi::dst_reg[v + 8] = sum;
+      sfpi::dst_reg[v + 9] = sum;
     }
   }
 }
