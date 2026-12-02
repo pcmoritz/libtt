@@ -1,0 +1,201 @@
+diff --git a/include/ttmlir/Conversion/Passes.td b/include/ttmlir/Conversion/Passes.td
+--- a/include/ttmlir/Conversion/Passes.td
++++ b/include/ttmlir/Conversion/Passes.td
+@@ -358,7 +358,7 @@ def ConvertSFPIToEmitC : Pass<"convert-sfpi-to-emitc", "::mlir::ModuleOp"> {
+     This pass converts SFPI (SFPU Programming Interface) operations to EmitC
+     operations that emit calls to GCC RISC-V Tenstorrent builtin functions.
+ 
+-    SFPI vector types (vector<4x8xf32>) are converted to __rvtt_vec_t and
++    SFPI vector types (vector<4x8xf32>) are converted to __xtt_vector and
+     operations are mapped to corresponding __builtin_rvtt_sfp* functions.
+   }];
+   let constructor = "createConvertSFPIToEmitCPass()";
+diff --git a/include/ttmlir/Dialect/SFPI/IR/SFPIOps.td b/include/ttmlir/Dialect/SFPI/IR/SFPIOps.td
+--- a/include/ttmlir/Dialect/SFPI/IR/SFPIOps.td
++++ b/include/ttmlir/Dialect/SFPI/IR/SFPIOps.td
+@@ -745,4 +745,21 @@ def SFPI_ConfigVOp : SFPI_Op<"config_v"> {
+   let assemblyFormat = "$value attr-dict `:` type($value)";
+ }
+ 
++def SFPI_CallOp : SFPI_Op<"call"> {
++  let summary = "Call an SFPI library function";
++  let description = [{
++    Calls a C++ function of the kernel's SFPI code (e.g. one written with
++    sfpi::vFloat) on SFPI values and scalars; emitted as an opaque call.
++
++    Example:
++    ```mlir
++    %result = sfpi.call "silu"(%x) : (vector<4x8xf32>) -> vector<4x8xf32>
++    ```
++  }];
++  let arguments = (ins StrAttr:$callee, Variadic<AnyType>:$args);
++  let results = (outs Variadic<AnyType>:$results);
++  let assemblyFormat =
++      "$callee `(` $args `)` attr-dict `:` functional-type($args, $results)";
++}
++
+ #endif // TTMLIR_DIALECT_SFPI_IR_SFPIOPS_TD
+diff --git a/lib/Conversion/SFPIToEmitC/SFPIToEmitC.cpp b/lib/Conversion/SFPIToEmitC/SFPIToEmitC.cpp
+--- a/lib/Conversion/SFPIToEmitC/SFPIToEmitC.cpp
++++ b/lib/Conversion/SFPIToEmitC/SFPIToEmitC.cpp
+@@ -32,16 +32,14 @@ namespace {
+ class SFPIToEmitCTypeConverter : public TypeConverter {
+ public:
+   SFPIToEmitCTypeConverter() {
+-    // Convert SFPI 4x8 vectors to __rvtt_vec_t
++    // Convert SFPI 4x8 vectors to the SFPI compiler's vector type
+     addConversion([](Type type) -> std::optional<Type> {
+       if (auto vectorType = dyn_cast<VectorType>(type)) {
+         if (vectorType.getShape().size() == 2 &&
+             vectorType.getShape()[0] == 4 && vectorType.getShape()[1] == 8 &&
+             (vectorType.getElementType().isF32() ||
+              vectorType.getElementType().isInteger(32))) {
+-          // Convert to __rvtt_vec_t (represented as opaque type)
+-          auto *context = type.getContext();
+-          return emitc::OpaqueType::get(context, "sfpi::__rvtt_vec_t");
++          return emitc::OpaqueType::get(type.getContext(), "__xtt_vector");
+         }
+       }
+       return type; // Pass through other types unchanged
+@@ -133,6 +131,24 @@ protected:
+   }
+ };
+ 
++/// sfpi.call: an opaque call with converted operand and result types.
++class CallOpConversionPattern : public OpConversionPattern<CallOp> {
++public:
++  using OpConversionPattern<CallOp>::OpConversionPattern;
++
++  LogicalResult
++  matchAndRewrite(CallOp op, OpAdaptor adaptor,
++                  ConversionPatternRewriter &rewriter) const override {
++    SmallVector<Type> types;
++    if (failed(getTypeConverter()->convertTypes(op.getResultTypes(), types))) {
++      return failure();
++    }
++    rewriter.replaceOpWithNewOp<emitc::CallOpaqueOp>(op, types, op.getCallee(),
++                                                     adaptor.getArgs());
++    return success();
++  }
++};
++
+ //===----------------------------------------------------------------------===//
+ // Builtin Operand Getters
+ //===----------------------------------------------------------------------===//
+@@ -200,9 +216,9 @@ struct LoadOpBuiltinOperands {
+   static SmallVector<ValueOrString>
+   getBuiltinOperands(typename LoadOp::Adaptor adaptor) {
+     return std::initializer_list<ValueOrString>{
++        adaptor.getAddr(),
+         addPrefix("sfpi::SFPLOAD_MOD0_", stringifyEnum(adaptor.getMod0())),
+         addPrefix("sfpi::SFPLOAD_ADDR_MODE_", stringifyEnum(adaptor.getMode())),
+-        adaptor.getAddr(),
+     };
+   }
+ };
+@@ -212,10 +228,10 @@ struct StoreOpBuiltinOperands {
+   getBuiltinOperands(typename StoreOp::Adaptor adaptor) {
+     return std::initializer_list<ValueOrString>{
+         adaptor.getValue(),
++        adaptor.getAddr(),
+         addPrefix("sfpi::SFPSTORE_MOD0_", stringifyEnum(adaptor.getMod0())),
+         addPrefix("sfpi::SFPSTORE_ADDR_MODE_",
+                   stringifyEnum(adaptor.getMode())),
+-        adaptor.getAddr(),
+     };
+   }
+ };
+@@ -223,9 +239,10 @@ struct StoreOpBuiltinOperands {
+ struct XLoadIOpBuiltinOperands {
+   static SmallVector<ValueOrString>
+   getBuiltinOperands(typename XLoadIOp::Adaptor adaptor) {
++    // The immediate's width: 31 sign-extends, -32 takes all 32 bits.
+     return std::initializer_list<ValueOrString>{
+-        addPrefix("sfpi::SFPXLOADI_MOD0_", stringifyEnum(adaptor.getMod0())),
+         adaptor.getImm(),
++        adaptor.getMod0() == XLOADI_MOD0::INT32 ? "31" : "-32",
+     };
+   }
+ };
+@@ -794,6 +811,7 @@ struct ConvertSFPIToEmitCPass
+ 
+ void populateSFPIToEmitCConversionPatterns(RewritePatternSet &patterns,
+                                            TypeConverter &typeConverter) {
++  patterns.add<CallOpConversionPattern>(typeConverter, patterns.getContext());
+   patterns.add<
+       SFPIToEmitCOpConversionPattern<LoadOp, LoadOpBuiltinOperands>,
+       SFPIToEmitCOpConversionPattern<StoreOp, StoreOpBuiltinOperands>,
+diff --git a/lib/Conversion/TTKernelToEmitC/TTKernelToEmitC.cpp b/lib/Conversion/TTKernelToEmitC/TTKernelToEmitC.cpp
+--- a/lib/Conversion/TTKernelToEmitC/TTKernelToEmitC.cpp
++++ b/lib/Conversion/TTKernelToEmitC/TTKernelToEmitC.cpp
+@@ -4,6 +4,8 @@
+ #include "ttmlir/Conversion/TTKernelToEmitC/TTKernelToEmitC.h"
+ 
+ #include "ttmlir/Asserts.h"
++#include "ttmlir/Conversion/SFPIToEmitC/SFPIToEmitC.h"
++#include "ttmlir/Dialect/SFPI/IR/SFPI.h"
+ #include "ttmlir/Dialect/TTCore/IR/TTCoreOpsTypes.h"
+ #include "ttmlir/Dialect/TTKernel/IR/TTKernel.h"
+ #include "ttmlir/Dialect/TTKernel/IR/TTKernelOps.h"
+@@ -463,6 +465,13 @@ public:
+     addConversion([ctx](Float16Type type) -> Type {
+       return IntegerType::get(ctx, 16, IntegerType::Unsigned);
+     });
++    // SFPI vectors (ttkernel.invoke_sfpi regions).
++    addConversion([ctx](VectorType type) -> std::optional<Type> {
++      if (type.getShape() != ArrayRef<int64_t>{4, 8}) {
++        return std::nullopt;
++      }
++      return emitc::OpaqueType::get(ctx, "__xtt_vector");
++    });
+   }
+ };
+ } // namespace
+@@ -2114,10 +2123,27 @@ public:
+                   ttkernel::InvokeSFPIOp::Adaptor adaptor,
+                   ConversionPatternRewriter &rewriter) const final {
+     assert(op.getRegion().hasOneBlock());
+-    rewriter.create<emitc::VerbatimOp>(op->getLoc(),
+-                                       "experimental::invoke_sfpi([=]() {");
+-    auto endScope = rewriter.create<emitc::VerbatimOp>(op->getLoc(), "});");
+-    rewriter.inlineBlockBefore(&op.getRegion().front(), endScope);
++    // The region as an SFPU op of the math thread (compute kernels compile
++    // for every TRISC), with the SFPU setup of tt-metal's unary SFPU ops. The
++    // op's discardable attributes go to its first line.
++    Location loc = op->getLoc();
++    auto call = [&](StringRef callee, ArrayAttr args = {},
++                    ArrayAttr templateArgs = {}) {
++      return rewriter.create<emitc::CallOpaqueOp>(
++          loc, TypeRange{}, callee, ValueRange{}, args, templateArgs);
++    };
++    auto begin =
++        rewriter.create<emitc::VerbatimOp>(loc, "#ifdef TRISC_MATH\n{");
++    begin->setDiscardableAttrs(op->getDiscardableAttrDictionary());
++    call("llk_math_eltwise_unary_sfpu_init", {},
++         rewriter.getArrayAttr(
++             {emitc::OpaqueAttr::get(getContext(), "SfpuType::unused"),
++              emitc::OpaqueAttr::get(getContext(), "DST_ACCUM_MODE")}));
++    call("_llk_math_eltwise_sfpu_start_",
++         rewriter.getArrayAttr({rewriter.getI32IntegerAttr(0)}));
++    auto done = call("_llk_math_eltwise_sfpu_done_");
++    rewriter.create<emitc::VerbatimOp>(loc, "}\n#endif");
++    rewriter.inlineBlockBefore(&op.getRegion().front(), done);
+     rewriter.eraseOp(op);
+     return success();
+   }
+@@ -2637,6 +2663,7 @@ public:
+         // arguments. At that point it becomes legal.
+         return op.getNumArguments() == 0;
+       });
++      target.addIllegalDialect<sfpi::SFPIDialect>();
+     }
+ 
+     ConversionTarget target;
+@@ -2663,6 +2690,7 @@ public:
+ 
+     patterns.add<ArithConstantBF16ToF32Rewriter>(typeConverter, context,
+                                                  /*benefit=*/2);
++    sfpi::populateSFPIToEmitCConversionPatterns(patterns, typeConverter);
+     populateArithToEmitCPatterns(typeConverter, patterns);
+     populateSCFToEmitCConversionPatterns(patterns, typeConverter);
+     populateMemRefToEmitCTypeConversion(typeConverter);

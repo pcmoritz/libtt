@@ -1,0 +1,2772 @@
+diff --git a/include/ttmlir/Conversion/Passes.td b/include/ttmlir/Conversion/Passes.td
+--- a/include/ttmlir/Conversion/Passes.td
++++ b/include/ttmlir/Conversion/Passes.td
+@@ -181,7 +181,9 @@ def ConvertD2MToTTMetal: Pass<"convert-d2m-to-ttmetal", "::mlir::ModuleOp"> {
+ def ConvertD2MToTTKernel: Pass<"convert-d2m-to-ttkernel", "::mlir::func::FuncOp"> {
+   let summary = "Convert D2M dialect to TTKernel dialect.";
+   let constructor = "createConvertD2MToTTKernelPass()";
+-  let dependentDialects = ["mlir::tt::d2m::D2MDialect", "mlir::tt::ttmetal::TTMetalDialect", "mlir::tt::ttkernel::TTKernelDialect", "mlir::arith::ArithDialect"];
++  let dependentDialects = ["mlir::tt::d2m::D2MDialect", "mlir::tt::ttmetal::TTMetalDialect", "mlir::tt::ttkernel::TTKernelDialect", "mlir::arith::ArithDialect",
++                           "mlir::emitc::EmitCDialect",
++                           "mlir::tt::sfpi::SFPIDialect"];
+   let options = [
+     Option<"ttnnMode", "ttnn-mode", "bool", /*default=*/"false", "Enable TTNN mode">,
+     Option<"forceCompileTimeArgs", "force-compile-time-args", "bool", /*default=*/"false",
+diff --git a/include/ttmlir/Dialect/D2M/Transforms/InsertDstRegisterAccess/Shared.h b/include/ttmlir/Dialect/D2M/Transforms/InsertDstRegisterAccess/Shared.h
+--- a/include/ttmlir/Dialect/D2M/Transforms/InsertDstRegisterAccess/Shared.h
++++ b/include/ttmlir/Dialect/D2M/Transforms/InsertDstRegisterAccess/Shared.h
+@@ -316,6 +316,17 @@ void fixDstIntermediateResults(PatternRewriter &rewriter, Location loc,
+ 
+ bool isDstScopeIV(Value iv, Operation *linalgRoot);
+ 
++// libtt: loop IVs DST indices must not depend on: the reduction loops of the
++// root being processed when its reduction reads a value computed in DST
++// (elementwise producers fused into the reduction). Those operands are loaded
++// per reduction iteration into fixed slices instead of one slice per reduced
++// tile hoisted ahead of the loop.
++llvm::DenseSet<Value> &excludedDstIVs();
++
++// libtt: a tile_sfpu_reduce_* whose reduced operand is computed in the same
++// loop nest (not loaded from a CB).
++bool isFusedSFPUReduction(Operation *op);
++
+ std::tuple<AffineMap, SmallVector<Value>, AffineMap, SmallVector<Value>>
+ buildIndices(PatternRewriter &rewriter, Location loc,
+              const mlir::IRMapping &irMapper, const DstAccess &access,
+diff --git a/include/ttmlir/Dialect/D2M/Utils/DstRegisterAnalysis.h b/include/ttmlir/Dialect/D2M/Utils/DstRegisterAnalysis.h
+--- a/include/ttmlir/Dialect/D2M/Utils/DstRegisterAnalysis.h
++++ b/include/ttmlir/Dialect/D2M/Utils/DstRegisterAnalysis.h
+@@ -5,6 +5,7 @@
+ #ifndef TTMLIR_DIALECT_D2M_UTILS_DSTREGISTERANALYSIS_H
+ #define TTMLIR_DIALECT_D2M_UTILS_DSTREGISTERANALYSIS_H
+ 
++#include "mlir/Dialect/Linalg/IR/Linalg.h"
+ #include "mlir/IR/Operation.h"
+ #include "mlir/IR/Value.h"
+ #include "llvm/ADT/DenseMap.h"
+@@ -15,6 +16,18 @@ class GenericOp;
+ 
+ namespace mlir::tt::d2m::utils {
+ 
++/// libtt: DST slices one tile of a linalg tile body needs at once under the
++/// unscheduled DST allocator (D2MInsertDstRegisterAccessUnscheduled): one per
++/// CB-loaded operand use (loads are hoisted ahead of the body and never
++/// freed), one per fresh intermediate while it is live, plus scratch slices.
++int64_t estimateDstSlicesPerTile(linalg::GenericOp op);
++
++/// libtt: half-sync DST capacity in tiles for the widest tile type a linalg
++/// tile body touches (the unscheduled allocator sizes by the region's widest
++/// type, not by the outputs).
++unsigned getDstCapacityTilesForBody(linalg::GenericOp op,
++                                    unsigned maxDstPhysicalSizeTiles = 0);
++
+ struct DSTPackingPerResultInfo {
+   int64_t numDstFlips = 0;
+   int64_t numTilesPerFlip = 0;
+diff --git a/include/ttmlir/Dialect/TTIR/Transforms/EraseInverseOps/EraseInverseOps.h b/include/ttmlir/Dialect/TTIR/Transforms/EraseInverseOps/EraseInverseOps.h
+--- a/include/ttmlir/Dialect/TTIR/Transforms/EraseInverseOps/EraseInverseOps.h
++++ b/include/ttmlir/Dialect/TTIR/Transforms/EraseInverseOps/EraseInverseOps.h
+@@ -60,7 +60,10 @@ protected:
+           continue;
+         }
+         if constexpr (std::is_same_v<TMOpType, ttir::ReshapeOp>) {
+-          if (isHighRankReductionReshape(tmUser)) {
++          // libtt: tile reinterpretations (D2M subgraphs) are placed on
++          // purpose.
++          if (isHighRankReductionReshape(tmUser) ||
++              tmUser->hasAttr("libtt.tile_reinterpret")) {
+             continue;
+           }
+         }
+@@ -97,7 +100,8 @@ protected:
+           continue;
+         }
+         if constexpr (std::is_same_v<TMOpType, ttir::ReshapeOp>) {
+-          if (isHighRankReductionReshape(tmOperand)) {
++          if (isHighRankReductionReshape(tmOperand) ||
++              tmOperand->hasAttr("libtt.tile_reinterpret")) {
+             continue;
+           }
+         }
+diff --git a/include/ttmlir/Dialect/TTNN/Transforms/Passes.td b/include/ttmlir/Dialect/TTNN/Transforms/Passes.td
+--- a/include/ttmlir/Dialect/TTNN/Transforms/Passes.td
++++ b/include/ttmlir/Dialect/TTNN/Transforms/Passes.td
+@@ -388,7 +388,14 @@ def TTNNCreateD2MSubgraphs: Pass<"ttnn-create-d2m-subgraphs", "::mlir::ModuleOp"
+     with a `ttnn.d2m_subgraph` op. Fusion through the D2M pipeline is done in D2MGenericFusion pass.
+ 
+     Right now, this is limited to eltwise chains.
++
++    libtt: gated RMS norms (ttnn.rms_norm_gated, which has no TTNN kernel)
++    are always outlined, each alone; with gated-norms-only, nothing else is.
+   }];
++  let options = [
++    Option<"gatedNormsOnly", "gated-norms-only", "bool", /*default=*/"false",
++           "Outline only gated RMS norms (libtt).">
++  ];
+ }
+ 
+ def TTNNTraceHoistTransform : Pass<"ttnn-trace-hoist-transform", "::mlir::ModuleOp"> {
+diff --git a/lib/Conversion/D2MToTTKernel/D2MToTTKernel.cpp b/lib/Conversion/D2MToTTKernel/D2MToTTKernel.cpp
+--- a/lib/Conversion/D2MToTTKernel/D2MToTTKernel.cpp
++++ b/lib/Conversion/D2MToTTKernel/D2MToTTKernel.cpp
+@@ -21,6 +21,7 @@
+ #include "mlir/Dialect/Func/IR/FuncOps.h"
+ #include "mlir/Dialect/MemRef/IR/MemRef.h"
+ #include "mlir/Dialect/SCF/IR/SCF.h"
++#include "mlir/Dialect/Utils/StaticValueUtils.h"
+ #include "mlir/IR/Builders.h"
+ #include "mlir/IR/BuiltinTypes.h"
+ #include "mlir/IR/MLIRContext.h"
+@@ -416,11 +417,36 @@ static Value getSingleBlockLoopIV(Operation *loopOp) {
+   return {};
+ }
+ 
++// libtt: the enclosing loops an accumulator in DST can span: those inside
++// the DST acquire covering `op` (a loop that acquires DST per iteration, e.g.
++// over the rows of a core's block, starts a new accumulator each time), and
++// blocking reduction loops.
++static SmallVector<Operation *> getAccumulationLoops(Operation *op) {
++  Operation *acquire = nullptr;
++  for (Operation *anc = op; anc && !acquire; anc = anc->getParentOp()) {
++    for (Operation *prev = anc->getPrevNode(); prev;
++         prev = prev->getPrevNode()) {
++      if (isa<d2m::AcquireDstOp, ttkernel::TileRegsAcquireOp>(prev)) {
++        acquire = prev;
++        break;
++      }
++    }
++  }
++  SmallVector<Operation *> loops;
++  for (Operation *loop : getEnclosingLoops(op)) {
++    if (!acquire || !loop->isAncestor(acquire) ||
++        loop->hasAttr("d2m.reduction_loop")) {
++      loops.push_back(loop);
++    }
++  }
++  return loops;
++}
++
+ static Value buildFirstReductionIterationGuard(OpBuilder &rewriter,
+                                                Location loc, Operation *op,
+                                                Value dstIndex) {
+   Value guard;
+-  for (Operation *loop : getEnclosingLoops(op)) {
++  for (Operation *loop : getAccumulationLoops(op)) {
+     Value loopIV = getSingleBlockLoopIV(loop);
+     if (!loopIV || valueDependsOn(dstIndex, loopIV)) {
+       continue;
+@@ -436,6 +462,45 @@ static Value buildFirstReductionIterationGuard(OpBuilder &rewriter,
+   return guard;
+ }
+ 
++// libtt: true on the last iteration of every enclosing loop that does not
++// index the accumulator (the reduction loops); a null Value when there are
++// none. Fails unless those loops have constant bounds and steps.
++static FailureOr<Value> buildLastReductionIterationGuard(OpBuilder &rewriter,
++                                                         Location loc,
++                                                         Operation *op,
++                                                         Value dstIndex) {
++  Value guard;
++  for (Operation *loop : getAccumulationLoops(op)) {
++    Value loopIV = getSingleBlockLoopIV(loop);
++    if (!loopIV || valueDependsOn(dstIndex, loopIV)) {
++      continue;
++    }
++    std::optional<int64_t> lb, ub, step;
++    if (auto affineFor = dyn_cast<affine::AffineForOp>(loop)) {
++      if (affineFor.hasConstantBounds()) {
++        lb = affineFor.getConstantLowerBound();
++        ub = affineFor.getConstantUpperBound();
++        step = affineFor.getStepAsInt();
++      }
++    } else if (auto scfFor = dyn_cast<scf::ForOp>(loop)) {
++      lb = getConstantIntValue(scfFor.getLowerBound());
++      ub = getConstantIntValue(scfFor.getUpperBound());
++      step = getConstantIntValue(scfFor.getStep());
++    }
++    if (!lb || !ub || !step || *step <= 0 || *ub <= *lb) {
++      return failure();
++    }
++    int64_t last = *lb + ((*ub - *lb - 1) / *step) * *step;
++    Value lastValue = rewriter.create<arith::ConstantIndexOp>(loc, last);
++    Value isLast = rewriter.create<arith::CmpIOp>(
++        loc, arith::CmpIPredicate::eq, loopIV, lastValue);
++    guard = guard ? rewriter.create<arith::AndIOp>(loc, guard, isLast)
++                        .getResult()
++                  : isLast;
++  }
++  return guard;
++}
++
+ // Remapped L1 CB for a tile loaded from L1; null if the value is not an L1 load
+ // (including DST-only producers such as tile_fill).
+ static Value tryGetL1CbFromTensorShardLoad(ConversionPatternRewriter &rewriter,
+@@ -505,6 +570,13 @@ static bool isBF16FP32Cast(ttcore::DataType in, ttcore::DataType out) {
+           out == ttcore::DataType::BFloat16);
+ }
+ 
++// libtt: whether a typecast keeps its typecast_tile op: not for BF16 -> FP32
++// or same-format casts; FP32 -> BF16 for fuseSFPUChains (see above).
++static bool keepsTypecastTile(ttcore::DataType in, ttcore::DataType out) {
++  return in != out && (!isBF16FP32Cast(in, out) ||
++                       out == ttcore::DataType::BFloat16);
++}
++
+ static Value getOutCB(ConversionPatternRewriter &rewriter, Operation *op) {
+   return getRemappedFirstL1Cb(rewriter, op, /*forInput=*/false);
+ }
+@@ -1278,61 +1350,69 @@ public:
+       break;
+     }
+ 
+-    // i32 element type is enforced by the op verifier; fill_tile_int and
+-    // binary_max_int32_tile below rely on that invariant.
++    // The op verifier admits signed i32 and f32 tiles; f32 rows (FP32 row
++    // reductions, see TTIRToD2M) seed, combine and reduce in FP32.
+     const auto inTileType = mlir::cast<ttcore::TileType>(op.getA().getType());
+     ttcore::DataType dataFormat = inTileType.getDataType();
+-
+-    Value cbA = getCB(rewriter, op.getA());
++    const bool isFloat = dataFormat == ttcore::DataType::Float32;
++
++    // libtt: the reduced operand may be computed in DST (fused producers);
++    // then it is reduced in place instead of copied from its CB.
++    bool aInDst = false;
++    if (auto load = op.getA().template getDefiningOp<affine::AffineLoadOp>()) {
++      aInDst = ttcore::getMemorySpace(load.getMemRef()) ==
++               ttcore::MemorySpace::RegisterDst;
++    } else if (auto mload =
++                   op.getA().template getDefiningOp<memref::LoadOp>()) {
++      aInDst = ttcore::getMemorySpace(mload.getMemRef()) ==
++               ttcore::MemorySpace::RegisterDst;
++    }
+     Value outCB = getOutCB(rewriter, op);
++    Value cbA = aInDst ? outCB : getCB(rewriter, op.getA());
+     Value cIdx = adaptor.getC();
+ 
+     int32_t identityInt = (reduceType == ttkernel::ReduceType::Max)
+                               ? std::numeric_limits<int32_t>::min()
+                               : 0;
+-
+-    std::optional<int64_t> cIdxVal = getConstantIntValue(cIdx);
++    float identityFloat = (reduceType == ttkernel::ReduceType::Max)
++                              ? -std::numeric_limits<float>::infinity()
++                              : 0.0f;
++    auto emitFill = [&](Value idx) {
++      rewriter.create<ttkernel::FillTileInitOp>(op->getLoc());
++      if (isFloat) {
++        Value value = rewriter.create<arith::ConstantOp>(
++            op->getLoc(), rewriter.getF32Type(),
++            rewriter.getF32FloatAttr(identityFloat));
++        rewriter.create<ttkernel::FillTileOp>(op->getLoc(), idx, value);
++      } else {
++        Value value = rewriter.create<arith::ConstantOp>(
++            op->getLoc(), rewriter.getI32Type(),
++            rewriter.getI32IntegerAttr(identityInt));
++        rewriter.create<ttkernel::FillTileIntOp>(op->getLoc(), idx, value);
++      }
++    };
+ 
+     {
+       OpBuilder::InsertionGuard guard(rewriter);
+       setInsertionPointAfterOperands(rewriter, {cbA, outCB},
+                                      /*allowHoisting*/ true);
+       rewriter.create<ttkernel::InitSFPUOp>(op->getLoc(), cbA, outCB);
+-
+-      if (cIdxVal) {
+-        Value hoistedCIdx =
+-            rewriter.create<arith::ConstantIndexOp>(op->getLoc(), *cIdxVal);
+-        Value identityVal = rewriter.create<arith::ConstantOp>(
+-            op->getLoc(), rewriter.getI32Type(),
+-            rewriter.getI32IntegerAttr(identityInt));
+-        rewriter.create<ttkernel::FillTileInitOp>(op->getLoc());
+-        rewriter.create<ttkernel::FillTileIntOp>(op->getLoc(), hoistedCIdx,
+-                                                 identityVal);
+-      }
+     }
+ 
+-    if (!cIdxVal) {
+-      ensureDominatesInsertionPoint(rewriter, cIdx);
+-      auto emitSeed = [&]() {
+-        Value identityVal = rewriter.create<arith::ConstantOp>(
+-            op->getLoc(), rewriter.getI32Type(),
+-            rewriter.getI32IntegerAttr(identityInt));
+-        rewriter.create<ttkernel::FillTileInitOp>(op->getLoc());
+-        rewriter.create<ttkernel::FillTileIntOp>(op->getLoc(), cIdx,
+-                                                 identityVal);
+-      };
+-
+-      Value seedGuard =
+-          buildFirstReductionIterationGuard(rewriter, op->getLoc(), op, cIdx);
+-      if (seedGuard) {
+-        auto ifOp = rewriter.create<scf::IfOp>(op->getLoc(), seedGuard,
+-                                               /*withElseRegion=*/false);
+-        OpBuilder::InsertionGuard guard(rewriter);
+-        rewriter.setInsertionPointToStart(&ifOp.getThenRegion().front());
+-        emitSeed();
+-      } else {
+-        emitSeed();
+-      }
++    // Seed the accumulator inside the DST acquire (on the first reduction
++    // iteration). Hoisting the fill to the kernel start, even for a constant
++    // index, wrote it before tile_regs_acquire, so the reduction accumulated
++    // into an unseeded DST half (row sums of stale data).
++    ensureDominatesInsertionPoint(rewriter, cIdx);
++    if (Value seedGuard = buildFirstReductionIterationGuard(
++            rewriter, op->getLoc(), op, cIdx)) {
++      auto ifOp = rewriter.create<scf::IfOp>(op->getLoc(), seedGuard,
++                                             /*withElseRegion=*/false);
++      OpBuilder::InsertionGuard guard(rewriter);
++      rewriter.setInsertionPointToStart(&ifOp.getThenRegion().front());
++      emitFill(cIdx);
++    } else {
++      emitFill(cIdx);
+     }
+ 
+     int64_t scratchIdxVal = op.getDstScratchIndex();
+@@ -1341,33 +1421,73 @@ public:
+                              "d2m-insert-dst-register-access before lowering");
+     }
+     Value tempIdx =
+-        rewriter.create<arith::ConstantIndexOp>(op->getLoc(), scratchIdxVal);
+-
+-    rewriter.create<ttkernel::CopyTileInitOp>(op->getLoc(), cbA);
+-    rewriter.create<ttkernel::CopyTileOp>(op->getLoc(), cbA, adaptor.getA(),
+-                                          tempIdx);
+-    rewriter.create<ttkernel::SFPUReduceInitOp>(op->getLoc(), reduceType,
+-                                                dataFormat);
++        aInDst ? adaptor.getA()
++               : rewriter.create<arith::ConstantIndexOp>(op->getLoc(),
++                                                         scratchIdxVal)
++                     .getResult();
++
++    if (!aInDst) {
++      rewriter.create<ttkernel::CopyTileInitOp>(op->getLoc(), cbA);
++      rewriter.create<ttkernel::CopyTileOp>(op->getLoc(), cbA, adaptor.getA(),
++                                            tempIdx);
++    }
+     SmallVector<ttkernel::ReduceDim> sfpuDims =
+         (kernelReduceDim == ttkernel::ReduceDim::Scalar)
+             ? SmallVector<ttkernel::ReduceDim>{ttkernel::ReduceDim::Col,
+                                                ttkernel::ReduceDim::Row}
+             : SmallVector<ttkernel::ReduceDim>{kernelReduceDim};
+-    for (ttkernel::ReduceDim dim : sfpuDims) {
+-      rewriter.create<ttkernel::SFPUReduceTileOp>(op->getLoc(), tempIdx,
+-                                                  reduceType, dataFormat, dim);
++    auto emitReduce = [&](Value idx) {
++      rewriter.create<ttkernel::SFPUReduceInitOp>(op->getLoc(), reduceType,
++                                                  dataFormat);
++      for (ttkernel::ReduceDim dim : sfpuDims) {
++        rewriter.create<ttkernel::SFPUReduceTileOp>(op->getLoc(), idx,
++                                                    reduceType, dataFormat,
++                                                    dim);
++      }
++    };
++
++    // libtt: sum and max are elementwise across the reduced tiles, so
++    // accumulate whole tiles and reduce within the tile once, on the last
++    // reduction iteration, instead of an SFPU tile reduction per input tile
++    // (a 128-wide row: four reductions -> one).
++    FailureOr<Value> lastGuard =
++        buildLastReductionIterationGuard(rewriter, op->getLoc(), op, cIdx);
++    if (failed(lastGuard)) {
++      emitReduce(tempIdx);
+     }
+ 
+     if constexpr (std::is_same_v<ConcreteOp, d2m::TileSFPUReduceSumOp>) {
+-      rewriter.create<ttkernel::AddIntTileInitOp>(op->getLoc());
+-      rewriter.create<ttkernel::AddIntTileOp>(op->getLoc(), tempIdx, cIdx, cIdx,
+-                                              dataFormat);
++      if (isFloat) {
++        rewriter.create<ttkernel::AddBinaryTilesInitOp>(op->getLoc());
++        rewriter.create<ttkernel::AddBinaryTilesOp>(op->getLoc(), tempIdx,
++                                                    cIdx, cIdx);
++      } else {
++        rewriter.create<ttkernel::AddIntTileInitOp>(op->getLoc());
++        rewriter.create<ttkernel::AddIntTileOp>(op->getLoc(), tempIdx, cIdx,
++                                                cIdx, dataFormat);
++      }
++    } else if (isFloat) {
++      rewriter.create<ttkernel::BinaryMaxTileInitOp>(op->getLoc());
++      rewriter.create<ttkernel::BinaryMaxTileOp>(op->getLoc(), tempIdx, cIdx,
++                                                 cIdx);
+     } else {
+       rewriter.create<ttkernel::BinaryMaxInt32TileInitOp>(op->getLoc());
+       rewriter.create<ttkernel::BinaryMaxInt32TileOp>(op->getLoc(), tempIdx,
+                                                       cIdx, cIdx);
+     }
+ 
++    if (succeeded(lastGuard)) {
++      if (*lastGuard) {
++        auto ifOp = rewriter.create<scf::IfOp>(op->getLoc(), *lastGuard,
++                                               /*withElseRegion=*/false);
++        OpBuilder::InsertionGuard guard(rewriter);
++        rewriter.setInsertionPointToStart(&ifOp.getThenRegion().front());
++        emitReduce(cIdx);
++      } else {
++        emitReduce(cIdx);
++      }
++    }
++
+     rewriter.eraseOp(op);
+     return success();
+   }
+@@ -1451,7 +1571,10 @@ public:
+       // a BF16 CB into the 32-bit DST and the packer narrows into a BF16 CB.
+       // libtt's tt-metal typecasts for these pairs work on TTNN's raw UInt16
+       // tiles instead (they made infinities of D2M's values).
+-      if (!isBF16FP32Cast(inDtype, outDtype)) {
++      // libtt: an FP32 -> BF16 cast stays for fuseSFPUChains, which rounds
++      // it to nearest even (libtt_sfpu::rne_bf16). Same-format casts (an FP32
++      // value in a BF16-encoded tensor, narrowed by the pack) are no-ops.
++      if (keepsTypecastTile(inDtype, outDtype)) {
+         rewriter.create<ttkernel::TypecastTileInitOp>(op->getLoc(), inDtype,
+                                                       outDtype);
+       }
+@@ -1469,7 +1592,7 @@ public:
+           mlir::cast<ttcore::TileType>(op.getInput().getType()).getDataType();
+       const auto outDtype =
+           mlir::cast<ttcore::TileType>(op.getResult().getType()).getDataType();
+-      if (!isBF16FP32Cast(inDtype, outDtype)) {
++      if (keepsTypecastTile(inDtype, outDtype)) {
+         rewriter.create<ttkernel::TypecastTileOp>(
+             op->getLoc(), adaptor.getInput(), inDtype, outDtype);
+       }
+@@ -2578,6 +2701,40 @@ static void createNocAsyncWrite(OpBuilder &rewriter, Location loc,
+       loc, srcLocalL1Addr, dst.coreXY, dstBankId, dst.address, size, nocId);
+ }
+ 
++// libtt: a DMA of whole BF16 or FP32 tiles whose rows from `libtt.rows` on
++// are padding (GenericRegionsToFuncs) moves only the rows that exist, as the
++// hand-written row kernels do: per tile, those rows of faces 0 and 1 (and of
++// faces 2 and 3 past 16 rows); a T = 1 row is 1/32 of the bytes. `emit` gets
++// each piece's byte offset in the transfer and its size. False: one transfer.
++static bool emitRowTransfers(OpBuilder &rewriter, Location loc, Operation *op,
++                             Type elementType, size_t sizeBytes,
++                             llvm::function_ref<void(Value, Value)> emit) {
++  auto rows = op->getAttrOfType<IntegerAttr>("libtt.rows");
++  auto tile = mlir::dyn_cast<ttcore::TileType>(elementType);
++  if (!rows || !tile || rows.getInt() < 1 || rows.getInt() >= 32 ||
++      tile.getHeight() != 32 || tile.getWidth() != 32 ||
++      (tile.getDataType() != ttcore::DataType::BFloat16 &&
++       tile.getDataType() != ttcore::DataType::Float32)) {
++    return false;
++  }
++  const int64_t tileBytes = tile.getSizeBytes();
++  if (tileBytes == 0 || sizeBytes % tileBytes != 0) {
++    return false;
++  }
++  const int64_t faceBytes = tileBytes / 4, rowBytes = faceBytes / 16;
++  const int64_t r = rows.getInt();
++  for (int64_t t = 0; t < static_cast<int64_t>(sizeBytes) / tileBytes; ++t) {
++    for (int64_t face = 0; face < 4; ++face) {
++      int64_t n = face < 2 ? std::min<int64_t>(r, 16) : r - 16;
++      if (n > 0) {
++        emit(intConstant<int32_t>(rewriter, loc, t * tileBytes + face * faceBytes),
++             intConstant<int32_t>(rewriter, loc, n * rowBytes));
++      }
++    }
++  }
++  return true;
++}
++
+ static Value loadI32FromNocPacketThroughScratch(
+     OpBuilder &rewriter, Location loc, Value scratchCb, const NocEndpoint &src,
+     Value laneI32, Value transferSizeBytes, Value onePage, Value nocId) {
+@@ -2807,7 +2964,19 @@ public:
+       auto srcEndpoint =
+           buildNocEndpoint(rewriter, loc, adaptor.getSrc(), op.getSrcIndices(),
+                            chipDesc, op.getSrcMemorySpace());
+-      createNocAsyncRead(rewriter, loc, srcEndpoint, dstL1Addr, size, nocId);
++      if (!emitRowTransfers(
++              rewriter, loc, op, op.getSrcMemRefType().getElementType(),
++              op.getSizeBytes(), [&](Value offset, Value pieceSize) {
++                NocEndpoint piece = srcEndpoint;
++                piece.address = rewriter.create<arith::AddIOp>(
++                    loc, srcEndpoint.address, offset);
++                createNocAsyncRead(
++                    rewriter, loc, piece,
++                    rewriter.create<arith::AddIOp>(loc, dstL1Addr, offset),
++                    pieceSize, nocId);
++              })) {
++        createNocAsyncRead(rewriter, loc, srcEndpoint, dstL1Addr, size, nocId);
++      }
+     }
+ 
+     rewriter.replaceOpWithNewOp<d2m::NullTxOp>(op, op.getResult().getType());
+@@ -2976,8 +3145,21 @@ public:
+                                           chipDesc, op.getDstMemorySpace());
+       auto size =
+           intConstant<int32_t>(rewriter, op->getLoc(), op.getSizeBytes());
+-      createNocAsyncWrite(rewriter, op.getLoc(), srcL1Addr, dstEndpoint, size,
+-                          nocId);
++      if (!emitRowTransfers(
++              rewriter, op.getLoc(), op, op.getSrcMemRefType().getElementType(),
++              op.getSizeBytes(), [&](Value offset, Value pieceSize) {
++                NocEndpoint piece = dstEndpoint;
++                piece.address = rewriter.create<arith::AddIOp>(
++                    op.getLoc(), dstEndpoint.address, offset);
++                createNocAsyncWrite(
++                    rewriter, op.getLoc(),
++                    rewriter.create<arith::AddIOp>(op.getLoc(), srcL1Addr,
++                                                   offset),
++                    piece, pieceSize, nocId);
++              })) {
++        createNocAsyncWrite(rewriter, op.getLoc(), srcL1Addr, dstEndpoint, size,
++                            nocId);
++      }
+     }
+ 
+     rewriter.replaceOpWithNewOp<d2m::NullTxOp>(op, op.getResult().getType());
+diff --git a/lib/Conversion/D2MToTTKernel/D2MToTTKernelPass.cpp b/lib/Conversion/D2MToTTKernel/D2MToTTKernelPass.cpp
+--- a/lib/Conversion/D2MToTTKernel/D2MToTTKernelPass.cpp
++++ b/lib/Conversion/D2MToTTKernel/D2MToTTKernelPass.cpp
+@@ -3,12 +3,14 @@
+ // SPDX-License-Identifier: Apache-2.0
+ 
+ #include "ttmlir/Conversion/D2MToTTKernel/D2MToTTKernel.h"
++#include "ttmlir/D2MFusion.h"
+ #include "ttmlir/Dialect/D2M/Utils/CBUtils.h"
+ 
+ #include "ttmlir/Dialect/D2M/Analysis/CBProducerConsumer.h"
+ #include "ttmlir/Dialect/D2M/IR/D2M.h"
+ #include "ttmlir/Dialect/D2M/IR/D2MGenericRegionOps.h"
+ #include "ttmlir/Dialect/D2M/Utils/DMAUtils.h"
++#include "ttmlir/Dialect/SFPI/IR/SFPI.h"
+ #include "ttmlir/Dialect/TTCore/IR/TTCore.h"
+ #include "ttmlir/Dialect/TTIR/IR/TTIROps.h"
+ #include "ttmlir/Dialect/TTKernel/IR/TTKernel.h"
+@@ -217,6 +219,72 @@ struct ConvertD2MToTTKernel
+       return;
+     }
+ 
++    // libtt: one hardware startup per kernel, for the kernel's first unpack
++    // and pack. Each compute op's conversion puts its own
++    // compute_kernel_hw_startup / init_sfpu right after its CB definitions (a
++    // fused kernel had ten), so their order says nothing about which op runs
++    // first; the formats a startup sets are not all redone by the later
++    // per-op reconfigurations (a bf16 operand read after an f32 op's startup
++    // was unpacked as f32).
++    if (!funcOp.getBody().empty()) {
++      Block &top = funcOp.getBody().front();
++      SmallVector<Operation *> startups;
++      for (Operation &op : top) {
++        if (isa<ttkernel::ComputeKernelHWStartupOp, ttkernel::InitSFPUOp>(op)) {
++          startups.push_back(&op);
++        }
++      }
++      auto isCB = [](Value v) { return isa<ttkernel::CBType>(v.getType()); };
++      Value icb0, icb1, ocb;
++      funcOp.walk<WalkOrder::PreOrder>([&](Operation *op) {
++        if (isa<ttkernel::ComputeKernelHWStartupOp, ttkernel::InitSFPUOp,
++                ttkernel::CBWaitFrontOp, ttkernel::CBPopFrontOp,
++                ttkernel::CBReserveBackOp, ttkernel::CBPushBackOp>(op)) {
++          return WalkResult::advance();
++        }
++        SmallVector<Value> cbs;
++        llvm::copy_if(op->getOperands(), std::back_inserter(cbs), isCB);
++        if (cbs.empty()) {
++          return WalkResult::advance();
++        }
++        if (isa<ttkernel::PackTileOp, ttkernel::PackReconfigDataFormatOp>(op)) {
++          if (!ocb) {
++            ocb = cbs.front();
++          }
++        } else if (!icb0) {
++          icb0 = cbs.front();
++          if (cbs.size() > 1 && cbs[1] != icb0) {
++            icb1 = cbs[1];
++          }
++        }
++        return icb0 && ocb ? WalkResult::interrupt() : WalkResult::advance();
++      });
++      if (!startups.empty() && icb0) {
++        // After the definitions of its CBs.
++        Operation *after = nullptr;
++        for (Value v : {icb0, icb1, ocb ? ocb : icb0}) {
++          Operation *def = v ? v.getDefiningOp() : nullptr;
++          if (def && def->getBlock() == &top &&
++              (!after || after->isBeforeInBlock(def))) {
++            after = def;
++          }
++        }
++        OpBuilder b(funcOp.getContext());
++        if (after) {
++          b.setInsertionPointAfter(after);
++        } else {
++          b.setInsertionPointToStart(&top);
++        }
++        b.create<ttkernel::ComputeKernelHWStartupOp>(
++            startups.front()->getLoc(), icb0, icb1, ocb ? ocb : icb0);
++        for (Operation *op : startups) {
++          op->erase();
++        }
++      }
++    }
++
++    d2m_fusion::fuseSFPUChains(funcOp);
++
+     // The d2m.thread attr is kept until the end of this pass, when body
+     // rewrites have consumed nocIndex.
+     funcOp->removeAttr(d2m::ThreadAttr::name);
+diff --git a/lib/Conversion/D2MToTTNN/D2MToTTNN.cpp b/lib/Conversion/D2MToTTNN/D2MToTTNN.cpp
+--- a/lib/Conversion/D2MToTTNN/D2MToTTNN.cpp
++++ b/lib/Conversion/D2MToTTNN/D2MToTTNN.cpp
+@@ -381,10 +381,13 @@ static SmallVector<mlir::Attribute> createKernelDescriptors(
+     switch (threadAttr.getThreadType()) {
+     case d2m::ThreadType::Compute: {
+       // TODO (vtangTT) #5032: support lowering to different compute configs.
++      // libtt: with FP32 DST, the whole DST (full sync): the DST accesses'
++      // slices span their loops' tiles (buildIndices), more than half of
++      // FP32 DST for a two-tile block of three slices.
+       kernelConfigs[i] = builder.getAttr<ttnn::ComputeKernelAttr>(
+           kernelSymbol, coreRangeSet,
+           /*math_fidelity*/ convertMathFidelity(mathFidelity), fp32DestAccum,
+-          /*dst_full_sync_en*/ false,
++          /*dst_full_sync_en*/ fp32DestAccum,
+           /*unpack_to_dest_mode*/ unpackToDestModes,
+           /*bfp8_pack_precise*/ false,
+           /*math_approx_mode*/ false, kernelCRTArgs, kernelCTArgs);
+@@ -1149,6 +1152,47 @@ static LogicalResult cleanupAndVerify(ModuleOp moduleOp,
+ // Entry Point
+ // ===----------------------------------------------------------------------===//
+ 
++// libtt: a subgraph can return a tile reinterpretation of its generic's
++// output buffer (a gated RMS norm's [B, H, R, D] blocks as [T, H * D], see
++// libtt's D2MSubgraphs.cpp). The buffer takes the function's result type when
++// both have the same element type, tile pages and buffer placement.
++static void retypeReinterpretedReturns(ModuleOp moduleOp) {
++  moduleOp.walk([](func::ReturnOp ret) {
++    auto func = ret->getParentOfType<func::FuncOp>();
++    if (!func) {
++      return;
++    }
++    ArrayRef<Type> results = func.getFunctionType().getResults();
++    for (auto [i, v] : llvm::enumerate(ret.getOperands())) {
++      if (i >= results.size() || v.getType() == results[i]) {
++        continue;
++      }
++      auto empty = v.getDefiningOp<ttnn::EmptyOp>();
++      auto have = mlir::dyn_cast<RankedTensorType>(v.getType());
++      auto want = mlir::dyn_cast<RankedTensorType>(results[i]);
++      if (!empty || !have || !want ||
++          have.getElementType() != want.getElementType()) {
++        continue;
++      }
++      auto hl = mlir::dyn_cast<ttnn::TTNNLayoutAttr>(have.getEncoding());
++      auto wl = mlir::dyn_cast<ttnn::TTNNLayoutAttr>(want.getEncoding());
++      if (!hl || !wl) {
++        continue;
++      }
++      MemRefType hm = hl.getMemref(), wm = wl.getMemref();
++      if (hm.getElementType() != wm.getElementType() ||
++          hm.getNumElements() != wm.getNumElements() ||
++          hl.getBufferType() != wl.getBufferType() ||
++          hl.getMemLayout() != wl.getMemLayout()) {
++        continue;
++      }
++      empty.getResult().setType(want);
++      empty.setShapeAttr(
++          ttnn::ShapeAttr::get(func.getContext(), want.getShape()));
++    }
++  });
++}
++
+ LogicalResult runD2MToTTNNConversion(ModuleOp moduleOp,
+                                      ttmetal::MathFidelity mathFidelity) {
+   DenseMap<Value, Value> valueMapping;
+@@ -1167,6 +1211,7 @@ LogicalResult runD2MToTTNNConversion(ModuleOp moduleOp,
+   if (failed(cleanupAndVerify(moduleOp, valueMapping))) {
+     return failure();
+   }
++  retypeReinterpretedReturns(moduleOp);
+   return success();
+ }
+ 
+diff --git a/lib/Conversion/TTIRToD2M/TTIRToD2M.cpp b/lib/Conversion/TTIRToD2M/TTIRToD2M.cpp
+--- a/lib/Conversion/TTIRToD2M/TTIRToD2M.cpp
++++ b/lib/Conversion/TTIRToD2M/TTIRToD2M.cpp
+@@ -1142,8 +1142,10 @@ private:
+     // Apply broadcast to all operands that need it.
+     for (size_t i = 0; i < numInputs && i < tileBcastTypes.size(); ++i) {
+       if (tileBcastTypes[i] != d2m::TileBcastType::None) {
++        // libtt: a broadcast keeps its operand's tile type (an FP32 operand
++        // of an FP32-then-narrow BF16 op stays FP32).
+         operands[i] = bbBuilder.create<d2m::TileBcastOp>(
+-            loc, resultTypes, operands[i], tileBcastTypes[i]);
++            loc, operands[i].getType(), operands[i], tileBcastTypes[i]);
+       }
+     }
+ 
+@@ -2141,7 +2143,22 @@ private:
+       return rewriter.notifyMatchFailure(
+           op, "integer tile reduction is not supported for this op");
+     }
+-    const bool hasScaler = isFloat;
++    // With FP32 operands unpacked to DST, the FPU row reduce (MVMUL with
++    // swapped operands) reads partial source registers; reduce such rows on
++    // the SFPU instead, which is also exact in FP32.
++    bool sfpuFloatRow = false;
++    if constexpr (kIntSupported) {
++      if (inputTensorType.getElementType().isF32()) {
++        SmallVector<bool> dims(inputTensorType.getRank(), false);
++        for (mlir::Attribute attr : getDimArg(op)) {
++          dims[normalizeReductionDimIndex(
++              mlir::cast<IntegerAttr>(attr).getInt(),
++              inputTensorType.getRank())] = true;
++        }
++        sfpuFloatRow = dims.back() && llvm::count(dims, true) == 1;
++      }
++    }
++    const bool hasScaler = isFloat && !sfpuFloatRow;
+     SmallVector<mlir::Value> newInputs(origInputs.begin(), origInputs.end());
+     if (hasScaler) {
+       newInputs.emplace_back(this->createScaler(rewriter, loc, inputTensorType,
+@@ -2221,6 +2238,7 @@ private:
+                 yield = bbBuilder.create<FloatTileOp>(
+                     loc, resultType, aArg, bArg, cArg, reduceDimAttr);
+               } else {
++                // Integer reductions and FP32 row reductions (sfpuFloatRow).
+                 if constexpr (kIntSupported) {
+                   yield = bbBuilder.create<IntTileOp>(loc, resultType, aArg,
+                                                       cArg, reduceDimAttr);
+@@ -2262,7 +2280,7 @@ private:
+   static SmallVector<mlir::AffineMap>
+   getAffineMapsArray(mlir::OpBuilder &builder, ConcreteOp op, std::size_t arity,
+                      std::size_t rank, bool hasScaler) {
+-    mlir::ArrayAttr dimArg = getDimArg(op);
++    mlir::ArrayAttr dimArg = getPhysicalDimArg(op, rank);
+ 
+     mlir::AffineExpr zero =
+         mlir::getAffineConstantExpr(0, builder.getContext());
+@@ -2293,7 +2311,7 @@ private:
+   static SmallVector<mlir::Attribute>
+   getIteratorTypesArray(mlir::OpBuilder &builder, ConcreteOp op,
+                         std::size_t rank) {
+-    mlir::ArrayAttr dimArg = getDimArg(op);
++    mlir::ArrayAttr dimArg = getPhysicalDimArg(op, rank);
+ 
+     auto parallel = ttcore::IteratorTypeAttr::get(
+         builder.getContext(), ttcore::IteratorType::Parallel);
+@@ -2327,12 +2345,36 @@ private:
+     return 1.0;
+   }
+ 
++  /// `dim_arg` counts logical dimensions, but TTNN tensors (and collapsed
++  /// layouts) fold the leading logical dimensions into the second-to-last
++  /// physical one. The last two logical dimensions map onto the last two
++  /// physical ones; normalizing a logical index against the physical rank
++  /// would wrap it (dim 2 of a rank-3 tensor became physical dim 0).
++  static mlir::ArrayAttr getPhysicalDimArg(ConcreteOp op, std::size_t rank) {
++    mlir::ArrayAttr dimArg = getDimArg(op);
++    auto inputType = mlir::cast<RankedTensorType>(op.getInput().getType());
++    const std::size_t logicalRank = inputType.getRank();
++    if (logicalRank == rank) {
++      return dimArg;
++    }
++    SmallVector<mlir::Attribute> dims;
++    for (mlir::Attribute attr : dimArg) {
++      auto intAttr = mlir::cast<IntegerAttr>(attr);
++      std::size_t d = normalizeReductionDimIndex(intAttr.getInt(), logicalRank);
++      std::size_t fromEnd = logicalRank - d;
++      TT_assertv(fromEnd <= rank, "outer reduction reached the tile rewriter");
++      dims.push_back(IntegerAttr::get(intAttr.getType(),
++                                      static_cast<int64_t>(rank - fromEnd)));
++    }
++    return mlir::ArrayAttr::get(op.getContext(), dims);
++  }
++
+   /// Map `dim_arg` to a `ReduceDim` over the last two (tile C/R) dimensions.
+   /// Outer-only reductions should have matched
+   /// `D2MNamedAccumReductionRewriter`.
+   static d2m::ReduceDim dimArgAsReduceDim(ConcreteOp op, std::size_t rank) {
+     SmallVector<bool> dims(rank, false);
+-    forAllDims(rank, getDimArg(op),
++    forAllDims(rank, getPhysicalDimArg(op, rank),
+                [&](std::size_t index, bool dropped) { dims[index] = dropped; });
+ 
+     bool reduceSecondToLast = dims[rank - 2]; // "C" in tile terminology
+@@ -4339,8 +4381,26 @@ public:
+     }
+ 
+     TensorManipulationInfo info = LogicalInfoFn(op);
++    // libtt: a tile reinterpretation (libtt.tile_reinterpret, libtt's
++    // D2MSubgraphs.cpp) keeps every tile and the tiles' row-major order:
++    // device coordinates map through the linear tile index.
++    bool reinterpret = false;
++    if constexpr (std::is_same_v<TensorManipulationOp, ttir::ReshapeOp>) {
++      reinterpret = op->hasAttr("libtt.tile_reinterpret");
++    }
++    // libtt: a tile-aligned column slice of whole rows [T, N] (T <= 32)
++    // (libtt.tile_slice): the output's tiles at a constant tile offset.
++    bool tileSlice = false;
++    if constexpr (std::is_same_v<TensorManipulationOp, ttir::SliceStaticOp>) {
++      tileSlice = op->hasAttr("libtt.tile_slice");
++    }
++    if (reinterpret || tileSlice) {
++      info.canBeTilized = true;
++    }
+     AffineMap deviceMap =
+-        projectLogicalMapToUnitDeviceSpace(rewriter, info.map);
++        reinterpret || tileSlice
++            ? AffineMap()
++            : projectLogicalMapToUnitDeviceSpace(rewriter, info.map);
+ 
+     auto origInputs = adaptor.getOperands();
+     auto origOutputs =
+@@ -4359,6 +4419,43 @@ public:
+         layout.getDimAlignments());
+     auto newOutTy = RankedTensorType::get(outTy.getShape(),
+                                           outTy.getElementType(), newLayout);
++    if (reinterpret) {
++      auto inShape =
++          mlir::cast<RankedTensorType>(inputs[0].getType()).getShape();
++      ArrayRef<int64_t> outShape = outTy.getShape();
++      size_t outRank = outShape.size() / 2, inRank = inShape.size() / 2;
++      ArrayRef<int64_t> outShard = outShape.drop_front(outRank);
++      ArrayRef<int64_t> inShard = inShape.drop_front(inRank);
++      MLIRContext *ctx = rewriter.getContext();
++      AffineExpr linear = getAffineConstantExpr(0, ctx);
++      for (size_t i = 0; i < outRank; ++i) {
++        linear = linear * outShard[i] + getAffineDimExpr(outRank + i, ctx);
++      }
++      SmallVector<AffineExpr> results(inRank, getAffineConstantExpr(0, ctx));
++      int64_t stride = 1;
++      SmallVector<AffineExpr> shardExprs(inRank);
++      for (int64_t i = inRank - 1; i >= 0; --i) {
++        shardExprs[i] = (linear.floorDiv(stride)) % inShard[i];
++        stride *= inShard[i];
++      }
++      llvm::append_range(results, shardExprs);
++      deviceMap = AffineMap::get(2 * outRank, 0, results, ctx);
++    }
++    if constexpr (std::is_same_v<TensorManipulationOp, ttir::SliceStaticOp>) {
++      if (tileSlice) {
++        ArrayRef<int64_t> outShape = outTy.getShape();
++        size_t rank = outShape.size() / 2;
++        assert(rank == 2 && "libtt.tile_slice is a rank-2 slice");
++        auto begins = extractFromIntegerArrayAttr<int32_t>(op.getBegins());
++        MLIRContext *ctx = rewriter.getContext();
++        SmallVector<AffineExpr> results(rank, getAffineConstantExpr(0, ctx));
++        for (size_t i = 0; i < rank; ++i) {
++          results.push_back(getAffineDimExpr(rank + i, ctx) +
++                            begins[begins.size() - rank + i] / 32);
++        }
++        deviceMap = AffineMap::get(2 * rank, 0, results, ctx);
++      }
++    }
+ 
+     // Express the data rearrangement as a view. The allocator will later
+     // decide whether to insert a CB allocation for any GenericOp that
+diff --git a/lib/Conversion/TTNNToTTIR/TTNNToTTIRPass.cpp b/lib/Conversion/TTNNToTTIR/TTNNToTTIRPass.cpp
+--- a/lib/Conversion/TTNNToTTIR/TTNNToTTIRPass.cpp
++++ b/lib/Conversion/TTNNToTTIR/TTNNToTTIRPass.cpp
+@@ -3,6 +3,7 @@
+ // SPDX-License-Identifier: Apache-2.0
+ 
+ #include "ttmlir/Conversion/TTNNToTTIR/TTNNToTTIR.h"
++#include "ttmlir/D2MFusion.h"
+ 
+ #include "ttmlir/Dialect/TTCore/IR/TTCore.h"
+ #include "ttmlir/Dialect/TTIR/IR/TTIR.h"
+@@ -94,7 +95,10 @@ struct ConvertTTNNToTTIRPass
+     if (failed(
+             applyFullConversion(getOperation(), target, std::move(patterns)))) {
+       signalPassFailure();
++      return;
+     }
++    d2m_fusion::finishD2MSubgraphs(getOperation(),
++                                   llvm::to_vector(d2mSubgraphs));
+   }
+ 
+ private:
+diff --git a/lib/Conversion/TTNNToTTIR/TTNNToTTIRPatterns.cpp b/lib/Conversion/TTNNToTTIR/TTNNToTTIRPatterns.cpp
+--- a/lib/Conversion/TTNNToTTIR/TTNNToTTIRPatterns.cpp
++++ b/lib/Conversion/TTNNToTTIR/TTNNToTTIRPatterns.cpp
+@@ -3,6 +3,7 @@
+ // SPDX-License-Identifier: Apache-2.0
+ 
+ #include "ttmlir/Conversion/TTNNToTTIR/TTNNToTTIR.h"
++#include "ttmlir/D2MFusion.h"
+ #include "ttmlir/Dialect/TTIR/IR/TTIROps.h"
+ #include "ttmlir/Dialect/TTIR/Utils/Utils.h"
+ #include "ttmlir/Dialect/TTNN/IR/TTNNOps.h"
+@@ -493,6 +494,7 @@ void populateTTNNToTTIRPatterns(MLIRContext *ctx, RewritePatternSet &patterns,
+                                 TypeConverter &typeConverter) {
+   addElementwiseUnaryOpsConversionPatterns(ctx, patterns, typeConverter);
+   addElementwiseBinaryOpsConversionPatterns(ctx, patterns, typeConverter);
++  d2m_fusion::populateD2MSubgraphPatterns(ctx, patterns, typeConverter);
+   addReductionOpsConversionPatterns(ctx, patterns, typeConverter);
+   patterns.add<TTNNMatmulToTTIRMatmulConversionPattern>(typeConverter, ctx);
+   patterns.add<TTNNFullOpToTTIRFullOpConversionPattern>(typeConverter, ctx);
+diff --git a/lib/Dialect/D2M/Analysis/BlockFactorAnalysis.cpp b/lib/Dialect/D2M/Analysis/BlockFactorAnalysis.cpp
+--- a/lib/Dialect/D2M/Analysis/BlockFactorAnalysis.cpp
++++ b/lib/Dialect/D2M/Analysis/BlockFactorAnalysis.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include "ttmlir/Dialect/D2M/Analysis/Allocation/Utils.h"
+ #include "ttmlir/Dialect/D2M/IR/D2MGenericRegionOps.h"
++#include "ttmlir/Dialect/D2M/Transforms/InsertDstRegisterAccess/Shared.h"
+ #include "ttmlir/Dialect/TTCore/IR/Utils.h"
+ #include "ttmlir/Utils.h"
+ 
+@@ -640,6 +641,41 @@ static SmallVector<int64_t> chooseReblockedFactors(
+     BlockFactorAnalysis::BufferSizePolicy policy,
+     ttcore::MemorySpaceAttr l1Attr, uint32_t numBuffers) {
+   const SmallVector<int64_t> shardFactors = getShardBlockFactors(genericOp);
++  // libtt: GridSelection keeps a tile reduction's reduced dims in one block
++  // (d2m.unsplit_reduction_dims); keep them: the output accumulation across blocks is
++  // not modeled (#8346/#8369) and lost partials.
++  // (Checked on the op itself: rebuilt generics drop the attribute.)
++  // A merged row generic (GenericFusion's mergeRowGroups) has parallel outer
++  // iterators and the reduction inside.
++  bool tileReduce = false;
++  genericOp->walk(
++      [&](Operation *op) { tileReduce |= d2m::detail::isTileReductionOp(op); });
++  if (tileReduce) {
++    SmallVector<int64_t> factors = genericOp.getBlockFactorsValue();
++    // libtt: a merged row group's rows one block each (RowMerge.cpp), so the
++    // DMAs of the next row overlap the current one's compute.
++    // (Merged: parallel iterators only, the reduction inside.)
++    const bool merged = llvm::all_of(iteratorTypes, [](auto t) {
++      return t == ttcore::IteratorType::Parallel;
++    });
++    // (Every buffer of its region retypes with the blocks: an operand's,
++    // or one with a blocking map, RowMerge.cpp.)
++    bool retypable = true;
++    genericOp->walk([&](memref::AllocOp alloc) {
++      retypable &= GenericOp::findAssocOperand(alloc) ||
++                   alloc->hasAttr("d2m.blocking_map") ||
++                   alloc->hasAttr("d2m.scratch_buffer");
++    });
++    // Streamed when a core has 2 rows or more (Qwen3.8's gated norm, 12 heads
++    // of 128, the broadcast weight loaded once (hoistRowInvariantLoads): T =
++    // 320 30.3 -> 26.1 us, 2048 137.6 -> 108.5, 4096 runs at all (L1: a
++    // block per buffer)).
++    if (merged && retypable && !factors.empty() &&
++        shardFactors.size() == factors.size() && shardFactors[0] >= 2) {
++      factors[0] *= shardFactors[0];
++    }
++    return factors;
++  }
+   switch (policy) {
+   case BlockFactorAnalysis::BufferSizePolicy::Max:
+     return genericOp.getBlockFactorsValue();
+diff --git a/lib/Dialect/D2M/Analysis/GridAnalysis.cpp b/lib/Dialect/D2M/Analysis/GridAnalysis.cpp
+--- a/lib/Dialect/D2M/Analysis/GridAnalysis.cpp
++++ b/lib/Dialect/D2M/Analysis/GridAnalysis.cpp
+@@ -440,6 +440,28 @@ GenericGridAnalysisResult GridAnalysis::analyzeGenericOp(
+         opTarget[targetIdx] = minGridDim;
+       }
+     }
++    // libtt: loop dims listed in d2m.unsplit_dims stay on one core (whole
++    // rows per core for a merged row subgraph with an in-row reduction).
++    for (StringRef attrName :
++         {"d2m.unsplit_dims", "d2m.unsplit_reduction_dims"}) {
++      auto unsplit = genericOp->getAttrOfType<ArrayAttr>(attrName);
++      if (!unsplit) {
++        continue;
++      }
++      AffineMap map = indexingMaps[operandIdx];
++      for (auto [pos, expr] : llvm::enumerate(map.getResults())) {
++        auto dimExpr = mlir::dyn_cast<AffineDimExpr>(expr);
++        if (!dimExpr || pos < rank - opTarget.size()) {
++          continue;
++        }
++        if (llvm::any_of(unsplit, [&](Attribute a) {
++              return mlir::cast<IntegerAttr>(a).getInt() ==
++                     static_cast<int64_t>(dimExpr.getPosition());
++            })) {
++          opTarget[pos - (rank - opTarget.size())] = 1;
++        }
++      }
++    }
+     perOperandTargetGrids.push_back(opTarget);
+   }
+ 
+@@ -461,6 +483,22 @@ GenericGridAnalysisResult GridAnalysis::analyzeGenericOp(
+     physicalShapes.push_back(physShape);
+     auto optimalGrid =
+         utils::computeOptimalGrid(operandType, physShape, targetGrid);
++    // libtt: a row group on a virtual grid of k rows of cores
++    // (d2m.chunk_rows, RowMerge.cpp): k rows, broadcast operands on one; a
++    // spread member keeps its columns.
++    auto chunkCount = genericOp->getAttrOfType<IntegerAttr>("d2m.chunk_rows");
++    if (chunkCount && physShape.size() == 2) {
++      const int64_t k = chunkCount.getInt();
++      int64_t columns = optimalGrid.size() == 2 ? optimalGrid[1] : 1;
++      // A spread member's columns on d2m.spread_cols cores of each row.
++      if (auto across =
++              genericOp->getAttrOfType<IntegerAttr>("d2m.spread_cols")) {
++        if (columns > 1 && physShape[1] % across.getInt() == 0) {
++          columns = across.getInt();
++        }
++      }
++      optimalGrid = {physShape[0] % k == 0 ? k : 1, columns};
++    }
+     optimalOperandGrids.push_back(optimalGrid);
+ 
+     OperandGridInfo info;
+diff --git a/lib/Dialect/D2M/IR/D2MGenericRegionOps.cpp b/lib/Dialect/D2M/IR/D2MGenericRegionOps.cpp
+--- a/lib/Dialect/D2M/IR/D2MGenericRegionOps.cpp
++++ b/lib/Dialect/D2M/IR/D2MGenericRegionOps.cpp
+@@ -2241,18 +2241,21 @@ static mlir::LogicalResult verifyFPUTileReduce(OpT op) {
+ 
+ template <typename OpT>
+ static mlir::LogicalResult verifySFPUTileReduce(OpT op) {
+-  // The SFPU reduce lowering uses signed i32-only TTKernel ops
+-  // (fill_tile_int, binary_max_int32_tile, add_int_tile), so restrict this
+-  // op to signed i32 tiles.
+-  auto isSI32Tile = [](mlir::Value v) {
++  // The SFPU reduce lowering has signed i32 (fill_tile_int, add_int_tile,
++  // binary_max_int32_tile) and f32 (fill_tile, add_binary_tile,
++  // binary_max_tile) variants; FP32 row reductions take it because the FPU
++  // reduce cannot read operands unpacked to DST.
++  auto elementType = [](mlir::Value v) {
+     return mlir::cast<mlir::tt::ttcore::TileType>(v.getType())
+-        .getElementType()
+-        .isSignedInteger(32);
++        .getElementType();
+   };
+-  if (!isSI32Tile(op.getA()) || !isSI32Tile(op.getC())) {
+-    return op.emitOpError("requires signed 32-bit integer tile element types; "
+-                          "use the matching tile_reduce_* op for float "
+-                          "reductions");
++  auto supported = [&](mlir::Value v) {
++    return elementType(v).isSignedInteger(32) || elementType(v).isF32();
++  };
++  if (!supported(op.getA()) || !supported(op.getC()) ||
++      elementType(op.getA()) != elementType(op.getC())) {
++    return op.emitOpError("requires signed 32-bit integer or f32 tile element "
++                          "types; use the matching tile_reduce_* op otherwise");
+   }
+   return mlir::success();
+ }
+diff --git a/lib/Dialect/D2M/Transforms/GenericFusion.cpp b/lib/Dialect/D2M/Transforms/GenericFusion.cpp
+--- a/lib/Dialect/D2M/Transforms/GenericFusion.cpp
++++ b/lib/Dialect/D2M/Transforms/GenericFusion.cpp
+@@ -2,6 +2,7 @@
+ //
+ // SPDX-License-Identifier: Apache-2.0
+ 
++#include "ttmlir/D2MFusion.h"
+ #include "ttmlir/Dialect/D2M/IR/D2MGenericRegionOps.h"
+ #include "ttmlir/Dialect/D2M/IR/D2MOps.h"
+ #include "ttmlir/Dialect/D2M/IR/D2MTraits.h"
+@@ -9,6 +10,7 @@
+ #include "ttmlir/Dialect/D2M/Utils/Utils.h"
+ #include "ttmlir/Dialect/TTCore/IR/TTCoreOpsTypes.h"
+ #include "ttmlir/Dialect/TTCore/IR/Utils.h"
++#include "ttmlir/Dialect/TTIR/IR/TTIROps.h"
+ 
+ #include "mlir/Dialect/Affine/IR/AffineOps.h"
+ #include "mlir/Dialect/Linalg/IR/Linalg.h"
+@@ -770,6 +772,51 @@ class D2MGenericFusion
+   using D2MGenericFusionBase::D2MGenericFusionBase;
+ 
+   void runOnOperation() override {
++    d2m_fusion::mergeRowGroups(getOperation());
++    // Deduplicate layout views without CSE'ing the operand tensor.empty
++    // allocations inside generic regions: those must stay distinct CBs.
++    SmallVector<ttir::TTNNMetalLayoutCastOp> layoutViews;
++    getOperation()->walk(
++        [&](ttir::TTNNMetalLayoutCastOp cast) { layoutViews.push_back(cast); });
++    DenseMap<std::pair<Value, Type>, Value> seenViews;
++    IRRewriter viewRewriter(&getContext());
++    for (auto cast : layoutViews) {
++      auto key = std::make_pair(cast.getInput(), cast.getResult().getType());
++      auto it = seenViews.find(key);
++      if (it != seenViews.end() &&
++          it->second.getDefiningOp()->getBlock() == cast->getBlock()) {
++        viewRewriter.replaceOp(cast, it->second);
++      } else {
++        seenViews[key] = cast.getResult();
++      }
++    }
++    // Layout casts of escaping results are shape-only views. Sink them to
++    // their first use so they do not artificially pin a producer before the
++    // consumer into which it can fuse.
++    SmallVector<ttir::TTNNMetalLayoutCastOp> outputViews;
++    getOperation()->walk([&](ttir::TTNNMetalLayoutCastOp cast) {
++      if (cast.getInput().getDefiningOp<GenericOp>() && !cast->use_empty()) {
++        outputViews.push_back(cast);
++      }
++    });
++    for (auto cast : outputViews) {
++      Block *block = cast->getBlock();
++      Operation *firstUser = nullptr;
++      bool canSink = true;
++      for (Operation *user : cast->getUsers()) {
++        Operation *ancestor = block->findAncestorOpInBlock(*user);
++        if (!ancestor) {
++          canSink = false;
++          break;
++        }
++        if (!firstUser || ancestor->isBeforeInBlock(firstUser)) {
++          firstUser = ancestor;
++        }
++      }
++      if (canSink) {
++        cast->moveBefore(firstUser);
++      }
++    }
+     MLIRContext *ctx = &getContext();
+     RewritePatternSet patterns(ctx);
+     patterns.add<FuseD2MElementwiseOpsPattern>(ctx);
+diff --git a/lib/Dialect/D2M/Transforms/GenericRegionsToFuncs.cpp b/lib/Dialect/D2M/Transforms/GenericRegionsToFuncs.cpp
+--- a/lib/Dialect/D2M/Transforms/GenericRegionsToFuncs.cpp
++++ b/lib/Dialect/D2M/Transforms/GenericRegionsToFuncs.cpp
+@@ -129,6 +129,41 @@ static int32_t resolveDmCoreIndex(ThreadAttr thread,
+   return dmCoreIndex;
+ }
+ 
++// libtt: in a generic of a subgraph whose values have at most `rows` rows per
++// tile row (libtt.tile_rows; matmul weights excepted, so not with matmuls),
++// the DRAM DMAs move only those rows (D2MToTTKernel's emitRowTransfers): the
++// padding rows a kernel reads are left as L1 held them. Only where no op
++// mixes rows (column reductions down the rows, transposes); its outputs'
++// padding rows in DRAM are not written.
++static void markRowDMAs(GenericOp generic, IntegerAttr rows) {
++  bool mixes = false;
++  generic->walk([&](Operation *op) {
++    if (mlir::isa<TileMatmulOp, TileMatmulBlockOp, TileTransposeOp>(op)) {
++      mixes = true;
++    }
++    if (auto dim = op->getAttrOfType<ReduceDimAttr>("reduce_dim")) {
++      mixes |= dim.getValue() != ReduceDim::R;
++    }
++  });
++  if (mixes) {
++    return;
++  }
++  generic->walk([&](Operation *op) {
++    if (auto read = mlir::dyn_cast<DMAReadOp>(op)) {
++      if (read.isFullyIndexed() && !read.isSrcLocal() &&
++          read.getSrcMemorySpace() == ttcore::MemorySpace::DeviceDRAM) {
++        op->setAttr("libtt.rows", rows);
++      }
++    } else if (auto write = mlir::dyn_cast<DMAWriteOp>(op)) {
++      if (write.isFullyIndexed() && write.isDstRemote() && !write.isMcast() &&
++          write.getStartDevice().empty() &&
++          write.getDstMemorySpace() == ttcore::MemorySpace::DeviceDRAM) {
++        op->setAttr("libtt.rows", rows);
++      }
++    }
++  });
++}
++
+ static void materializeCapturedConstants(func::FuncOp func) {
+   OpBuilder builder(func.getContext());
+   Block &body = func.getBody().front();
+@@ -168,6 +203,11 @@ public:
+     int unique = 0;
+     moduleOp->walk([&](GenericOp generic) {
+       annotateCoreIndexOpsWithPhysicalToVirtualMaps(generic);
++      if (auto parent = generic->getParentOfType<func::FuncOp>()) {
++        if (auto rows = parent->getAttrOfType<IntegerAttr>("libtt.tile_rows")) {
++          markRowDMAs(generic, rows);
++        }
++      }
+       materializeCoreCoordinateOperandsInPhysicalSpace(generic, builder);
+ 
+       SmallVector<Attribute> threads;
+@@ -199,6 +239,13 @@ public:
+                               {}));
+         func.setPrivate();
+         func->setAttr(d2m::ThreadAttr::name, threadAttrWithoutSym);
++        // libtt: the row count of a D2M subgraph's values (TTNNToTTIR) for
++        // its kernels.
++        if (auto parent = generic->getParentOfType<func::FuncOp>()) {
++          if (Attribute rows = parent->getAttr("libtt.tile_rows")) {
++            func->setAttr("libtt.tile_rows", rows);
++          }
++        }
+         if (physicalCBPortMap) {
+           func->setAttr(getPhysicalCBPortMapAttrName(), physicalCBPortMap);
+         }
+diff --git a/lib/Dialect/D2M/Transforms/GridSelection.cpp b/lib/Dialect/D2M/Transforms/GridSelection.cpp
+--- a/lib/Dialect/D2M/Transforms/GridSelection.cpp
++++ b/lib/Dialect/D2M/Transforms/GridSelection.cpp
+@@ -3,6 +3,8 @@
+ // SPDX-License-Identifier: Apache-2.0
+ 
+ #include "ttmlir/Dialect/D2M/Transforms/Passes.h"
++#include "ttmlir/D2MFusion.h"
++#include "ttmlir/Dialect/D2M/Transforms/InsertDstRegisterAccess/Shared.h"
+ 
+ #include "ttmlir/AffineMapUtils.h"
+ #include "ttmlir/Asserts.h"
+@@ -56,10 +58,10 @@ deriveVirtualGridAttrs(ArrayRef<int64_t> selectedGrid,
+   AffineMap forwardMap;
+   AffineMap inverseMap;
+   if (requiresVirtualization) {
+-    SmallVector<int64_t> physicalGridShape =
+-        utils::findLegalPhysicalGridForVolume(
+-            ttmlir::utils::volume<int64_t>(selectedGrid),
+-            effectiveTargetGridShape);
++    // libtt: or whole rows covering it (getPhysicalGridExtent).
++    SmallVector<int64_t> physicalGridShape(
++        ttmlir::d2m::utils::grids::getPhysicalGridExtent(
++            selectedGrid, effectiveTargetGridShape));
+     TT_assertv(!physicalGridShape.empty(),
+                "Unable to find 2D rect that can fit virtual grid {} within "
+                "device grid {}",
+@@ -805,6 +807,22 @@ static LogicalResult applyGridDecisions(d2m::GenericOp genericOp,
+     genericOp.emitOpError() << "grid selection failed to recreate generic op";
+     return failure();
+   }
++  // libtt: a wide row reduced in chunks (d2m.chunk_rows) with more chunks
++  // than grid rows. Its operands are DRAM-interleaved views (no virtual grid
++  // of their own), so the generic's grid gets the virtual-to-physical maps.
++  if ((*newGenericOp)->hasAttr("d2m.chunk_rows") &&
++      newGenericOp->getGrid().getVirtToPhysicalMap().isEmpty()) {
++    llvm::SmallVector<int64_t> shape(newGenericOp->getGrid().getShape());
++    auto [inverse, forward] =
++        deriveVirtualGridAttrs(shape, effectiveTargetGridRange, builder);
++    if (forward && inverse) {
++      if (auto maps = utils::getGridMapsFromVirtualGridMapping(
++              forward.getAffineMap(), inverse.getAffineMap(), shape)) {
++        newGenericOp->setGridAttr(
++            builder.getAttr<ttcore::GridAttr>(shape, maps->first, maps->second));
++      }
++    }
++  }
+ 
+   normalizeSpatialOpContainingGeneric(*newGenericOp);
+   return success();
+@@ -942,6 +960,27 @@ public:
+ 
+   void runOnOperation() override {
+     ModuleOp module = getOperation();
++    d2m_fusion::annotateRowMergeCandidates(module);
++    // libtt: a reduction's reduced dims stay in one block on one core, so the
++    // tile loop accumulates in DST. Split across outer blocks, the partial
++    // result round-trips through the output CB while the writer drains it,
++    // and partials get lost (sum over 5+ tiles dropped tiles).
++    module.walk([&](GenericOp g) {
++      SmallVector<int64_t> dims;
++      for (auto [i, it] : llvm::enumerate(g.getIteratorTypesValue())) {
++        if (it == ttcore::IteratorType::Reduction) {
++          dims.push_back(static_cast<int64_t>(i));
++        }
++      }
++      // Tile reductions only (not matmuls).
++      bool tileReduce = false;
++      g->walk(
++          [&](Operation *op) { tileReduce |= d2m::detail::isTileReductionOp(op); });
++      if (!dims.empty() && tileReduce) {
++        g->setAttr("d2m.unsplit_reduction_dims",
++                   OpBuilder(g).getI64ArrayAttr(dims));
++      }
++    });
+ 
+     // Phase 1: Analyze all generics (no IR mutation).
+     GridAnalysis gridAnalysis(module, getDeviceGridShape(), this->ttnnMode);
+diff --git a/lib/Dialect/D2M/Transforms/InsertDstRegisterAccess/Shared.cpp b/lib/Dialect/D2M/Transforms/InsertDstRegisterAccess/Shared.cpp
+--- a/lib/Dialect/D2M/Transforms/InsertDstRegisterAccess/Shared.cpp
++++ b/lib/Dialect/D2M/Transforms/InsertDstRegisterAccess/Shared.cpp
+@@ -73,7 +73,9 @@ collectEnclosingAffineLoopsForDstAccess(Operation *op, Operation *linalgRoot) {
+   Operation *current = op->getParentOp();
+   while (current) {
+     if (auto affineFor = dyn_cast<affine::AffineForOp>(current)) {
+-      enclosingLoops.push_back(affineFor);
++      if (!detail::excludedDstIVs().contains(affineFor.getInductionVar())) {
++        enclosingLoops.push_back(affineFor);
++      }
+       if (linalgRoot && current == linalgRoot) {
+         break;
+       }
+@@ -154,7 +156,10 @@ void debugDumpDstSliceAllocator(StringRef header, ArrayRef<unsigned> sliceStack,
+ } // namespace
+ 
+ unsigned DstSliceAllocator::allocateInput() {
+-  TT_assertv(!sliceStack.empty(), "Out of dst slices");
++  // libtt: also in release builds (an empty pop gave slice 16, past DST).
++  if (sliceStack.empty()) {
++    llvm::report_fatal_error("D2M: out of DST slices");
++  }
+ 
+   unsigned id = sliceStack.pop_back_val();
+   currSliceIndex = id;
+@@ -1177,27 +1182,34 @@ cloneAffineLoopSkeleton(PatternRewriter &rewriter, Operation *loopNestOrOp) {
+ void replaceLoadWithDst(PatternRewriter &rewriter, const DstAccess &access,
+                         Value dst, AffineMap dstAccessMap,
+                         ValueRange dstAccessIndices) {
++  // The physical DST allocation can use a wider or differently signed tile
++  // type. Preserve each operand's logical type for LLK and typecast selection.
++  auto loadLogical = [&](Type type) -> Value {
++    Value value = rewriter.create<affine::AffineLoadOp>(
++        access.getLoc(), dst, dstAccessMap, dstAccessIndices);
++    if (value.getType() != type) {
++      value = rewriter.create<d2m::DstReinterpretCastOp>(access.getLoc(), type,
++                                                         value);
++    }
++    return value;
++  };
+   switch (access.kind) {
+   case DstAccessKind::AffineLoad: {
+-    auto dstLoad = rewriter.create<affine::AffineLoadOp>(
+-        access.getLoc(), dst, dstAccessMap, dstAccessIndices);
+     if (access.bcast.has_value()) {
+-      // Rewrites IR only; `access` is not mutated (bcast op is erased).
+       Operation *bcastOp = *access.bcast;
+-      cast<d2m::TileBcastOp>(bcastOp).getResult().replaceAllUsesWith(
+-          dstLoad.getResult());
++      Value result = cast<d2m::TileBcastOp>(bcastOp).getResult();
++      result.replaceAllUsesWith(loadLogical(result.getType()));
+       rewriter.eraseOp(bcastOp);
+     } else {
+-      rewriter.replaceOp(access.op, dstLoad.getResult());
++      rewriter.replaceOp(access.op,
++                         loadLogical(access.op->getResult(0).getType()));
+     }
+     break;
+   }
+-  case DstAccessKind::MemrefLoad: {
+-    auto dstLoad = rewriter.create<affine::AffineLoadOp>(
+-        access.getLoc(), dst, dstAccessMap, dstAccessIndices);
+-    rewriter.replaceOp(access.op, dstLoad.getResult());
++  case DstAccessKind::MemrefLoad:
++    rewriter.replaceOp(access.op,
++                       loadLogical(access.op->getResult(0).getType()));
+     break;
+-  }
+   default:
+     llvm_unreachable("replaceLoadWithDst expects a load access");
+   }
+@@ -1210,13 +1222,28 @@ void replaceStoreWithDst(PatternRewriter &rewriter, const DstAccess &access,
+   case DstAccessKind::AffineStore: {
+     auto storeOp = cast<affine::AffineStoreOp>(access.op);
+     Value valueToStore = storeOp.getValue();
++    // Packing one result to multiple CBs must not recompute it in place for
++    // each destination. Check before inserting a physical-type reinterpret,
++    // which would otherwise hide the preceding store.
++    auto previous =
++        dyn_cast_or_null<affine::AffineStoreOp>(storeOp->getPrevNode());
++    Value previousValue = previous ? previous.getValue() : Value{};
++    if (auto cast = previousValue
++                        ? previousValue.getDefiningOp<DstReinterpretCastOp>()
++                        : DstReinterpretCastOp{}) {
++      previousValue = cast.getInput();
++    }
++    if (previous && previousValue == valueToStore &&
++        previous.getMemRef() == dst &&
++        previous.getAffineMap() == dstAccessMap &&
++        llvm::equal(previous.getMapOperands(), dstAccessIndices)) {
++      rewriter.eraseOp(storeOp);
++      break;
++    }
+     auto dstType = cast<MemRefType>(dst.getType());
+     if (valueToStore.getType() != dstType.getElementType()) {
+-      valueToStore =
+-          rewriter
+-              .create<d2m::DstReinterpretCastOp>(
+-                  storeOp.getLoc(), dstType.getElementType(), valueToStore)
+-              .getResult();
++      valueToStore = rewriter.create<DstReinterpretCastOp>(
++          storeOp.getLoc(), dstType.getElementType(), valueToStore);
+     }
+     rewriter.replaceOpWithNewOp<affine::AffineStoreOp>(
+         storeOp, valueToStore, dst, dstAccessMap, dstAccessIndices);
+@@ -1600,7 +1627,24 @@ void fixDstIntermediateResults(PatternRewriter &rewriter, Location loc,
+   }
+ }
+ 
++llvm::DenseSet<Value> &excludedDstIVs() {
++  // Per thread: concurrent compiles must not share it.
++  static thread_local llvm::DenseSet<Value> ivs;
++  return ivs;
++}
++
++bool isFusedSFPUReduction(Operation *op) {
++  if (!mlir::isa<d2m::TileSFPUReduceSumOp, d2m::TileSFPUReduceMaxOp>(op)) {
++    return false;
++  }
++  Operation *def = op->getOperand(0).getDefiningOp();
++  return def && !mlir::isa<affine::AffineLoadOp, memref::LoadOp>(def);
++}
++
+ bool isDstScopeIV(Value iv, Operation *linalgRoot) {
++  if (excludedDstIVs().contains(iv)) {
++    return false;
++  }
+   if (!linalgRoot) {
+     return true;
+   }
+@@ -1661,10 +1705,25 @@ buildIndices(PatternRewriter &rewriter, Location loc,
+     }
+   }
+ 
++  // libtt: every slice spans the footprint of the DST loops around the
++  // access. An operand indexed by fewer of them (a broadcast or scalar tile)
++  // was based at slice * its own extent, inside an earlier slice's tiles (a
++  // [1, 1] operand at DST 1 overwrote the second tile of a two-tile block).
++  int64_t footprint = 1;
++  for (Operation *p = access.op->getParentOp(); p; p = p->getParentOp()) {
++    if (auto loop = dyn_cast<affine::AffineForOp>(p);
++        loop && isDstScopeIV(loop.getInductionVar(), linalgRoot)) {
++      footprint *= getRequiredConstantAffineTripCount(loop);
++    }
++    if (p == linalgRoot) {
++      break;
++    }
++  }
++
+   unsigned numDstDims = dstOperands.size();
+   if (numDstDims == 0) {
+-    AffineMap dstAccessMap =
+-        AffineMap::getConstantMap(dstSlice, rewriter.getContext());
++    AffineMap dstAccessMap = AffineMap::getConstantMap(
++        static_cast<int64_t>(dstSlice) * footprint, rewriter.getContext());
+     return {l1AccessMap, l1AccessIndices, dstAccessMap, {}};
+   }
+ 
+@@ -1678,7 +1737,8 @@ buildIndices(PatternRewriter &rewriter, Location loc,
+   }
+ 
+   AffineExpr linearExpr = getAffineConstantExpr(
+-      static_cast<int64_t>(dstSlice) * stride, rewriter.getContext());
++      static_cast<int64_t>(dstSlice) * std::max(stride, footprint),
++      rewriter.getContext());
+ 
+   for (unsigned i = 0; i < numDstDims; ++i) {
+     AffineExpr dimExpr = getAffineDimExpr(i, rewriter.getContext());
+diff --git a/lib/Dialect/D2M/Transforms/InsertDstRegisterAccess/Unscheduled.cpp b/lib/Dialect/D2M/Transforms/InsertDstRegisterAccess/Unscheduled.cpp
+--- a/lib/Dialect/D2M/Transforms/InsertDstRegisterAccess/Unscheduled.cpp
++++ b/lib/Dialect/D2M/Transforms/InsertDstRegisterAccess/Unscheduled.cpp
+@@ -14,6 +14,7 @@
+ #include "mlir/Dialect/Arith/IR/Arith.h"
+ #include "mlir/Dialect/Func/IR/FuncOps.h"
+ #include "mlir/Dialect/MemRef/IR/MemRef.h"
++#include "llvm/ADT/SmallPtrSet.h"
+ #include "mlir/Dialect/SCF/IR/SCF.h"
+ #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+ 
+@@ -64,6 +65,72 @@ collectDstAccesses(GenericOp gOp, Region &region,
+     remainingUses[computeOp.getOperation()] = useCount;
+   });
+ 
++  // libtt: a nest's CB->DST loads run ahead of its compute ops (the copy
++  // nest), so every load takes its slice before any intermediate does: an
++  // input placed in a slice an earlier intermediate had freed was
++  // overwritten when that intermediate was computed. A CB tile read by
++  // several compute ops gets a load per read: each access replaces its load
++  // with a DST read, so a second access of the same load used an erased op
++  // (softmax: x feeds max(x) and x - max(x)).
++  llvm::DenseMap<Operation *, int> inputSlices;
++  // Broadcasts of CB tiles unpack in the copy nest too.
++  llvm::DenseMap<Operation *, int> cbBcastSlices;
++  {
++    // Load -> the compute op that reads it (an op reading one load twice,
++    // x * x, shares its slice).
++    llvm::DenseMap<Operation *, Operation *> loadReader;
++    region.walk([&](OperandLoadStoreRegisterOpInterface computeOp) {
++      if (mlir::isa<d2m::TileBcastOp>(computeOp)) {
++        if (auto load = computeOp->getOperand(0)
++                            .getDefiningOp<affine::AffineLoadOp>();
++            load && ttcore::getMemorySpace(load.getMemRef()) !=
++                        ttcore::MemorySpace::RegisterDst) {
++          if (!loadReader.try_emplace(load.getOperation(),
++                                      computeOp.getOperation())
++                   .second) {
++            OpBuilder b(computeOp.getOperation());
++            Operation *clone = b.clone(*load.getOperation());
++            computeOp->setOperand(0, clone->getResult(0));
++            loadReader[clone] = computeOp.getOperation();
++          }
++          cbBcastSlices[computeOp.getOperation()] =
++              static_cast<int>(dstAllocator.allocateInput());
++        }
++        return;
++      }
++      for (int64_t operandIdx : computeOp.getOperandsLoadFromDstRegister()) {
++        if (computeOp.isScalarOperand(operandIdx)) {
++          continue;
++        }
++        auto load = computeOp->getOperand(operandIdx)
++                        .getDefiningOp<affine::AffineLoadOp>();
++        if (!load || ttcore::getMemorySpace(load.getMemRef()) ==
++                         ttcore::MemorySpace::RegisterDst) {
++          continue;
++        }
++        auto [it, first] =
++            loadReader.try_emplace(load.getOperation(), computeOp.getOperation());
++        if (!first) {
++          if (it->second == computeOp.getOperation()) {
++            continue;
++          }
++          OpBuilder b(computeOp.getOperation());
++          load = mlir::cast<affine::AffineLoadOp>(
++              b.clone(*load.getOperation()));
++          computeOp->setOperand(operandIdx, load.getResult());
++          loadReader[load.getOperation()] = computeOp.getOperation();
++        }
++        inputSlices[load.getOperation()] =
++            static_cast<int>(dstAllocator.allocateInputStrided(
++                static_cast<unsigned>(computeOp.getDstInputSliceStride())));
++      }
++    });
++  }
++
++  // libtt: slices of broadcasts of CB tiles (not DST intermediates), so an
++  // in-place op on such a broadcast writes where the LLK writes (its
++  // operand's slice); a fresh slice here left the result unwritten.
++  llvm::DenseMap<Operation *, int> bcastSlices;
+   auto getInPlaceDstSlice =
+       [&](OperandLoadStoreRegisterOpInterface op) -> std::optional<int> {
+     for (int64_t operandIdx : op.getOperandsLoadFromDstRegister()) {
+@@ -72,6 +139,13 @@ collectDstAccesses(GenericOp gOp, Region &region,
+       }
+       auto *defOp = op->getOperand(operandIdx).getDefiningOp();
+       if (defOp) {
++        if (auto bit = bcastSlices.find(defOp); bit != bcastSlices.end()) {
++          auto remainingIt = remainingUses.find(defOp);
++          if (remainingIt != remainingUses.end() &&
++              remainingIt->second <= 1) {
++            return bit->second;
++          }
++        }
+         auto *it = dstIntermediates.find(defOp);
+         auto remainingIt = remainingUses.find(defOp);
+         if (it != dstIntermediates.end() &&
+@@ -83,9 +157,46 @@ collectDstAccesses(GenericOp gOp, Region &region,
+     return std::nullopt;
+   };
+ 
++  // libtt: a binary SFPU op may write its result over an operand that dies
++  // in it (all its remaining uses are this op's operands), as the LLKs allow
++  // (odst == dst0), instead of taking a fresh slice (v * v reuses v).
++  auto getDyingOperandSlice =
++      [&](OperandLoadStoreRegisterOpInterface op) -> std::optional<int> {
++    SmallVector<int64_t> dstOperands = op.getOperandsLoadFromDstRegister();
++    if (dstOperands.size() < 2) {
++      return std::nullopt;
++    }
++    for (int64_t operandIdx : dstOperands) {
++      if (op.isScalarOperand(operandIdx)) {
++        continue;
++      }
++      Value v = op->getOperand(operandIdx);
++      auto *defOp = v.getDefiningOp();
++      if (!defOp) {
++        continue;
++      }
++      auto *it = dstIntermediates.find(defOp);
++      auto remainingIt = remainingUses.find(defOp);
++      if (it == dstIntermediates.end() || remainingIt == remainingUses.end()) {
++        continue;
++      }
++      int64_t here = llvm::count(op->getOperands(), v);
++      if (remainingIt->second == here) {
++        return it->second.dstSlice;
++      }
++    }
++    return std::nullopt;
++  };
++
+   auto releaseConsumedIntermediates =
+       [&](OperandLoadStoreRegisterOpInterface op,
+           std::optional<int> producedDstSlice) {
++        // libtt: in a fused reduction the accumulator is loaded once and
++        // lives across iterations; a slice freed by this iteration's
++        // intermediates must not become the accumulator's.
++        if (!excludedDstIVs().empty()) {
++          return;
++        }
+         for (Value operand : op->getOperands()) {
+           Operation *defOp = operand.getDefiningOp();
+           auto *dstIt = dstIntermediates.find(defOp);
+@@ -134,10 +245,6 @@ collectDstAccesses(GenericOp gOp, Region &region,
+     const SmallVector<int64_t> accumOperandIndices =
+         getAccumClassificationOperandIndices(computeOp);
+ 
+-    // Ops whose LLK addresses hidden slices relative to an operand slot need
+-    // their DST inputs spread apart (see `getDstInputSliceStride`).
+-    const unsigned inputSliceStride =
+-        static_cast<unsigned>(computeOp.getDstInputSliceStride());
+ 
+     int numLoads = 0;
+     std::optional<int> firstInputDstSlice;
+@@ -149,8 +256,7 @@ collectDstAccesses(GenericOp gOp, Region &region,
+       auto potentialLoad = computeOp->getOperand(operandIdx)
+                                .getDefiningOp<affine::AffineLoadOp>();
+       if (potentialLoad && notDstMemspace(potentialLoad)) {
+-        int dstSlice = static_cast<int>(
+-            dstAllocator.allocateInputStrided(inputSliceStride));
++        int dstSlice = inputSlices.lookup(potentialLoad.getOperation());
+         if (numLoads == 0) {
+           firstInputDstSlice = dstSlice;
+         }
+@@ -185,13 +291,16 @@ collectDstAccesses(GenericOp gOp, Region &region,
+     for (auto *user : computeOp->getUsers()) {
+       if (auto potentialStore = mlir::dyn_cast<affine::AffineStoreOp>(user);
+           notDstMemspace(potentialStore)) {
+-        TT_assertv(!dstAllocator.didStoreToDst(),
+-                   "Multiple stores from last op to dst not supported");
++        TT_assertv(!dstAllocator.didStoreToDst() ||
++                       producedDstSlice.has_value(),
++                   "Expected an allocated result for repeated stores");
+ 
+         const bool rhsIsScalar = computeOp.isScalarOperand(1);
+ 
+         int dstSlice = -1;
+-        if (dstRegInPlace || rhsIsScalar) {
++        if (producedDstSlice) {
++          dstSlice = *producedDstSlice;
++        } else if (dstRegInPlace || rhsIsScalar) {
+           bool isUnaryOp = computeOp->getNumOperands() == 1;
+           bool isTileMatmul = mlir::isa<d2m::TileMatmulOp>(computeOp);
+           bool isReduction = isTileReductionOp(computeOp);
+@@ -242,10 +351,16 @@ collectDstAccesses(GenericOp gOp, Region &region,
+         }
+ 
+         int dstSlice;
+-        if (computeOp.getDstRegInPlace() || computeOp.isScalarOperand(1)) {
++        if (auto bit = cbBcastSlices.find(computeOp.getOperation());
++            bit != cbBcastSlices.end()) {
++          dstSlice = bit->second;
++        } else if (computeOp.getDstRegInPlace() ||
++                   computeOp.isScalarOperand(1)) {
+           dstSlice = getReusableOrFallbackDstSlice();
+-        } else if (numLoads >= 2) {
++        } else if (numLoads >= 1) {
+           dstSlice = getFirstInputDstSlice();
++        } else if (std::optional<int> dying = getDyingOperandSlice(computeOp)) {
++          dstSlice = *dying;
+         } else {
+           dstSlice = static_cast<int>(dstAllocator.allocateOutput());
+         }
+@@ -256,6 +371,7 @@ collectDstAccesses(GenericOp gOp, Region &region,
+               computeOp->getOperand(0).getDefiningOp<affine::AffineLoadOp>();
+           auto bcastOp = mlir::cast<d2m::TileBcastOp>(computeOp);
+           producedDstSlice = dstSlice;
++          bcastSlices[computeOp.getOperation()] = dstSlice;
+           recordDstAccess(loadOp, bcastOp, copyInfos, dstSlice,
+                           outermostInnerComputeLoop, /*emitGuard=*/true);
+         } else {
+@@ -267,7 +383,15 @@ collectDstAccesses(GenericOp gOp, Region &region,
+ 
+     releaseConsumedIntermediates(computeOp, producedDstSlice);
+ 
+-    // Reserve any per-op DST scratch slices.
++    // Reserve any per-op DST scratch slices. A fused SFPU reduction reduces
++    // its DST operand in place and needs none (index 0 placeholder).
++    if (isFusedSFPUReduction(computeOp.getOperation())) {
++      computeOp->setAttr("dst_scratch_index",
++                         IntegerAttr::get(IntegerType::get(
++                                              computeOp->getContext(), 64),
++                                          0));
++      return;
++    }
+     for (int64_t i = 0, n = computeOp.getNumDstScratchSlices(); i < n; ++i) {
+       setDstScratchIndex(computeOp, dstAllocator.allocateScratch(),
+                          outermostInnerComputeLoop);
+@@ -288,8 +412,52 @@ static void dataCopyGenerate(PatternRewriter &rewriter, Location loc, Value dst,
+     auto insertionPointAfterLoopNest = rewriter.saveInsertionPoint();
+ 
+     rewriter.setInsertionPoint(loopNestOrOp);
+-    emitDstCopyNest(rewriter, loopNestOrOp, dst, copyInfo.loads,
+-                    /*isLoadSide=*/true, /*cloneLoopNest=*/true, disableL1Acc);
++    if (!excludedDstIVs().empty()) {
++      // libtt: in a fused reduction root, the accumulator (a buffer the root
++      // stores to) is still loaded ahead of the loop; the other operands are
++      // loaded where they are read, once per reduction iteration.
++      llvm::SmallPtrSet<Value, 4> stored;
++      for (const DstAccess &store : copyInfo.stores) {
++        if (store.isAffine()) {
++          stored.insert(
++              mlir::cast<affine::AffineStoreOp>(store.op).getMemref());
++        }
++      }
++      SmallVector<DstAccess> hoisted, inPlace;
++      llvm::SmallPtrSet<Operation *, 8> inPlaceOps;
++      for (const DstAccess &load : copyInfo.loads) {
++        bool acc =
++            !load.isAffine() ||
++            stored.contains(
++                mlir::cast<affine::AffineLoadOp>(load.op).getMemref());
++        if (acc) {
++          hoisted.push_back(load);
++        } else if (inPlaceOps.insert(load.op).second) {
++          // A value read twice (v * v) is loaded once in place; its uses
++          // share that slice.
++          inPlace.push_back(load);
++        }
++      }
++      emitDstCopyNest(rewriter, loopNestOrOp, dst, hoisted,
++                      /*isLoadSide=*/true, /*cloneLoopNest=*/true,
++                      disableL1Acc);
++      emitDstCopyNest(rewriter, loopNestOrOp, dst, inPlace,
++                      /*isLoadSide=*/true, /*cloneLoopNest=*/false,
++                      disableL1Acc);
++    } else {
++      // libtt: a load read twice by one op (f(x, x)) is copied once;
++      // its uses share the slice.
++      SmallVector<DstAccess> loads;
++      llvm::SmallPtrSet<Operation *, 8> loadOps;
++      for (const DstAccess &load : copyInfo.loads) {
++        if (loadOps.insert(load.op).second) {
++          loads.push_back(load);
++        }
++      }
++      emitDstCopyNest(rewriter, loopNestOrOp, dst, loads,
++                      /*isLoadSide=*/true, /*cloneLoopNest=*/true,
++                      disableL1Acc);
++    }
+ 
+     rewriter.restoreInsertionPoint(insertionPointAfterLoopNest);
+     emitDstCopyNest(rewriter, loopNestOrOp, dst, copyInfo.stores,
+@@ -355,9 +523,18 @@ struct D2MInsertDstRegisterAccessUnscheduledRewriter final
+           return WalkResult::advance();
+         }
+ 
+-        // Skip scheduled loops -- those are handled by the scheduled pass.
++        // Tile broadcasts produce DST intermediates, not ordinary CB loads.
++        // Use this allocator's intermediate lifetime tracking even when the
++        // loop scheduler marked the surrounding elementwise loop scheduled.
++        // The scheduled allocator assumes binary operands have input slots.
++        bool hasBroadcast =
++            loopOp->walk([](TileBcastOp) { return WalkResult::interrupt(); })
++                .wasInterrupted();
+         if (loopOp->hasAttr("d2m.scheduled")) {
+-          return WalkResult::advance();
++          if (!hasBroadcast) {
++            return WalkResult::advance();
++          }
++          loopOp->removeAttr("d2m.scheduled");
+         }
+ 
+         if (loopOp->hasAttr("d2m.dst_access_inserted")) {
+@@ -375,6 +552,37 @@ struct D2MInsertDstRegisterAccessUnscheduledRewriter final
+             disableL1Acc || !hasTileMatmul(loopOp) ||
+             !allTileMatmulOutputsSupportPackerL1Acc(loopOp);
+ 
++        // libtt: a reduction reading a DST value (fused producers): its
++        // reduction loops (those the root's stores do not index) must not
++        // index DST, see excludedDstIVs.
++        excludedDstIVs().clear();
++        bool fusedReduction =
++            loopOp->walk([](Operation *op) {
++                    return isFusedSFPUReduction(op) ? WalkResult::interrupt()
++                                                    : WalkResult::advance();
++                  })
++                .wasInterrupted();
++        if (fusedReduction) {
++          llvm::DenseSet<Value> storeIVs;
++          loopOp->walk([&](affine::AffineStoreOp store) {
++            if (ttcore::getMemorySpace(store.getMemref()) !=
++                ttcore::MemorySpace::RegisterDst) {
++              for (Value v : store.getMapOperands()) {
++                storeIVs.insert(v);
++              }
++            }
++          });
++          auto visitLoop = [&](affine::AffineForOp loop) {
++            if (!storeIVs.contains(loop.getInductionVar())) {
++              excludedDstIVs().insert(loop.getInductionVar());
++            }
++          };
++          if (auto rootFor = dyn_cast<affine::AffineForOp>(loopOp)) {
++            visitLoop(rootFor);
++          }
++          loopOp->walk([&](affine::AffineForOp loop) { visitLoop(loop); });
++        }
++
+         auto [copyInfos, dstIntermediates] =
+             collectDstAccesses(gOp, *loopRegion, loopOp, dstCapacity);
+ 
+@@ -385,6 +593,7 @@ struct D2MInsertDstRegisterAccessUnscheduledRewriter final
+                const CopyInfoMap &ci, bool disableL1Acc) {
+               dataCopyGenerate(rw, loc, dst, ci, disableL1Acc);
+             });
++        excludedDstIVs().clear();
+ 
+         return WalkResult::advance();
+       });
+diff --git a/lib/Dialect/D2M/Transforms/InsertScratchBuffers.cpp b/lib/Dialect/D2M/Transforms/InsertScratchBuffers.cpp
+--- a/lib/Dialect/D2M/Transforms/InsertScratchBuffers.cpp
++++ b/lib/Dialect/D2M/Transforms/InsertScratchBuffers.cpp
+@@ -115,33 +115,38 @@ static void addScratchToGeneric(GenericOp genericOp) {
+     return;
+   }
+ 
+-  MemRefType refMemRefType = findTiledReferenceType(genericOp);
+-  if (!refMemRefType) {
+-    return;
++  // Intermediate tiles may have different data formats after typecast fusion.
++  // A circular buffer has one format, so allocate separate scratch per type.
++  SmallVector<ttcore::TileType> tileTypes;
++  genericOp.getRegion(0).walk([&](linalg::GenericOp op) {
++    for (Value output : op.getDpsInits()) {
++      auto tile = getTileType(cast<MemRefType>(output.getType()));
++      if (tile && !llvm::is_contained(tileTypes, tile)) {
++        tileTypes.push_back(tile);
++      }
++    }
++  });
++  if (tileTypes.empty()) {
++    MemRefType reference = findTiledReferenceType(genericOp);
++    if (!reference) {
++      return;
++    }
++    tileTypes.push_back(getTileType(reference));
+   }
+ 
+-  ttcore::TileType tileType = getTileType(refMemRefType);
+-
+-  size_t numTiles = computeScratchNumTiles(tileType);
+-
+-  // Build scratch shard shape: [1, numTiles].
+-  SmallVector<int64_t> scratchShardShape = {1, static_cast<int64_t>(numTiles)};
+-
+   auto l1MemorySpace = ttcore::MemorySpaceAttr::get(
+       genericOp.getContext(), ttcore::MemorySpace::DeviceL1);
+-
+-  // Shard memref type for the scratch buffer inside the region.
+-  MemRefType scratchShardMemRefType = MemRefType::get(
+-      scratchShardShape, tileType, MemRefLayoutAttrInterface{}, l1MemorySpace);
+-
+-  // Insert memref.alloc + scratch_init at the start of the region body.
+   Block &block = genericOp.getRegion(0).front();
+   OpBuilder builder(&block, block.begin());
+-
+-  auto scratchAlloc = builder.create<memref::AllocOp>(genericOp.getLoc(),
+-                                                      scratchShardMemRefType);
+-  scratchAlloc->setAttr("d2m.scratch_buffer", builder.getUnitAttr());
+-  builder.create<ScratchInitOp>(genericOp.getLoc(), scratchAlloc.getResult());
++  for (auto tileType : tileTypes) {
++    SmallVector<int64_t> shape = {
++        1, static_cast<int64_t>(computeScratchNumTiles(tileType))};
++    auto type = MemRefType::get(shape, tileType, MemRefLayoutAttrInterface{},
++                                l1MemorySpace);
++    auto alloc = builder.create<memref::AllocOp>(genericOp.getLoc(), type);
++    alloc->setAttr("d2m.scratch_buffer", builder.getUnitAttr());
++    builder.create<ScratchInitOp>(genericOp.getLoc(), alloc.getResult());
++  }
+ }
+ 
+ static void addTopkIndexBuffers(GenericOp genericOp) {
+diff --git a/lib/Dialect/D2M/Transforms/LowerScratchAllocate.cpp b/lib/Dialect/D2M/Transforms/LowerScratchAllocate.cpp
+--- a/lib/Dialect/D2M/Transforms/LowerScratchAllocate.cpp
++++ b/lib/Dialect/D2M/Transforms/LowerScratchAllocate.cpp
+@@ -75,14 +75,24 @@ private:
+       return success();
+     }
+ 
+-    // Find the scratch_init op in the region.
+-    ScratchInitOp scratchInit = nullptr;
+-    region.walk([&](ScratchInitOp op) { scratchInit = op; });
+-
+-    if (!scratchInit) {
+-      return success();
++    SmallVector<ScratchInitOp> scratchInits;
++    region.walk([&](ScratchInitOp op) { scratchInits.push_back(op); });
++    for (ScratchInitOp init : scratchInits) {
++      if (failed(processScratch(genericOp, region, init))) {
++        return failure();
++      }
+     }
++    bool unallocated = false;
++    region.walk([&](ScratchAllocateOp) { unallocated = true; });
++    if (unallocated) {
++      return genericOp.emitOpError(
++          "missing scratch buffer for intermediate type");
++    }
++    return success();
++  }
+ 
++  LogicalResult processScratch(GenericOp genericOp, Region &region,
++                               ScratchInitOp scratchInit) {
+     Value scratchMemRef = scratchInit.getScratch();
+     auto scratchMemRefType = mlir::cast<MemRefType>(scratchMemRef.getType());
+ 
+diff --git a/lib/Dialect/D2M/Transforms/ReblockGenerics.cpp b/lib/Dialect/D2M/Transforms/ReblockGenerics.cpp
+--- a/lib/Dialect/D2M/Transforms/ReblockGenerics.cpp
++++ b/lib/Dialect/D2M/Transforms/ReblockGenerics.cpp
+@@ -3,6 +3,7 @@
+ // SPDX-License-Identifier: Apache-2.0
+ 
+ #include "ttmlir/Asserts.h"
++#include "ttmlir/D2MFusion.h"
+ #include "ttmlir/Dialect/D2M/Analysis/BlockFactorAnalysis.h"
+ #include "ttmlir/Dialect/D2M/IR/D2MOps.h"
+ #include "ttmlir/Dialect/D2M/Transforms/Passes.h"
+@@ -128,6 +129,8 @@ class D2MReblockGenerics final
+       rewriter.eraseOp(oldGenericOp);
+     }
+ 
++    // libtt: streamed row groups load their broadcast operands once.
++    d2m_fusion::hoistRowInvariantLoads(funcOp);
+     return success();
+   }
+ };
+diff --git a/lib/Dialect/D2M/Transforms/SFPUTileLoopFission.cpp b/lib/Dialect/D2M/Transforms/SFPUTileLoopFission.cpp
+--- a/lib/Dialect/D2M/Transforms/SFPUTileLoopFission.cpp
++++ b/lib/Dialect/D2M/Transforms/SFPUTileLoopFission.cpp
+@@ -304,6 +304,28 @@ struct D2MSFPUTileLoopFission
+       for (auto forOp : loopsToProcess) {
+         IRRewriter rewriter(ctx);
+ 
++        // libtt: a reduction reading a DST value (producers fused into it)
++        // reuses the same DST slices on every reduction iteration; splitting
++        // its loop would run all loads, then all ops, over those slices.
++        bool fusedReduction =
++            forOp
++                ->walk([](Operation *op) {
++                  if (!isa<TileSFPUReduceSumOp, TileSFPUReduceMaxOp>(op)) {
++                    return WalkResult::advance();
++                  }
++                  auto load =
++                      op->getOperand(0).getDefiningOp<affine::AffineLoadOp>();
++                  bool inDst = load && tt::ttcore::getMemorySpace(
++                                           load.getMemRef()) ==
++                                           tt::ttcore::MemorySpace::RegisterDst;
++                  return inDst ? WalkResult::interrupt()
++                               : WalkResult::advance();
++                })
++                .wasInterrupted();
++        if (fusedReduction) {
++          continue;
++        }
++
+         // Use a worklist to process all loops (original and newly created).
+         // Each fission creates a new loop that may also need fissioning.
+         SmallVector<affine::AffineForOp> worklist;
+diff --git a/lib/Dialect/D2M/Transforms/ScheduleDMA.cpp b/lib/Dialect/D2M/Transforms/ScheduleDMA.cpp
+--- a/lib/Dialect/D2M/Transforms/ScheduleDMA.cpp
++++ b/lib/Dialect/D2M/Transforms/ScheduleDMA.cpp
+@@ -11,6 +11,7 @@
+ #include "ttmlir/Dialect/TTCore/IR/TTCoreOpsTypes.h"
+ #include "ttmlir/Dialect/TTCore/IR/Utils.h"
+ 
++#include "mlir/Dialect/Func/IR/FuncOps.h"
+ #include "mlir/Dialect/SCF/IR/SCF.h"
+ #include "mlir/IR/IRMapping.h"
+ #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+@@ -177,6 +178,35 @@ assignCBsToThreads(const DenseMap<unsigned, size_t> &cbWorkloads,
+   return assignments;
+ }
+ 
++// libtt: without multicasts, the loads on one thread and the stores on the
++// other, as tt-metal's reader and writer kernels; assignNoCsToThreads then
++// gives the loads NoC0. Balancing by DMA op count put a block of reads (one op
++// in a loop) on NoC1 with the stores: on Blackhole, DRAM reads on NoC1 cost a
++// gated norm's 5-tile reads ~2 us more. Empty when a CB is both loaded and
++// stored, or no CB is stored.
++static SmallVector<DMAThreadAssignment> readersAndWriters(
++    const SmallVectorImpl<std::pair<Operation *, unsigned>> &dmaOps) {
++  SmallVector<DMAThreadAssignment> assignments(2);
++  for (const auto &[op, cbIdx] : dmaOps) {
++    auto load = mlir::dyn_cast<RemoteLoadOp>(op);
++    if ((load && load.isMcast()) ||
++        (!load && !mlir::isa<RemoteStoreOp>(op))) {
++      return {};
++    }
++    DMAThreadAssignment &mine = assignments[load ? 0 : 1];
++    if (assignments[load ? 1 : 0].assignedCBs.contains(cbIdx)) {
++      return {};
++    }
++    mine.assignedCBs.insert(cbIdx);
++    ++mine.workload;
++  }
++  if (assignments[0].assignedCBs.empty() ||
++      assignments[1].assignedCBs.empty()) {
++    return {};
++  }
++  return assignments;
++}
++
+ // Check if an operation should be kept in a thread based on CB assignments.
+ // Returns true if the operation uses a CB assigned to this thread.
+ static bool shouldKeepOpForThread(Operation *op,
+@@ -300,8 +330,18 @@ public:
+     }
+ 
+     // Assign CBs to threads.
++    // libtt: not for decode subgraphs (libtt.tile_rows): their row DMAs are
++    // many small reads, which two threads issue faster (T = 1 gated norm:
++    // 4.16 vs 4.75 us).
++    auto parent = generic->getParentOfType<func::FuncOp>();
++    bool rowDMAs = parent && parent->hasAttr("libtt.tile_rows");
+     SmallVector<DMAThreadAssignment> assignments =
+-        assignCBsToThreads(cbWorkloads, numThreadsToUse);
++        numThreadsToUse == 2 && !rowDMAs
++            ? readersAndWriters(dmaOps)
++            : SmallVector<DMAThreadAssignment>();
++    if (assignments.empty()) {
++      assignments = assignCBsToThreads(cbWorkloads, numThreadsToUse);
++    }
+ 
+     assignDmCoreIndices(assignments, dmaOps, numDatamovementThreads);
+ 
+diff --git a/lib/Dialect/D2M/Utils/DstRegisterAnalysis.cpp b/lib/Dialect/D2M/Utils/DstRegisterAnalysis.cpp
+--- a/lib/Dialect/D2M/Utils/DstRegisterAnalysis.cpp
++++ b/lib/Dialect/D2M/Utils/DstRegisterAnalysis.cpp
+@@ -20,6 +20,140 @@
+ 
+ namespace mlir::tt::d2m::utils {
+ 
++int64_t estimateDstSlicesPerTile(linalg::GenericOp op) {
++  // Mirrors collectDstAccesses (Unscheduled.cpp): CB loads take a slice each
++  // (never freed; loads are hoisted ahead of the compute loop), a broadcast of
++  // a CB operand takes a slice that is never freed either, a result goes in
++  // place (an operand at its last use, or the first loaded operand) or into
++  // a fresh slice freed after its last compute use (stores keep it).
++  struct Occupant {
++    bool freeable;
++    int64_t remaining;
++  };
++  llvm::DenseMap<Value, Occupant> occupants;
++  auto countUses = [](Value v) {
++    return static_cast<int64_t>(
++        std::distance(v.getUses().begin(), v.getUses().end()));
++  };
++  int64_t live = 0;
++  int64_t peak = 0;
++  // A reduction with fused producers keeps every intermediate's slice (see
++  // the unscheduled allocator: the accumulator spans iterations).
++  const bool noReuse =
++      op.getNumReductionLoops() > 0 &&
++      llvm::any_of(op.getBody()->getOperations(), [](Operation &o) {
++        return mlir::isa<TileSFPUReduceSumOp, TileSFPUReduceMaxOp>(o) &&
++               !mlir::isa<BlockArgument>(o.getOperand(0));
++      });
++  for (Operation &o : op.getBody()->without_terminator()) {
++    auto iface = mlir::dyn_cast<OperandLoadStoreRegisterOpInterface>(&o);
++    if (!iface || o.getNumResults() != 1) {
++      continue;
++    }
++    const int64_t stride =
++        std::max<int64_t>(1, iface.getDstInputSliceStride());
++    int64_t loads = 0;
++    for (int64_t idx : iface.getOperandsLoadFromDstRegister()) {
++      if (!iface.isScalarOperand(idx) &&
++          mlir::isa<BlockArgument>(o.getOperand(idx))) {
++        loads += stride;
++      }
++    }
++    const bool bcastLoad = mlir::isa<TileBcastOp>(o) &&
++                           mlir::isa<BlockArgument>(o.getOperand(0));
++    const bool inPlace =
++        iface.getDstRegInPlace() ||
++        (o.getNumOperands() > 1 && iface.isScalarOperand(1));
++    std::optional<Value> reuseFrom;
++    if (inPlace) {
++      for (int64_t idx : iface.getOperandsLoadFromDstRegister()) {
++        Value v = o.getOperand(idx);
++        auto it = occupants.find(v);
++        if (!iface.isScalarOperand(idx) && it != occupants.end() &&
++            it->second.remaining <= 1) {
++          reuseFrom = v;
++          break;
++        }
++      }
++    }
++    // A binary op with no CB operand may write over an operand dying in it.
++    if (!reuseFrom && loads == 0 && !inPlace &&
++        iface.getOperandsLoadFromDstRegister().size() >= 2) {
++      for (int64_t idx : iface.getOperandsLoadFromDstRegister()) {
++        Value v = o.getOperand(idx);
++        auto it = occupants.find(v);
++        if (!iface.isScalarOperand(idx) && it != occupants.end() &&
++            it->second.remaining ==
++                static_cast<int64_t>(llvm::count(o.getOperands(), v))) {
++          reuseFrom = v;
++          break;
++        }
++      }
++    }
++    live += loads;
++    Occupant result{/*freeable=*/false, countUses(o.getResult(0))};
++    if (bcastLoad && loads == 0) {
++      live += 1;
++    } else if (reuseFrom) {
++      result.freeable = occupants.lookup(*reuseFrom).freeable;
++    } else if (loads == 0) {
++      result.freeable = true;
++      live += 1;
++    }
++    peak = std::max(peak, live);
++    for (Value operand : o.getOperands()) {
++      auto it = occupants.find(operand);
++      if (it == occupants.end() || --it->second.remaining > 0) {
++        continue;
++      }
++      if (it->second.freeable && !noReuse &&
++          !(reuseFrom && *reuseFrom == operand)) {
++        live -= 1;
++      }
++      occupants.erase(it);
++    }
++    occupants[o.getResult(0)] = result;
++    // A fused SFPU reduction (its operand computed in the body) reduces in
++    // place without a scratch slice.
++    const bool fusedReduce =
++        mlir::isa<TileSFPUReduceSumOp, TileSFPUReduceMaxOp>(o) &&
++        !mlir::isa<BlockArgument>(o.getOperand(0));
++    live += fusedReduce ? 0 : iface.getNumDstScratchSlices();
++    peak = std::max(peak, live);
++  }
++  return std::max<int64_t>(peak, 1);
++}
++
++unsigned getDstCapacityTilesForBody(linalg::GenericOp op,
++                                    unsigned maxDstPhysicalSizeTiles) {
++  bool wide = false;
++  auto visit = [&](Type t) {
++    if (auto st = mlir::dyn_cast<ShapedType>(t)) {
++      t = st.getElementType();
++    }
++    if (auto tile = mlir::dyn_cast<ttcore::TileType>(t)) {
++      wide |= ttcore::getNumberOfBits(tile.getDataType()) == 32;
++    }
++  };
++  for (Value v : op->getOperands()) {
++    visit(v.getType());
++  }
++  op.getBody()->walk([&](Operation *o) {
++    for (Type t : o->getResultTypes()) {
++      visit(t);
++    }
++    for (Value v : o->getOperands()) {
++      visit(v.getType());
++    }
++  });
++  Type tileTy = wide ? Type(Float32Type::get(op.getContext()))
++                     : Type(BFloat16Type::get(op.getContext()));
++  unsigned cap = ttcore::getOpChipDescAttr(op).getDstLogicalSizeTiles(
++      tileTy, /*fullSyncEn=*/false, maxDstPhysicalSizeTiles);
++  return std::max(cap, 1u);
++}
++
++
+ namespace {
+ 
+ enum class DstExecutionClass { FPU, SFPU };
+@@ -100,11 +234,24 @@ getMaxDstTilesForLinalgOp(linalg::GenericOp op,
+   }
+   // SFPU ops only get half of DST, and whatever is left is split evenly because
+   // every output must be resident simultaneously.
++  //
++  // libtt: an SFPU op loads each tile input into its own DST region (the
++  // result reuses the first), so a fused body with k tile inputs needs k
++  // regions per tile, not 2: three inputs at two tiles per flip overran FP32
++  // DST (4 tiles) into the other half.
+   int64_t coResidentTiles = op.getOutputs().size();
++  int64_t sfpuRegions =
++      std::max<int64_t>(2, estimateDstSlicesPerTile(op));
++  // The allocator sizes DST by the widest type in the body (an f32
++  // intermediate under a bf16 output still halves DST).
++  unsigned bodyCapacity =
++      getDstCapacityTilesForBody(op, maxDstPhysicalSizeTiles);
+   int64_t tilesOnHW =
+       (classifyLinalgExecutionClass(op) == DstExecutionClass::FPU)
+           ? static_cast<int64_t>(dstLogicalSizeTiles)
+-          : static_cast<int64_t>(dstLogicalSizeTiles) / 2;
++          : static_cast<int64_t>(std::min(dstLogicalSizeTiles,
++                                          bodyCapacity)) /
++                sfpuRegions;
+   if (tilesOnHW < coResidentTiles) {
+     return std::nullopt;
+   }
+@@ -380,6 +527,30 @@ computeDSTPackingForRegion(d2m::GenericOp generic,
+     return results;
+   }
+ 
++  // libtt: a merged row group (GenericFusion's mergeRowGroups) mixes per-row
++  // single-tile values (reduction results and their scalar epilogue) with
++  // whole-row values; upstream regions never mix them (this used to be an
++  // error). Run one outer iteration: each linalg op packs its whole shard,
++  // multi-tile ops in DST-sized flips and single-tile ops in one, so
++  // intermediates pass through whole-shard scratch.
++  if (!singleTileOutputValues.empty()) {
++    for (const PendingDSTPackingResult &pending : pendingResults) {
++      results.perResult.try_emplace(
++          pending.outputValue,
++          DSTPackingPerResultInfo{pending.numDstFlips, pending.numTilesPerFlip,
++                                  pending.shardSizeTiles});
++    }
++    for (Value outputValue : singleTileOutputValues) {
++      results.perResult.try_emplace(
++          outputValue, DSTPackingPerResultInfo{/*numDstFlips=*/1,
++                                               /*numTilesPerFlip=*/1,
++                                               /*numTilesPerResult=*/1});
++    }
++    results.numOuterLoopIters = 1;
++    results.numTilesPerResult = pendingResults.front().shardSizeTiles;
++    return results;
++  }
++
+   if (!singleTileOutputValues.empty()) {
+     generic.emitOpError(
+         "expected all linalg.generic outputs in a region to have shard size 1");
+diff --git a/lib/Dialect/D2M/Utils/Utils.cpp b/lib/Dialect/D2M/Utils/Utils.cpp
+--- a/lib/Dialect/D2M/Utils/Utils.cpp
++++ b/lib/Dialect/D2M/Utils/Utils.cpp
+@@ -381,6 +381,37 @@ BoundingBox getProjectedBoundingBox(const BoundingBox &source, AffineMap map) {
+   TT_assert(map.getNumSymbols() == 0u);
+   TT_assert(source.start.size() == static_cast<size_t>(map.getNumDims()));
+   TT_assert(source.end.size() == static_cast<size_t>(map.getNumDims()));
++  // libtt: every point of a small box (a grid): the image of its corners is
++  // not the image's bounding box under floordiv / mod maps (a virtual grid on
++  // whole rows of cores covering it, grids::getPhysicalGridExtent).
++  int64_t points = 1;
++  for (auto [lo, hi] : llvm::zip_equal(source.start, source.end)) {
++    points *= hi - lo + 1;
++  }
++  if (points > 0 && points <= 65536 && map.getNumResults() > 0) {
++    SmallVector<int64_t> point(source.start);
++    BoundingBox result;
++    bool first = true;
++    for (int64_t n = 0; n < points; ++n) {
++      SmallVector<int64_t> mapped = map.compose(point);
++      if (first) {
++        result.start = mapped;
++        result.end = mapped;
++        first = false;
++      }
++      for (unsigned i = 0; i < mapped.size(); ++i) {
++        result.start[i] = std::min(result.start[i], mapped[i]);
++        result.end[i] = std::max(result.end[i], mapped[i]);
++      }
++      for (int64_t d = static_cast<int64_t>(point.size()) - 1; d >= 0; --d) {
++        if (++point[d] <= source.end[d]) {
++          break;
++        }
++        point[d] = source.start[d];
++      }
++    }
++    return result;
++  }
+   auto mappedStart = map.compose(source.start);
+   auto mappedEnd = map.compose(source.end);
+   TT_assert(mappedStart.size() == map.getNumResults());
+@@ -571,13 +602,27 @@ getGridMapsFromVirtualGridMapping(AffineMap forwardMap, AffineMap inverseMap,
+     return std::nullopt;
+   }
+ 
+-  SmallVector<int64_t> physicalGridShape =
+-      ttmlir::utils::evalShape(gridFwdMap, gridShape);
++  // libtt: the extent over every cell (a covering grid's last cell is not
++  // its last column).
++  SmallVector<int64_t> lo(gridShape.size(), 0), hi;
++  for (int64_t d : gridShape) {
++    hi.push_back(d - 1);
++  }
++  BoundingBox extent = getProjectedBoundingBox(BoundingBox{lo, hi}, gridFwdMap);
++  SmallVector<int64_t> physicalGridShape;
++  for (int64_t e : extent.end) {
++    physicalGridShape.push_back(e + 1);
++  }
+   ArrayRef<int64_t> physicalWorkerGridShape(physicalGridShape);
+   // The transformed map must cover the same worker count after collapsing the
+   // virtual grid back to physical device/core coordinates.
+-  if (ttmlir::utils::volume<int64_t>(physicalWorkerGridShape.drop_front()) !=
+-      ttmlir::utils::volume<int64_t>(gridShape)) {
++  // libtt: or whole rows covering it, the last one in part
++  // (grids::getPhysicalGridExtent).
++  const int64_t physicalVolume =
++      ttmlir::utils::volume<int64_t>(physicalWorkerGridShape.drop_front());
++  const int64_t virtualVolume = ttmlir::utils::volume<int64_t>(gridShape);
++  if (physicalVolume < virtualVolume ||
++      physicalVolume - virtualVolume >= physicalWorkerGridShape.back()) {
+     return std::nullopt;
+   }
+ 
+diff --git a/lib/Dialect/D2M/Utils/VirtualGrid.cpp b/lib/Dialect/D2M/Utils/VirtualGrid.cpp
+--- a/lib/Dialect/D2M/Utils/VirtualGrid.cpp
++++ b/lib/Dialect/D2M/Utils/VirtualGrid.cpp
+@@ -98,6 +98,17 @@ bool requiresVirtualGrid(llvm::ArrayRef<int64_t> gridShape,
+          gridShape[1] > deviceGridShape[1];
+ }
+ 
++// libtt: the target grid's whole rows that cover `volume` cores (see
++// getPhysicalGridExtent).
++static llvm::SmallVector<int64_t, 2>
++coveringPhysicalGrid(int64_t volume, llvm::ArrayRef<int64_t> targetGrid) {
++  const int64_t rows = (volume + targetGrid[1] - 1) / targetGrid[1];
++  if (rows > targetGrid[0]) {
++    return {};
++  }
++  return {rows, rows == 1 ? volume : targetGrid[1]};
++}
++
+ llvm::SmallVector<int64_t, 2>
+ getPhysicalGridExtent(llvm::ArrayRef<int64_t> virtualGrid,
+                       llvm::ArrayRef<int64_t> targetGrid) {
+@@ -112,6 +123,14 @@ getPhysicalGridExtent(llvm::ArrayRef<int64_t> virtualGrid,
+ 
+   auto result =
+       mlir::tt::d2m::utils::findLegalPhysicalGridForVolume(volume, targetGrid);
++  if (result.empty()) {
++    // libtt: no rectangle of exactly that many cores: whole rows of the
++    // target grid covering it (createCoreVirtMaps fills them row-major; the
++    // inverse map takes each extra core to a cell another core has, which it
++    // computes again: only for kernels without cross-core exchanges, the
++    // rows of a d2m.chunk_rows count, RowMerge.cpp).
++    result = coveringPhysicalGrid(volume, targetGrid);
++  }
+   TT_assertv(!result.empty(),
+              "Virtual grid volume {} has no valid 2D factorization within "
+              "target grid [{}, {}]",
+@@ -119,4 +138,5 @@ getPhysicalGridExtent(llvm::ArrayRef<int64_t> virtualGrid,
+   return result;
+ }
+ 
++
+ } // namespace ttmlir::d2m::utils::grids
+diff --git a/lib/Dialect/SFPI/IR/SFPIDialect.cpp b/lib/Dialect/SFPI/IR/SFPIDialect.cpp
+--- a/lib/Dialect/SFPI/IR/SFPIDialect.cpp
++++ b/lib/Dialect/SFPI/IR/SFPIDialect.cpp
+@@ -7,7 +7,6 @@
+ #include "mlir/Dialect/Arith/IR/Arith.h"
+ #include "mlir/Dialect/Vector/IR/VectorOps.h"
+ #include "mlir/IR/DialectImplementation.h"
+-#include "mlir/InitAllDialects.h"
+ #include "ttmlir/Dialect/SFPI/IR/SFPIOps.h"
+ #include "ttmlir/Dialect/SFPI/IR/SFPIOpsTypes.h"
+ #include "llvm/ADT/StringRef.h"
+diff --git a/lib/Dialect/TTIR/IR/TTIROps.cpp b/lib/Dialect/TTIR/IR/TTIROps.cpp
+--- a/lib/Dialect/TTIR/IR/TTIROps.cpp
++++ b/lib/Dialect/TTIR/IR/TTIROps.cpp
+@@ -2743,8 +2743,25 @@ mlir::OpFoldResult mlir::tt::ttir::ConcatOp::fold(FoldAdaptor adaptor) {
+                          << outputType.getRank();
+   }
+ 
+-  // Cardinality of the input and output tensors must be the same.
+-  if (inputType.getNumElements() != outputType.getNumElements()) {
++  // Cardinality of the input and output tensors must be the same. libtt: a
++  // tile reinterpretation (libtt.tile_reinterpret, a view of the same tiles)
++  // keeps the number of 32x32 tiles; its last tile row may be padding
++  // ([40, N] as blocks [2, ..., 32, D]).
++  auto tileCount = [](::mlir::RankedTensorType t) {
++    ArrayRef<int64_t> s = t.getShape();
++    int64_t n = 1;
++    for (size_t i = 0; i < s.size(); ++i) {
++      n *= i + 2 < s.size() ? s[i] : (s[i] + 31) / 32;
++    }
++    return n;
++  };
++  if ((*this)->hasAttr("libtt.tile_reinterpret") && inputType.getRank() >= 2 &&
++      outputType.getRank() >= 2) {
++    if (tileCount(inputType) != tileCount(outputType)) {
++      return emitOpError() << "tile reinterpretation of " << tileCount(inputType)
++                           << " tiles as " << tileCount(outputType);
++    }
++  } else if (inputType.getNumElements() != outputType.getNumElements()) {
+     return emitOpError() << "Input tensor number of elements "
+                          << inputType.getNumElements()
+                          << " and output tensor number of elements "
+@@ -2796,6 +2813,12 @@ static mlir::OpFoldResult foldIdentityReshape(mlir::tt::ttir::ReshapeOp op) {
+ static mlir::OpFoldResult foldConsecutiveReshape(mlir::tt::ttir::ReshapeOp op) {
+   if (auto reshapeOperand =
+           op.getInput().getDefiningOp<mlir::tt::ttir::ReshapeOp>()) {
++    // libtt: a tile reinterpretation (which may hold padding rows) folds
++    // only with another.
++    if (op->hasAttr("libtt.tile_reinterpret") !=
++        reshapeOperand->hasAttr("libtt.tile_reinterpret")) {
++      return nullptr;
++    }
+     op.getInputMutable().assign(reshapeOperand.getInput());
+     return op.getResult();
+   }
+@@ -4697,6 +4720,14 @@ void mlir::tt::ttir::TTNNMetalLayoutCastOp::getCanonicalizationPatterns(
+       return failure();
+     }
+ 
++    // The outer types must match (see above): a regridded metal_0 (e.g. a
++    // generic's 4x1 grid result) and the ttnn-derived metal_1 (1x1 grid)
++    // address the same tensor differently, and replacing one with the other
++    // made views of metal_1 apply their remapping to metal_0.
++    if (producerOp.getInput().getType() != op.getResult().getType()) {
++      return failure();
++    }
++
+     rewriter.replaceOp(op, producerOp.getInput());
+     return success();
+   });
+diff --git a/lib/Dialect/TTIR/Transforms/DecomposeComplexReshape.cpp b/lib/Dialect/TTIR/Transforms/DecomposeComplexReshape.cpp
+--- a/lib/Dialect/TTIR/Transforms/DecomposeComplexReshape.cpp
++++ b/lib/Dialect/TTIR/Transforms/DecomposeComplexReshape.cpp
+@@ -179,6 +179,11 @@ public:
+   void runOnOperation() final {
+     llvm::SmallVector<std::pair<ttir::ReshapeOp, DecomposeType>> opsToProcess;
+     getOperation()->walk([&](ttir::ReshapeOp op) {
++      // libtt: a tile reinterpretation keeps every tile in place (a view),
++      // it is no transpose.
++      if (op->hasAttr("libtt.tile_reinterpret")) {
++        return;
++      }
+       auto inputShape =
+           mlir::cast<RankedTensorType>(op.getInput().getType()).getShape();
+       auto outputShape =
+diff --git a/lib/Dialect/TTKernel/IR/TTKernelOps.cpp b/lib/Dialect/TTKernel/IR/TTKernelOps.cpp
+--- a/lib/Dialect/TTKernel/IR/TTKernelOps.cpp
++++ b/lib/Dialect/TTKernel/IR/TTKernelOps.cpp
+@@ -323,8 +323,9 @@ static ::mlir::LogicalResult verifyPackUntilizeDims(Operation *op,
+ static bool isSFPUReduceTypeSupported(ttkernel::ReduceType rt) {
+   return rt == ttkernel::ReduceType::Sum || rt == ttkernel::ReduceType::Max;
+ }
++// tt-metal's sfpu_reduce also takes Float32 (FP32 row reductions in D2M).
+ static bool isSFPUReduceDataFormatSupported(ttcore::DataType dt) {
+-  return dt == ttcore::DataType::Int32;
++  return dt == ttcore::DataType::Int32 || dt == ttcore::DataType::Float32;
+ }
+ 
+ ::mlir::LogicalResult SFPUReduceInitOp::verify() {
+@@ -332,7 +333,7 @@ static bool isSFPUReduceDataFormatSupported(ttcore::DataType dt) {
+     return emitOpError("sfpu_reduce only supports reduce_type Sum or Max");
+   }
+   if (!isSFPUReduceDataFormatSupported(getDataFormat())) {
+-    return emitOpError("sfpu_reduce only supports data_format Int32");
++    return emitOpError("sfpu_reduce only supports data_format Int32 or Float32");
+   }
+   return success();
+ }
+@@ -342,7 +343,7 @@ static bool isSFPUReduceDataFormatSupported(ttcore::DataType dt) {
+     return emitOpError("sfpu_reduce only supports reduce_type Sum or Max");
+   }
+   if (!isSFPUReduceDataFormatSupported(getDataFormat())) {
+-    return emitOpError("sfpu_reduce only supports data_format Int32");
++    return emitOpError("sfpu_reduce only supports data_format Int32 or Float32");
+   }
+   // The sfpu_reduce kernel only performs intra-tile reductions along a single
+   // dim (Row or Col). Scalar reductions must be decomposed into Col + Row by
+diff --git a/lib/Dialect/TTNN/Analysis/LegalTensorLayoutAnalysis.cpp b/lib/Dialect/TTNN/Analysis/LegalTensorLayoutAnalysis.cpp
+--- a/lib/Dialect/TTNN/Analysis/LegalTensorLayoutAnalysis.cpp
++++ b/lib/Dialect/TTNN/Analysis/LegalTensorLayoutAnalysis.cpp
+@@ -36,6 +36,11 @@ static bool tensorShapeCompatibleWithShard(RankedTensorType tensorType,
+     return true;
+   }
+ 
++  // Empty tensors have no nonempty shard grid. Metal's shard validation
++  // divides by the shard extent, so reject these before querying the model.
++  if (tensorType.getNumElements() == 0) {
++    return false;
++  }
+   llvm::ArrayRef<int64_t> tensorShape = tensorType.getShape();
+ 
+   if (!op_model::isLayoutLegalForTensorShape(tensorShape, layout, maxGrid)) {
+diff --git a/lib/Dialect/TTNN/Interfaces/TTNNOpModelInterface.cpp b/lib/Dialect/TTNN/Interfaces/TTNNOpModelInterface.cpp
+--- a/lib/Dialect/TTNN/Interfaces/TTNNOpModelInterface.cpp
++++ b/lib/Dialect/TTNN/Interfaces/TTNNOpModelInterface.cpp
+@@ -5814,7 +5814,18 @@ llvm::Expected<op_model::OpConstraints> D2MSubgraphOp::getOpConstraints(
+   ValueToLayoutMap valueToLayout =
+       buildValueToLayoutMap(inputs, block, opConfig);
+ 
+-  op_model::OpConstraints ret(0, 0, 0, 0, {opConfig.outputLayout});
++  SmallVector<TTNNLayoutAttr> outputLayouts;
++  for (auto [i, result] : llvm::enumerate(getResults())) {
++    auto type = cast<RankedTensorType>(result.getType());
++    outputLayouts.push_back(
++        (i == 0 || !opConfig.outputLayout)
++            ? opConfig.outputLayout
++            : TTNNLayoutAttr::Builder(opConfig.outputLayout, type.getShape())
++                  .setElementType(type.getElementType())
++                  .setLayout(opConfig.outputLayout.getLayout())
++                  .build());
++  }
++  op_model::OpConstraints ret(0, 0, 0, 0, outputLayouts);
+ 
+   for (mlir::Operation &op : block.getOperations()) {
+     auto backend = mlir::dyn_cast<OpModel>(&op);
+diff --git a/lib/Dialect/TTNN/Pipelines/TTNNPipelines.cpp b/lib/Dialect/TTNN/Pipelines/TTNNPipelines.cpp
+--- a/lib/Dialect/TTNN/Pipelines/TTNNPipelines.cpp
++++ b/lib/Dialect/TTNN/Pipelines/TTNNPipelines.cpp
+@@ -10,12 +10,15 @@
+ #include "ttmlir/Conversion/TTNNToEmitC/TTNNToEmitC.h"
+ #include "ttmlir/Conversion/TTNNToEmitPy/TTNNToEmitPy.h"
+ #include "ttmlir/Conversion/TTNNToTTIR/TTNNToTTIR.h"
++#include "ttmlir/D2MFusion.h"
+ #include "ttmlir/Dialect/D2M/Pipelines/D2MPipelines.h"
++#include "ttmlir/Dialect/TTKernel/Transforms/Passes.h"
+ #include "ttmlir/Dialect/TTCore/IR/TTCoreOps.h"
+ #include "ttmlir/Dialect/TTCore/Transforms/Passes.h"
+ #include "ttmlir/Dialect/TTCore/Utils/PopulateArgumentTypes.h"
+ #include "ttmlir/Dialect/TTIR/Pipelines/TTIRPipelines.h"
+ #include "ttmlir/Dialect/TTIR/Transforms/Passes.h"
++#include "ttmlir/Dialect/TTNN/IR/TTNNOps.h"
+ #include "ttmlir/Dialect/TTNN/Transforms/DevicePassesWrapper.h"
+ #include "ttmlir/Dialect/TTNN/Transforms/Passes.h"
+ #include "ttmlir/Transforms/Passes.h"
+@@ -35,6 +38,63 @@ std::unique_ptr<Pass> createTTIRPhysicalLayoutsPass();
+ } // namespace mlir::tt::ttir
+ 
+ namespace mlir::tt::ttnn {
++namespace {
++// libtt: the D2M stage (subgraph lowering, collapse, cleanup) as a dynamic
++// pipeline that runs only on modules with D2M subgraphs: building and
++// initializing its passes costs ~6 ms per compile, and most programs have
++// none. Then no op only D2M runs may be left.
++class RunD2MStageIfSubgraphs
++    : public PassWrapper<RunD2MStageIfSubgraphs, OperationPass<ModuleOp>> {
++public:
++  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(RunD2MStageIfSubgraphs)
++
++  explicit RunD2MStageIfSubgraphs(bool elementwiseFusion)
++      : elementwiseFusion(elementwiseFusion) {}
++  RunD2MStageIfSubgraphs(const RunD2MStageIfSubgraphs &other)
++      : PassWrapper(other), elementwiseFusion(other.elementwiseFusion) {}
++
++  StringRef getArgument() const final {
++    return "ttnn-run-d2m-stage-if-subgraphs";
++  }
++  StringRef getName() const final { return "TTNNRunD2MStageIfSubgraphs"; }
++
++  void getDependentDialects(DialectRegistry &registry) const override {
++    buildStage().getDependentDialects(registry);
++  }
++
++  void runOnOperation() final {
++    bool any = false;
++    getOperation().walk([&](D2MSubgraphOp) {
++      any = true;
++      return WalkResult::interrupt();
++    });
++    if (any) {
++      OpPassManager stage = buildStage();
++      if (failed(runPipeline(stage, getOperation()))) {
++        signalPassFailure();
++        return;
++      }
++    }
++    if (failed(d2m_fusion::checkD2MOnlyOpsOutlined(getOperation()))) {
++      signalPassFailure();
++    }
++  }
++
++private:
++  OpPassManager buildStage() const {
++    OpPassManager pm(ModuleOp::getOperationName());
++    TTNNPipelineD2MPassOptions d2mOptions;
++    d2mOptions.enableElementwiseFusion = elementwiseFusion;
++    createTTNNPipelineD2MPass(pm, d2mOptions);
++    pm.addPass(createTTNNCollaspeD2M());
++    pm.addPass(createCanonicalizerPass());
++    return pm;
++  }
++
++  bool elementwiseFusion;
++};
++} // namespace
++
+ //===----------------------------------------------------------------------===//
+ // Helper functions which combine multiple passes into logical groupings.
+ //===----------------------------------------------------------------------===//
+@@ -526,8 +586,12 @@ void createTTIRToTTNNCommonPipeline(
+                "enabled. Automatically enabling Optimizer as a dependency.\n";
+       }
+       options.optimizerPassEnabled = true;
+-      devicePm.addPass(tt::ttnn::createTTNNCreateD2MSubgraphs());
+     }
++    // libtt: gated RMS norms run only in D2M (D2M lowers the default TTNN
++    // layouts as well as optimized ones): the subgraph passes always run,
++    // with D2M fusion off for those alone.
++    devicePm.addPass(tt::ttnn::createTTNNCreateD2MSubgraphs(
++        {/*gatedNormsOnly=*/!options.enableCreateD2MSubgraphs}));
+ 
+     // Const-eval pass which should pick up any const-evalable ops created in
+     // TTNN workarounds, weight dtype conversion, or any TTNN pass after the
+@@ -549,13 +613,10 @@ void createTTIRToTTNNCommonPipeline(
+     // and the pass falls back to TILE_WIDTH for c_in_block.
+     devicePm.addPass(mlir::tt::ttnn::createTTNNPrepareConv3dWeights());
+ 
+-    if (options.enableCreateD2MSubgraphs) {
+-      TTNNPipelineD2MPassOptions d2mOptions;
+-      d2mOptions.enableElementwiseFusion = options.enableD2MElementwiseFusion;
+-      createTTNNPipelineD2MPass(devicePm, d2mOptions);
+-      devicePm.addPass(createTTNNCollaspeD2M());
+-      devicePm.addPass(createCanonicalizerPass());
+-    }
++    // (A gated norm's ops fuse into one generic: fusion on.)
++    devicePm.addPass(std::make_unique<RunD2MStageIfSubgraphs>(
++        options.enableD2MElementwiseFusion ||
++        !options.enableCreateD2MSubgraphs));
+ 
+     // We need to re-run const-eval to pick up const prepare conv2d weight ops
+     // split during the analysis passes.
+@@ -797,10 +858,18 @@ void createTTNNPipelineD2MPass(OpPassManager &pm,
+   ttmetal::D2MPipelineOptions ttmetalOptions;
+   ttmetalOptions.ttnnMode = true;
+   ttmetalOptions.enableElementwiseFusion = options.enableElementwiseFusion;
++  // libtt: also fuse elementwise producers into reductions.
++  ttmetalOptions.enableEltwiseReductionFusion = true;
+   ttmetal::createD2MFrontendPipeline(pm, ttmetalOptions);
+   ttmetal::createD2MBackendPipeline(pm, ttmetalOptions);
+-  ttmetal::createD2MToTTKernelPipeline(pm, ttmetalOptions);
++  // libtt: D2MToTTNN before the EmitC conversion (as the TTNN backend
++  // pipeline orders them): it reads the kernels' TTKernel ops.
++  ttmetal::createD2MToTTKernelPreEmitCPipeline(pm, ttmetalOptions);
+   ttmetal::createD2MToTTNNPipeline(pm, ttmetalOptions);
++  OpPassManager &kernelPm = pm.nest<func::FuncOp>();
++  kernelPm.addPass(ttkernel::createTTKernelHoistInits());
++  kernelPm.addPass(ttkernel::createTTKernelDedupInits());
++  ttmetal::createD2MEmitCPipeline(pm, ttmetalOptions);
+ }
+ 
+ //===----------------------------------------------------------------------===//
+diff --git a/lib/Dialect/TTNN/Transforms/TTNNCollaspeD2M.cpp b/lib/Dialect/TTNN/Transforms/TTNNCollaspeD2M.cpp
+--- a/lib/Dialect/TTNN/Transforms/TTNNCollaspeD2M.cpp
++++ b/lib/Dialect/TTNN/Transforms/TTNNCollaspeD2M.cpp
+@@ -2,6 +2,7 @@
+ //
+ // SPDX-License-Identifier: Apache-2.0
+ 
++#include "llvm/ADT/SetVector.h"
+ #include "ttmlir/Dialect/TTNN/IR/TTNNOps.h"
+ #include "ttmlir/Dialect/TTNN/Transforms/Passes.h"
+ 
+@@ -25,7 +26,8 @@ public:
+ 
+   void runOnOperation() final {
+     ModuleOp moduleOp = getOperation();
+-    SmallVector<func::FuncOp> funcsToDelete;
++    // libtt: deduplicated subgraphs have several dispatches per function.
++    llvm::SetVector<func::FuncOp> funcsToDelete;
+ 
+     moduleOp.walk([&](D2MSubgraphOp dispatchOp) {
+       func::FuncOp mainFunc = dispatchOp.getD2MMainFunc();
+@@ -33,7 +35,7 @@ public:
+         signalPassFailure();
+         return;
+       }
+-      funcsToDelete.push_back(mainFunc);
++      funcsToDelete.insert(mainFunc);
+     });
+ 
+     for (func::FuncOp func : funcsToDelete) {
+diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp
+--- a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp
++++ b/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp
+@@ -3,6 +3,7 @@
+ // SPDX-License-Identifier: Apache-2.0
+ 
+ #include "ttmlir/Conversion/TTNNToTTIR/TTNNToTTIR.h"
++#include "ttmlir/D2MFusion.h"
+ #include "ttmlir/Dialect/TTCore/IR/TTCoreOpsTypes.h"
+ #include "ttmlir/Dialect/TTCore/IR/Utils.h"
+ #include "ttmlir/Dialect/TTNN/IR/TTNNOps.h"
+@@ -237,8 +238,14 @@ public:
+   void runOnOperation() final {
+     ModuleOp moduleOp = getOperation();
+ 
+-    ElementwiseFusionAnalysis analysis(moduleOp);
+-    auto fusionGroups = analysis.getFusionGroups();
++    // libtt: gated RMS norms (no TTNN kernel) each alone, then (unless
++    // gated-norms-only) the elementwise chains.
++    llvm::SmallVector<llvm::SmallVector<Operation *>> fusionGroups =
++        d2m_fusion::gatedNormGroups(moduleOp);
++    if (!gatedNormsOnly) {
++      ElementwiseFusionAnalysis analysis(moduleOp);
++      llvm::append_range(fusionGroups, analysis.getFusionGroups());
++    }
+     if (fusionGroups.empty()) {
+       return;
+     }
+diff --git a/lib/Dialect/TTNN/Transforms/TTNNTraceHoistTransform.cpp b/lib/Dialect/TTNN/Transforms/TTNNTraceHoistTransform.cpp
+--- a/lib/Dialect/TTNN/Transforms/TTNNTraceHoistTransform.cpp
++++ b/lib/Dialect/TTNN/Transforms/TTNNTraceHoistTransform.cpp
+@@ -49,6 +49,35 @@ public:
+ 
+   void runOnOperation() final {
+     mlir::ModuleOp moduleOp = this->getOperation();
++    // Keep a generic's output allocation next to its first use. If preparation
++    // splits an empty from its writer into separate traces, the later trace
++    // copies that empty into an input slot and mutates the copy; callers still
++    // see the uninitialized original allocation.
++    llvm::SmallVector<ttnn::EmptyOp> genericOutputs;
++    moduleOp.walk([&](ttnn::EmptyOp empty) {
++      if (llvm::any_of(empty->getUsers(), [](Operation *user) {
++            return isa<ttnn::GenericOp>(user);
++          })) {
++        genericOutputs.push_back(empty);
++      }
++    });
++    for (auto empty : genericOutputs) {
++      Block *block = empty->getBlock();
++      Operation *firstUser = nullptr;
++      for (Operation *user : empty->getUsers()) {
++        Operation *ancestor = block->findAncestorOpInBlock(*user);
++        if (!ancestor) {
++          firstUser = nullptr;
++          break;
++        }
++        if (!firstUser || ancestor->isBeforeInBlock(firstUser)) {
++          firstUser = ancestor;
++        }
++      }
++      if (firstUser) {
++        empty->moveBefore(firstUser);
++      }
++    }
+     // Entry functions first. The programs of control flow that stays outside
+     // their traces are hoisted in turn, once their callers are done.
+     llvm::SmallVector<func::FuncOp> worklist;
+@@ -75,6 +104,16 @@ private:
+   // transfers and preparation run eagerly between traces, and the device
+   // programs of eager control flow are partitioned by the same rule.
+   bool shouldHoistOp(Operation *op) {
++    // A generic writes its result into an empty it is given: that empty is
++    // the generic's result allocation and is traced like any op's result,
++    // whatever else then reads it.
++    if (auto empty = ::mlir::dyn_cast<ttnn::EmptyOp>(op)) {
++      return llvm::any_of(empty->getUsers(),
++                          [](Operation *user) {
++                            return ::mlir::isa<ttnn::GenericOp>(user);
++                          }) &&
++             isOnDeviceType(empty.getResult().getType());
++    }
+     if (::mlir::isa<func::ReturnOp, func::CallOp, ttcore::CaseOp,
+                     ttcore::WhileLoopOp, ttnn::WhileOp, ttcore::LoadCachedOp,
+                     ttnn::GetDeviceOp, ttnn::AdamWOp, ttnn::DeallocateOp,
+@@ -1289,7 +1328,7 @@ private:
+         if (isCapturable(&op)) {
+           firstHoistable = &op;
+         }
+-      } else if (isIndependentOp(&op)) {
++      } else if (isIndependentOp(&op) && !isCapturable(&op)) {
+         independentOps.push_back(&op);
+       }
+     }
+diff --git a/lib/Dialect/TTNN/Utils/TransformUtils.cpp b/lib/Dialect/TTNN/Utils/TransformUtils.cpp
+--- a/lib/Dialect/TTNN/Utils/TransformUtils.cpp
++++ b/lib/Dialect/TTNN/Utils/TransformUtils.cpp
+@@ -39,6 +39,15 @@ GetDeviceOp getOrInsertDevice(RewriterBase &rewriter, Operation *op) {
+   Block *block = op->getBlock();
+   for (auto &op : block->getOperations()) {
+     if (auto deviceOp = dyn_cast<ttnn::GetDeviceOp>(op)) {
++      // Inlining a D2M subgraph can leave this handle after earlier layout
++      // conversions. Keep it at the block entry so every caller is dominated.
++      if (rewriter.getInsertionBlock() == block &&
++          rewriter.getInsertionPoint() == deviceOp->getIterator()) {
++        rewriter.setInsertionPointAfter(deviceOp);
++      }
++      if (&block->front() != deviceOp.getOperation()) {
++        rewriter.moveOpBefore(deviceOp, &block->front());
++      }
+       return deviceOp;
+     }
+   }
+diff --git a/lib/Target/TTKernel/TTKernelToCpp.cpp b/lib/Target/TTKernel/TTKernelToCpp.cpp
+--- a/lib/Target/TTKernel/TTKernelToCpp.cpp
++++ b/lib/Target/TTKernel/TTKernelToCpp.cpp
+@@ -3,6 +3,7 @@
+ // SPDX-License-Identifier: Apache-2.0
+ 
+ #include "ttmlir/Target/TTKernel/TTKernelToCpp.h"
++#include "ttmlir/D2MFusion.h"
+ 
+ #include "ttmlir/Dialect/TTKernel/IR/TTKernelOpsTypes.h"
+ 
+@@ -184,6 +185,11 @@ public:
+         }
+       }
+ 
++      // libtt: fused SFPU chains call libtt's SFPU helpers.
++      if (verbatimOp->hasAttr("libtt.sfpu_helpers") &&
++          emittedLlks.insert(d2m_fusion::sfpuChainHelpers()).second) {
++        llksToEmit.push_back(d2m_fusion::sfpuChainHelpers());
++      }
+       if (value.starts_with("experimental::invoke_sfpi")) {
+         emitLlk(experimental_invoke_sfpi_llks_generated,
+                 experimental_invoke_sfpi_llks_generated_len);
