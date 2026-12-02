@@ -10,10 +10,12 @@
 
 #include "ttmlir/D2MFusion.h"
 
+#include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Linalg/Transforms/Transforms.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/AffineMap.h"
 #include "mlir/IR/Builders.h"
@@ -146,7 +148,7 @@ void annotateRowMergeCandidates(ModuleOp module) {
     if (ttcore::DeviceAttr device = ttcore::lookupDevice(func)) {
       grid = device.getWorkerGrid().getShape();
     }
-    auto [spread, virtualRows] =
+    auto [spread, virtualRows, across] =
         rowMergeLayout(rows, cols, transcendental, grid);
     // Members feeding a reduction (directly or through other members, also
     // through views) must stay on whole rows.
@@ -194,6 +196,8 @@ void annotateRowMergeCandidates(ModuleOp module) {
         g->setAttr("d2m.unsplit_dims", b.getI64ArrayAttr({1}));
       } else {
         g->setAttr("d2m.row_merge_member", b.getUnitAttr());
+        // Its columns on `across` cores of each row.
+        g->setAttr("d2m.spread_cols", b.getI64IntegerAttr(across));
       }
     }
   });
@@ -600,6 +604,47 @@ void mergeRowGroups(ModuleOp module) {
       }
     }
 
+    // The region's linalg ops get blocking maps of their results over the
+    // merged dims (rows, columns), as GenericFusion's fused ops do: reblocking
+    // the merged generic (BlockFactorAnalysis streams its rows) retypes their
+    // buffers with its blocks. (Per-row values are [rows, 1].)
+    {
+      auto outShape =
+          mlir::cast<RankedTensorType>(outputs.front().getType()).getShape();
+      const int64_t s0 = outShape[outShape.size() - 2],
+                    s1 = outShape[outShape.size() - 1];
+      SmallVector<std::pair<linalg::GenericOp, AffineMap>> blockingMaps;
+      bool all = true;
+      for (auto op : block.getOps<linalg::GenericOp>()) {
+        if (op.getNumDpsInits() != 1) {
+          all = false;
+          break;
+        }
+        ArrayRef<int64_t> shape =
+            mlir::cast<ShapedType>(op.getDpsInits().front().getType())
+                .getShape();
+        AffineExpr zero = getAffineConstantExpr(0, ctx);
+        AffineExpr e0 = shape.size() != 2 ? AffineExpr()
+                        : shape[0] == s0  ? getAffineDimExpr(0, ctx)
+                        : shape[0] == 1   ? zero
+                                          : AffineExpr();
+        AffineExpr e1 = shape.size() != 2 ? AffineExpr()
+                        : shape[1] == s1  ? getAffineDimExpr(1, ctx)
+                        : shape[1] == 1   ? zero
+                                          : AffineExpr();
+        if (!e0 || !e1) {
+          all = false;
+          break;
+        }
+        blockingMaps.push_back({op, AffineMap::get(2, 0, {e0, e1}, ctx)});
+      }
+      if (all) {
+        for (auto [op, map] : blockingMaps) {
+          op->setAttr("d2m.blocking_map", AffineMapAttr::get(map));
+        }
+      }
+    }
+
     for (auto [k, gr] : llvm::enumerate(escaping)) {
       gr.first->getResult(gr.second).replaceUsesWithIf(
           merged->getResult(k),
@@ -623,6 +668,109 @@ void mergeRowGroups(ModuleOp module) {
   }
 }
 
+void hoistRowInvariantLoads(func::FuncOp func) {
+  func.walk([](GenericOp generic) {
+    // The blocking loops (rows, then columns) of a generic streaming its rows
+    // (BlockFactorAnalysis): one column block.
+    SmallVector<int64_t> factors = generic.getBlockFactorsValue();
+    if (generic.getNumRegions() != 1 || factors.size() != 2 ||
+        factors[0] < 2 || factors[1] != 1 || generic.getRegion(0).empty()) {
+      return;
+    }
+    affine::AffineForOp rows, cols;
+    for (Operation &op : generic.getRegion(0).front()) {
+      if (auto loop = dyn_cast<affine::AffineForOp>(op)) {
+        if (auto l = loop->getAttrOfType<IntegerAttr>("d2m.blocking_loop");
+            l && l.getInt() == 0) {
+          rows = loop;
+        }
+      }
+    }
+    if (!rows) {
+      return;
+    }
+    for (Operation &op : rows.getBody()->without_terminator()) {
+      if (auto loop = dyn_cast<affine::AffineForOp>(op)) {
+        cols = loop;
+      }
+    }
+    if (!cols) {
+      return;
+    }
+    Block *body = cols.getBody();
+    OpBuilder b(rows);
+    // The column block index outside the loops (its loop runs once).
+    Value colIndex;
+    auto invariant = [&](Value v) -> std::optional<Value> {
+      if (!rows->isAncestor(v.getParentBlock()->getParentOp()) &&
+          v.getParentBlock() != rows.getBody() && v.getParentBlock() != body) {
+        return v;
+      }
+      if (matchPattern(v, m_Constant())) {
+        return b.clone(*v.getDefiningOp())->getResult(0);
+      }
+      auto add = v.getDefiningOp<arith::AddIOp>();
+      auto offset = add ? add.getRhs().getDefiningOp<BlockOffsetOp>()
+                        : BlockOffsetOp();
+      if (add && offset && offset.getDim() == 1 &&
+          add.getLhs() == cols.getInductionVar()) {
+        if (!colIndex) {
+          colIndex = b.create<BlockOffsetOp>(add.getLoc(), int64_t{1});
+        }
+        return colIndex;
+      }
+      return std::nullopt;
+    };
+    // Loads of row-invariant blocks (a broadcast operand), and pure linalg
+    // ops of hoisted buffers only (its typecast), with their buffers: before
+    // the loops.
+    llvm::SmallPtrSet<Value, 8> hoisted;
+    SmallVector<Operation *> moves;
+    for (Operation &op : body->without_terminator()) {
+      if (auto load = dyn_cast<RemoteLoadOp>(op)) {
+        auto alloc = load.getLocalBuffer().getDefiningOp<memref::AllocOp>();
+        if (!alloc || alloc->getBlock() != body ||
+            load.getMcastStartIndex().size() || load.getResults().size()) {
+          continue;
+        }
+        SmallVector<Value> indices;
+        bool ok = true;
+        for (Value v : load.getIndices()) {
+          std::optional<Value> h = invariant(v);
+          ok &= h.has_value();
+          if (h) {
+            indices.push_back(*h);
+          }
+        }
+        if (!ok) {
+          continue;
+        }
+        load.getIndicesMutable().assign(indices);
+        moves.append({alloc, load});
+        hoisted.insert(alloc);
+      } else if (auto linalgOp = dyn_cast<linalg::GenericOp>(op)) {
+        if (linalgOp.getNumDpsInits() != 1) {
+          continue;
+        }
+        auto out =
+            linalgOp.getDpsInits().front().getDefiningOp<memref::AllocOp>();
+        bool ok = out && out->getBlock() == body;
+        for (Value in : linalgOp.getDpsInputs()) {
+          ok &= hoisted.contains(in);
+        }
+        if (!ok) {
+          continue;
+        }
+        moves.append({out, linalgOp});
+        hoisted.insert(out);
+      }
+    }
+    for (Operation *op : moves) {
+      op->moveBefore(rows);
+    }
+  });
+}
+
 RowLayout rowMergeLayout(int64_t rows, int64_t cols, bool transcendental,
                          ArrayRef<int64_t> grid) {
   // Fewer than four tile rows, or a transcendental epilogue (measured:
@@ -635,35 +783,43 @@ RowLayout rowMergeLayout(int64_t rows, int64_t cols, bool transcendental,
   bool spread = cols > 1 && (rows < 4 || transcendental);
   // More tile rows than the grid has (a prefill gated norm's 96): a
   // virtual grid of R rows of cores, R dividing them, each core its rows'
-  // blocks; R times the spread's columns at most the cores (whole rows of
-  // the grid cover them, the extra cores recompute some blocks:
-  // getPhysicalGridExtent). Spread only if that is more cores than whole
-  // rows (it recomputes each row's reductions on every core of its row).
-  // 3072x128: 8x4 cores of 12 rows 73.7 us.
-  int64_t virtualRows = 0;
-  if (grid.size() == 2 && rows > grid[0]) {
-    auto largestDivisor = [&](int64_t most) {
-      for (int64_t r = std::min(rows, most); r > 1; --r) {
-        if (rows % r == 0) {
-          return r;
-        }
-      }
-      return int64_t{1};
-    };
-    int64_t across = 1;
-    for (int64_t c = std::min(cols, grid[1]); spread && c > 1; --c) {
-      if (cols % c == 0) {
-        across = c;
-        break;
+  // blocks; R times the cores each row spreads over at most the cores
+  // (whole rows of the grid cover them, the extra cores recompute some
+  // blocks: getPhysicalGridExtent).
+  if (grid.size() != 2 || rows <= grid[0]) {
+    return {spread, 0, spread ? cols : 1};
+  }
+  const int64_t cores = grid[0] * grid[1];
+  auto largestDivisor = [&](int64_t most) {
+    for (int64_t r = std::min(rows, most); r > 1; --r) {
+      if (rows % r == 0) {
+        return r;
       }
     }
-    const int64_t cores = grid[0] * grid[1];
-    const int64_t whole = largestDivisor(cores);
-    const int64_t spreadRows = largestDivisor(cores / across);
-    spread = spread && spreadRows * across > whole;
-    virtualRows = spread ? spreadRows : whole;
+    return int64_t{1};
+  };
+  // Cores per row: of the column counts dividing the columns, the one with
+  // the least estimated time: a core's first row costs its reduction plus its
+  // n output tiles of the row, each further row (streamed, BlockFactorAnalysis)
+  // less, its DMAs overlapping the previous row (us, fitted on Qwen3.8's gated
+  // norm, 12 heads of 128, T = 64 .. 4096: 4.4 + 3.7 n, then 0.6 + 3.4 n per
+  // row). Every core of a row reads the row for its reduction.
+  int64_t best = 1;
+  double bestCost = 0;
+  for (int64_t across = 1; across <= std::min(cols, grid[1]); ++across) {
+    if (cols % across != 0 || (across > 1 && !spread)) {
+      continue;
+    }
+    const int64_t rowsPerCore = rows / largestDivisor(cores / across);
+    const double n = static_cast<double>(cols / across);
+    const double cost = 4.4 + 3.7 * n + (rowsPerCore - 1) * (0.6 + 3.4 * n);
+    // (Ties to fewer cores per row: less traffic, fewer reductions.)
+    if (across == 1 || cost < bestCost - 0.5) {
+      best = across;
+      bestCost = cost;
+    }
   }
-  return {spread, virtualRows};
+  return {best > 1, largestDivisor(cores / best), best};
 }
 
 } // namespace mlir::tt::d2m_fusion

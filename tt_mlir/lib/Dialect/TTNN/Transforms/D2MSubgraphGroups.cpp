@@ -51,12 +51,14 @@ bool gatedNormInD2M(RankedTensorType input, int64_t group,
     return rank == 2 && input.getDimSize(0) <= 8192;
   }
   // Heads [T, H * D] (blocks of a head and a tile row: tile
-  // reinterpretations), T one tile row or whole tile rows (decode and
-  // prefill, up to 8192 heads times rows), the gate whole rows [T, N] read
-  // from tile-aligned column gate_offset.
+  // reinterpretations), T one tile row or tile rows, the last one's padding
+  // rows computed too (decode and prefill; a core streams its rows, up to
+  // 65536 heads times rows), the gate whole rows [T, N] read from
+  // tile-aligned column gate_offset.
   const int64_t T = input.getDimSize(0);
+  const int64_t paddedT = (T + 31) / 32 * 32;
   return rank == 2 && gate.getRank() == 2 && gate.getDimSize(0) == T &&
-         (T <= 32 || (T % 32 == 0 && T * (width / group) <= 8192)) &&
+         (T <= 32 || paddedT * (width / group) <= 65536) &&
          gateOffset % 32 == 0 && gateOffset + width <= gate.getDimSize(1);
 }
 

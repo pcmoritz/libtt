@@ -76,8 +76,10 @@ def gdn_output(core, qkvz, w):
     return gated_norm(x, z, w).reshape(tokens, HEADS * DIM)
 
 
-# Decode, a speculative verify window, and 64- and 256-token prefill chunks.
-@pytest.mark.parametrize("tokens", [1, 4, 16, 64, 256])
+# Decode, a speculative verify window, a decode batch of 40 (its last tile row
+# part padding), and 64- to 4096-token prefill chunks (from 320 tokens, a core
+# streams several rows).
+@pytest.mark.parametrize("tokens", [1, 4, 16, 40, 64, 256, 320, 1024, 4096])
 def test_rms_norm_gated_decode_layer(tokens, tmp_path):
     run = jax.jit(
         gdn_output, compiler_options={"optimization_level": "O0", "export_path": str(tmp_path)}

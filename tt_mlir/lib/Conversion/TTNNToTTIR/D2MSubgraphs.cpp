@@ -80,14 +80,15 @@ public:
     Value x = adaptor.getInput();
     Value z = adaptor.getGate();
     // Heads [T, H * D] (D the weight's width), the gate from column
-    // gate_offset of [T, N]: the norm of blocks [B, H, R, D] (B = T / 32 tile
-    // rows of R = 32 rows, or one of T rows), the same tiles in the same
-    // order as [T, H * D] (tile (b, h * D / 32 + x) is block (b, h)'s x-th):
-    // tile reinterpretations, no head moves.
+    // gate_offset of [T, N]: the norm of blocks [B, H, R, D] (B = ceil(T / 32)
+    // tile rows of R = 32 rows, the last one's padding rows computed too, or
+    // one of T rows), the same tiles in the same order as [T, H * D] (tile
+    // (b, h * D / 32 + x) is block (b, h)'s x-th): tile reinterpretations,
+    // no head moves.
     SmallVector<int64_t> shape(inT.getShape());
     if (group != width) {
       const int64_t T = inT.getDimSize(0);
-      const int64_t B = T <= 32 ? 1 : T / 32, R = T <= 32 ? T : 32;
+      const int64_t B = T <= 32 ? 1 : (T + 31) / 32, R = T <= 32 ? T : 32;
       auto zt = mlir::cast<RankedTensorType>(z.getType());
       if (zt.getShape().back() != width) {
         const auto offset = static_cast<int32_t>(op.getGateOffset());

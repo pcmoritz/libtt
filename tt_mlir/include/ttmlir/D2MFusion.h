@@ -67,9 +67,16 @@ void mergeRowGroups(ModuleOp module);
 struct RowLayout {
   bool spread;
   int64_t virtualRows;
+  // Cores each row's columns spread over (1: whole rows).
+  int64_t across;
 };
 RowLayout rowMergeLayout(int64_t rows, int64_t cols, bool transcendental,
                          ArrayRef<int64_t> grid);
+// D2MReblockGenerics, after reblocking: in a generic streaming its rows (one
+// column block), the loads of row-invariant blocks (a broadcast operand) and
+// the pure linalg ops of only those (its typecast) move before the blocking
+// loops: loaded once, not per row.
+void hoistRowInvariantLoads(func::FuncOp func);
 
 //===----------------------------------------------------------------------===//
 // ConvertD2MToTTKernel (lib/Conversion/D2MToTTKernel/SFPUChains.cpp)

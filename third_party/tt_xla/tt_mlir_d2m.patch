@@ -910,7 +910,7 @@ diff --git a/lib/Dialect/D2M/Analysis/BlockFactorAnalysis.cpp b/lib/Dialect/D2M/
  #include "ttmlir/Dialect/TTCore/IR/Utils.h"
  #include "ttmlir/Utils.h"
  
-@@ -640,6 +641,18 @@ static SmallVector<int64_t> chooseReblockedFactors(
+@@ -640,6 +641,41 @@ static SmallVector<int64_t> chooseReblockedFactors(
      BlockFactorAnalysis::BufferSizePolicy policy,
      ttcore::MemorySpaceAttr l1Attr, uint32_t numBuffers) {
    const SmallVector<int64_t> shardFactors = getShardBlockFactors(genericOp);
@@ -924,7 +924,30 @@ diff --git a/lib/Dialect/D2M/Analysis/BlockFactorAnalysis.cpp b/lib/Dialect/D2M/
 +  genericOp->walk(
 +      [&](Operation *op) { tileReduce |= d2m::detail::isTileReductionOp(op); });
 +  if (tileReduce) {
-+    return genericOp.getBlockFactorsValue();
++    SmallVector<int64_t> factors = genericOp.getBlockFactorsValue();
++    // libtt: a merged row group's rows one block each (RowMerge.cpp), so the
++    // DMAs of the next row overlap the current one's compute.
++    // (Merged: parallel iterators only, the reduction inside.)
++    const bool merged = llvm::all_of(iteratorTypes, [](auto t) {
++      return t == ttcore::IteratorType::Parallel;
++    });
++    // (Every buffer of its region retypes with the blocks: an operand's,
++    // or one with a blocking map, RowMerge.cpp.)
++    bool retypable = true;
++    genericOp->walk([&](memref::AllocOp alloc) {
++      retypable &= GenericOp::findAssocOperand(alloc) ||
++                   alloc->hasAttr("d2m.blocking_map") ||
++                   alloc->hasAttr("d2m.scratch_buffer");
++    });
++    // Streamed when a core has 2 rows or more (Qwen3.8's gated norm, 12 heads
++    // of 128, the broadcast weight loaded once (hoistRowInvariantLoads): T =
++    // 320 30.3 -> 26.1 us, 2048 137.6 -> 108.5, 4096 runs at all (L1: a
++    // block per buffer)).
++    if (merged && retypable && !factors.empty() &&
++        shardFactors.size() == factors.size() && shardFactors[0] >= 2) {
++      factors[0] *= shardFactors[0];
++    }
++    return factors;
 +  }
    switch (policy) {
    case BlockFactorAnalysis::BufferSizePolicy::Max:
@@ -961,7 +984,7 @@ diff --git a/lib/Dialect/D2M/Analysis/GridAnalysis.cpp b/lib/Dialect/D2M/Analysi
      perOperandTargetGrids.push_back(opTarget);
    }
  
-@@ -461,6 +483,15 @@ GenericGridAnalysisResult GridAnalysis::analyzeGenericOp(
+@@ -461,6 +483,22 @@ GenericGridAnalysisResult GridAnalysis::analyzeGenericOp(
      physicalShapes.push_back(physShape);
      auto optimalGrid =
          utils::computeOptimalGrid(operandType, physShape, targetGrid);
@@ -971,7 +994,14 @@ diff --git a/lib/Dialect/D2M/Analysis/GridAnalysis.cpp b/lib/Dialect/D2M/Analysi
 +    auto chunkCount = genericOp->getAttrOfType<IntegerAttr>("d2m.chunk_rows");
 +    if (chunkCount && physShape.size() == 2) {
 +      const int64_t k = chunkCount.getInt();
-+      const int64_t columns = optimalGrid.size() == 2 ? optimalGrid[1] : 1;
++      int64_t columns = optimalGrid.size() == 2 ? optimalGrid[1] : 1;
++      // A spread member's columns on d2m.spread_cols cores of each row.
++      if (auto across =
++              genericOp->getAttrOfType<IntegerAttr>("d2m.spread_cols")) {
++        if (columns > 1 && physShape[1] % across.getInt() == 0) {
++          columns = across.getInt();
++        }
++      }
 +      optimalGrid = {physShape[0] % k == 0 ? k : 1, columns};
 +    }
      optimalOperandGrids.push_back(optimalGrid);
@@ -1850,6 +1880,26 @@ diff --git a/lib/Dialect/D2M/Transforms/LowerScratchAllocate.cpp b/lib/Dialect/D
      Value scratchMemRef = scratchInit.getScratch();
      auto scratchMemRefType = mlir::cast<MemRefType>(scratchMemRef.getType());
  
+diff --git a/lib/Dialect/D2M/Transforms/ReblockGenerics.cpp b/lib/Dialect/D2M/Transforms/ReblockGenerics.cpp
+--- a/lib/Dialect/D2M/Transforms/ReblockGenerics.cpp
++++ b/lib/Dialect/D2M/Transforms/ReblockGenerics.cpp
+@@ -3,6 +3,7 @@
+ // SPDX-License-Identifier: Apache-2.0
+ 
+ #include "ttmlir/Asserts.h"
++#include "ttmlir/D2MFusion.h"
+ #include "ttmlir/Dialect/D2M/Analysis/BlockFactorAnalysis.h"
+ #include "ttmlir/Dialect/D2M/IR/D2MOps.h"
+ #include "ttmlir/Dialect/D2M/Transforms/Passes.h"
+@@ -128,6 +129,8 @@ class D2MReblockGenerics final
+       rewriter.eraseOp(oldGenericOp);
+     }
+ 
++    // libtt: streamed row groups load their broadcast operands once.
++    d2m_fusion::hoistRowInvariantLoads(funcOp);
+     return success();
+   }
+ };
 diff --git a/lib/Dialect/D2M/Transforms/SFPUTileLoopFission.cpp b/lib/Dialect/D2M/Transforms/SFPUTileLoopFission.cpp
 --- a/lib/Dialect/D2M/Transforms/SFPUTileLoopFission.cpp
 +++ b/lib/Dialect/D2M/Transforms/SFPUTileLoopFission.cpp
@@ -2279,7 +2329,48 @@ diff --git a/lib/Dialect/SFPI/IR/SFPIDialect.cpp b/lib/Dialect/SFPI/IR/SFPIDiale
 diff --git a/lib/Dialect/TTIR/IR/TTIROps.cpp b/lib/Dialect/TTIR/IR/TTIROps.cpp
 --- a/lib/Dialect/TTIR/IR/TTIROps.cpp
 +++ b/lib/Dialect/TTIR/IR/TTIROps.cpp
-@@ -4697,6 +4697,14 @@ void mlir::tt::ttir::TTNNMetalLayoutCastOp::getCanonicalizationPatterns(
+@@ -2743,8 +2743,25 @@ mlir::OpFoldResult mlir::tt::ttir::ConcatOp::fold(FoldAdaptor adaptor) {
+                          << outputType.getRank();
+   }
+ 
+-  // Cardinality of the input and output tensors must be the same.
+-  if (inputType.getNumElements() != outputType.getNumElements()) {
++  // Cardinality of the input and output tensors must be the same. libtt: a
++  // tile reinterpretation (libtt.tile_reinterpret, a view of the same tiles)
++  // keeps the number of 32x32 tiles; its last tile row may be padding
++  // ([40, N] as blocks [2, ..., 32, D]).
++  auto tileCount = [](::mlir::RankedTensorType t) {
++    ArrayRef<int64_t> s = t.getShape();
++    int64_t n = 1;
++    for (size_t i = 0; i < s.size(); ++i) {
++      n *= i + 2 < s.size() ? s[i] : (s[i] + 31) / 32;
++    }
++    return n;
++  };
++  if ((*this)->hasAttr("libtt.tile_reinterpret") && inputType.getRank() >= 2 &&
++      outputType.getRank() >= 2) {
++    if (tileCount(inputType) != tileCount(outputType)) {
++      return emitOpError() << "tile reinterpretation of " << tileCount(inputType)
++                           << " tiles as " << tileCount(outputType);
++    }
++  } else if (inputType.getNumElements() != outputType.getNumElements()) {
+     return emitOpError() << "Input tensor number of elements "
+                          << inputType.getNumElements()
+                          << " and output tensor number of elements "
+@@ -2796,6 +2813,12 @@ static mlir::OpFoldResult foldIdentityReshape(mlir::tt::ttir::ReshapeOp op) {
+ static mlir::OpFoldResult foldConsecutiveReshape(mlir::tt::ttir::ReshapeOp op) {
+   if (auto reshapeOperand =
+           op.getInput().getDefiningOp<mlir::tt::ttir::ReshapeOp>()) {
++    // libtt: a tile reinterpretation (which may hold padding rows) folds
++    // only with another.
++    if (op->hasAttr("libtt.tile_reinterpret") !=
++        reshapeOperand->hasAttr("libtt.tile_reinterpret")) {
++      return nullptr;
++    }
+     op.getInputMutable().assign(reshapeOperand.getInput());
+     return op.getResult();
+   }
+@@ -4697,6 +4720,14 @@ void mlir::tt::ttir::TTNNMetalLayoutCastOp::getCanonicalizationPatterns(
        return failure();
      }
  
