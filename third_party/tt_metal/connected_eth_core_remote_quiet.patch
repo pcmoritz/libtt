@@ -1,0 +1,26 @@
+diff --git tt_metal/llrt/tt_cluster.cpp tt_metal/llrt/tt_cluster.cpp
+--- tt_metal/llrt/tt_cluster.cpp
++++ tt_metal/llrt/tt_cluster.cpp
+@@ -1467,12 +1467,16 @@
+         std::get<1>(eth_core).str(),
+         std::get<0>(eth_core));
+     const auto& ethernet_connections_within_cluster = this->get_ethernet_connections();
+-    TT_FATAL(
+-        ethernet_connections_within_cluster.contains(std::get<0>(eth_core)) and
+-            ethernet_connections_within_cluster.at(std::get<0>(eth_core)).contains(eth_chan),
+-        "Chip {} logical eth core {} connects to a remote mmio device",
+-        std::get<0>(eth_core),
+-        std::get<1>(eth_core).str());
++    // A link to a chip outside the opened cluster, such as the other chip of a board when TT_VISIBLE_DEVICES opens
++    // one, is expected, and callers that enumerate links (tt-mlir's system descriptor) catch this error and skip the
++    // core. TT_FATAL would first log it at critical level on every device open, so throw without logging.
++    if (not(ethernet_connections_within_cluster.contains(std::get<0>(eth_core)) and
++            ethernet_connections_within_cluster.at(std::get<0>(eth_core)).contains(eth_chan))) {
++        throw std::runtime_error(fmt::format(
++            "Chip {} logical eth core {} connects to a remote mmio device",
++            std::get<0>(eth_core),
++            std::get<1>(eth_core).str()));
++    }
+     auto connected_eth_core =
+         this->get_cluster_desc()->get_chip_and_channel_of_remote_ethernet_core(std::get<0>(eth_core), eth_chan);
+     return std::make_tuple(
