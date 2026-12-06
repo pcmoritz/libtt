@@ -31,7 +31,7 @@ diff --git tt_metal/distributed/mesh_trace.cpp tt_metal/distributed/mesh_trace.c
  #include <tt-metalium/experimental/allocation_context.hpp>
  #include "buffer.hpp"
  #include "buffer_types.hpp"
-@@ -92,64 +94,67 @@
+@@ -92,64 +94,71 @@
          .size = padded_size,
      };
  
@@ -56,6 +56,10 @@ diff --git tt_metal/distributed/mesh_trace.cpp tt_metal/distributed/mesh_trace.c
 +            if (trace_region_size != 0) {
 +                throw;
 +            }
++            // TODO: on main, allocator_out_of_memory_error.patch (#576) makes the allocator report running out of
++            // memory as std::system_error with std::errc::not_enough_memory, which tt-xla returns as
++            // RESOURCE_EXHAUSTED. TT_THROW drops that code, so this error would come back as INTERNAL: when error is
++            // one, rethrow with throw_out_of_memory (impl/allocator/out_of_memory.hpp) instead.
 +            TT_THROW(
 +                "Not enough DRAM for the {} B trace buffer outside the DRAM that the trace uses for transient "
 +                "buffers, which it must not overlap: {}",
