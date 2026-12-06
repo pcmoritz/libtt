@@ -120,7 +120,8 @@ def test_copies_do_not_wait_for_the_device(mesh):
 def test_copies_that_fail_raise(mesh):
     """A copy can fail, here for want of device memory, and returns its error
     through PJRT: JAX raises a JaxRuntimeError rather than the plugin's own
-    exception passing through the C API."""
+    exception passing through the C API, with RESOURCE_EXHAUSTED for a device
+    that ran out of memory."""
     device, other = mesh.devices.flat[0], mesh.devices.flat[1]
     x = jax.device_put(np.ones((mesh.devices.size, 4), np.float32), NamedSharding(mesh, P("x")))
     step = jax.jit(lambda a: a + 1)
@@ -135,10 +136,10 @@ def test_copies_that_fail_raise(mesh):
 
     big = fill(s, 4)
     held = []
-    with pytest.raises(Exception, match="Out of Memory"):
+    with pytest.raises(Exception, match=r"RESOURCE_EXHAUSTED: (?s:.)*Out of Memory"):
         for _ in range(64):
             held.append(fill(s, 1))
-    with pytest.raises(jax.errors.JaxRuntimeError, match="Out of Memory"):
+    with pytest.raises(jax.errors.JaxRuntimeError, match=r"^RESOURCE_EXHAUSTED: (?s:.)*Out of Memory"):
         jax.device_put(big, other)
     del held, big
     np.testing.assert_allclose(np.asarray(jax.device_put(s, other)), 0.5)

@@ -1,0 +1,82 @@
+diff --git tt_metal/impl/allocator/bank_manager.cpp tt_metal/impl/allocator/bank_manager.cpp
+--- tt_metal/impl/allocator/bank_manager.cpp
++++ tt_metal/impl/allocator/bank_manager.cpp
+@@ -7,6 +7,7 @@
+ #include <enchantum/enchantum.hpp>
+ #include <tt-metalium/allocator.hpp>
+ #include "allocator_state.hpp"
++#include "out_of_memory.hpp"
+ #include <limits>
+ #include <string>
+ #include <string_view>
+@@ -503,8 +504,7 @@
+         }
+         if (!address.has_value()) {
+             auto mem_stats = alloc->get_statistics();
+-            TT_FATAL(
+-                false,
++            throw_out_of_memory(
+                 "Out of Memory: Not enough space to allocate {} B {} buffer across {} banks, where each bank needs to "
+                 "store {} B, but bank size is {} B (allocated: {} B, free: {} B, largest free block: {} B).{}",
+                 size,
+@@ -573,8 +573,7 @@
+             placeable_bytes += (r.second - r.first);
+             largest_placeable = std::max(largest_placeable, r.second - r.first);
+         }
+-        TT_FATAL(
+-            false,
++        throw_out_of_memory(
+             "Out of Memory: Not enough space after considering dependencies to allocate {} B {} across {} banks ({} B "
+             "per bank), bank size is {} B (allocated: {} B, free: {} B, largest free block: {} B). After subtracting "
+             "{} dependency range(s) and {} additional occupied range(s), {} B remained placeable across {} window(s), "
+diff --git tt_metal/impl/allocator/algorithms/free_list_opt.cpp tt_metal/impl/allocator/algorithms/free_list_opt.cpp
+--- tt_metal/impl/allocator/algorithms/free_list_opt.cpp
++++ tt_metal/impl/allocator/algorithms/free_list_opt.cpp
+@@ -3,6 +3,7 @@
+ // SPDX-License-Identifier: Apache-2.0
+ 
+ #include "tt_metal/impl/allocator/algorithms/free_list_opt.hpp"
++#include "tt_metal/impl/allocator/out_of_memory.hpp"
+ 
+ #include <tt_stl/assert.hpp>
+ #include <algorithm>
+@@ -168,7 +169,7 @@
+     size_t allocated_block_index = allocate_in_block(*target_block_index, alloc_size, offset);
+     DeviceAddr start_address = block_address_[allocated_block_index];
+     if (start_address + offset_bytes_ < address_limit) {
+-        TT_THROW(
++        throw_out_of_memory(
+             "Out of Memory: Cannot allocate at an address below {}. Allocation at {}",
+             address_limit,
+             start_address + offset_bytes_);
+diff --git tt_metal/impl/allocator/out_of_memory.hpp tt_metal/impl/allocator/out_of_memory.hpp
+new file mode 100644
+--- /dev/null
++++ tt_metal/impl/allocator/out_of_memory.hpp
+@@ -0,0 +1,26 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
++//
++// SPDX-License-Identifier: Apache-2.0
++
++#pragma once
++
++#include <string>
++#include <system_error>
++
++#include <fmt/format.h>
++#include <tt-logger/tt-logger.hpp>
++
++namespace tt::tt_metal {
++
++// A device allocation that doesn't fit throws std::system_error with std::errc::not_enough_memory. That is a
++// std::runtime_error like every other tt-metal error, so code that catches those still does, and its code says what
++// failed: a caller such as a PJRT plugin can report running out of memory (RESOURCE_EXHAUSTED) without parsing the
++// message. The message is logged at critical level, as TT_FATAL logs it.
++template <typename... Args>
++[[noreturn]] void throw_out_of_memory(fmt::format_string<const Args&...> format, const Args&... args) {
++    std::string message = fmt::format(format, args...);
++    log_critical(tt::LogAlways, "{}", message);
++    throw std::system_error(std::make_error_code(std::errc::not_enough_memory), message);
++}
++
++}  // namespace tt::tt_metal
