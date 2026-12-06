@@ -1,3 +1,19 @@
+diff --git a/pjrt_implementation/inc/api/loaded_executable_instance.h b/pjrt_implementation/inc/api/loaded_executable_instance.h
+--- a/pjrt_implementation/inc/api/loaded_executable_instance.h
++++ b/pjrt_implementation/inc/api/loaded_executable_instance.h
+@@ -193,6 +193,12 @@ protected:
+ // the device when they are created.
+ std::mutex &deviceWorkMutex();
+ 
++// Starts the message of a program that failed on the device, as opposed to
++// arguments rejected before it ran: frameworks such as torch_tpu tend to
++// present every PJRT error as a compilation failure.
++inline constexpr char kExecutionFailed[] =
++    "executing the program on the device failed: ";
++
+ namespace internal {
+ 
+ // Implements PJRT_LoadedExecutable_Destroy API function.
 diff --git a/pjrt_implementation/inc/utils/utils.h b/pjrt_implementation/inc/utils/utils.h
 --- a/pjrt_implementation/inc/utils/utils.h
 +++ b/pjrt_implementation/inc/utils/utils.h
@@ -85,7 +101,7 @@ diff --git a/pjrt_implementation/src/api/client_instance.cc b/pjrt_implementatio
 diff --git a/pjrt_implementation/src/api/flatbuffer_loaded_executable_instance.cc b/pjrt_implementation/src/api/flatbuffer_loaded_executable_instance.cc
 --- a/pjrt_implementation/src/api/flatbuffer_loaded_executable_instance.cc
 +++ b/pjrt_implementation/src/api/flatbuffer_loaded_executable_instance.cc
-@@ -302,17 +302,24 @@ tt_pjrt_status FlatbufferLoadedExecutableInstance::execute(
+@@ -302,17 +302,25 @@ tt_pjrt_status FlatbufferLoadedExecutableInstance::execute(
      const DonationIndices released_indices =
          releaseDonatedInputs(args, donated_indices, input_tensors);
  
@@ -96,18 +112,19 @@ diff --git a/pjrt_implementation/src/api/flatbuffer_loaded_executable_instance.c
 -    if (!r) {
 +    // A failed program logs its error, which the caller reports, and returns
 +    // a status that says what kind of failure it was (RESOURCE_EXHAUSTED when
-+    // the device ran out of memory).
++    // the device ran out of memory). Only errors from here on say that the
++    // program failed on the device; rejected arguments above do not.
 +    std::vector<tt::runtime::Tensor> output_tensors;
 +    try {
 +      output_tensors = tt::runtime::submit(
 +          *runtime_device, executable_image->getFlatbufferBinary(),
 +          program_index, input_tensors);
 +    } catch (const std::exception &error) {
-+      LOG_F(ERROR, "Exception:\n{%s}\n", error.what());
++      LOG_F(ERROR, "%s%s", kExecutionFailed, error.what());
 +      invalidateDonatedInputs(args, released_indices);
 +      return utils::statusOfCurrentException();
 +    } catch (...) {
-+      LOG_F(ERROR, "Unknown exception.");
++      LOG_F(ERROR, "%sunknown exception", kExecutionFailed);
        invalidateDonatedInputs(args, released_indices);
        return tt_pjrt_status::kInternal;
      }
@@ -120,16 +137,15 @@ diff --git a/pjrt_implementation/src/api/flatbuffer_loaded_executable_instance.c
 diff --git a/pjrt_implementation/src/api/loaded_executable_instance.cc b/pjrt_implementation/src/api/loaded_executable_instance.cc
 --- a/pjrt_implementation/src/api/loaded_executable_instance.cc
 +++ b/pjrt_implementation/src/api/loaded_executable_instance.cc
-@@ -15,6 +15,8 @@
+@@ -15,6 +15,7 @@
  #include <mutex>
  #include <numeric>
  #include <optional>
 +#include <string>
-+#include <string_view>
  #include <unordered_set>
  
  // tracy includes
-@@ -39,6 +41,7 @@
+@@ -39,6 +40,7 @@
  #include "utils/assert.h"
  #include "utils/data_type_utils.h"
  #include "utils/logging.h"
@@ -137,22 +153,13 @@ diff --git a/pjrt_implementation/src/api/loaded_executable_instance.cc b/pjrt_im
  
  namespace tt::pjrt {
  
-@@ -471,6 +474,9 @@ LoadedExecutableInstance::fillStrategyMapFromSharding(
-   return strategy;
- }
- 
-+constexpr std::string_view kExecutionFailed =
-+    "executing the program on the device failed: ";
-+
- std::mutex &deviceWorkMutex() {
-   static std::mutex mutex;
-   return mutex;
-@@ -610,14 +616,20 @@ onLoadedExecutableExecute(PJRT_LoadedExecutable_Execute_Args *args) {
+@@ -610,10 +612,15 @@ onLoadedExecutableExecute(PJRT_LoadedExecutable_Execute_Args *args) {
    // Execution can fail with an exception, e.g. when the device runs out of
    // memory while converting an input's layout. As for compilation, it must not
    // escape the C API, where it would terminate the process.
-+  // The message says that the program failed while running: frameworks such
-+  // as torch_tpu tend to present every PJRT error as a compilation failure.
++  // An exception comes from work on the device (opening the mesh, preparing
++  // the inputs, running the program), so its message says the program failed
++  // there.
    try {
      status = instance->execute(args);
    } catch (const std::exception &error) {
@@ -163,10 +170,3 @@ diff --git a/pjrt_implementation/src/api/loaded_executable_instance.cc b/pjrt_im
                  .release();
    }
    if (!tt_pjrt_status_is_ok(status) && !execute_errors.errors.empty()) {
--    return *ErrorInstance::makeError(status, execute_errors.errors).release();
-+    return *ErrorInstance::makeError(status, std::string(kExecutionFailed) +
-+                                                 execute_errors.errors)
-+                .release();
-   }
-   if (auto error = ErrorInstance::makeError(status)) {
-     return *error.release();

@@ -10,6 +10,7 @@ their memory: Qwen3-1.7B's update ran out of memory on one Blackhole.
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 
 def _fourth_power(x):
@@ -62,3 +63,15 @@ def test_donating_an_input_that_another_array_shares_keeps_that_array():
     jax.block_until_ready(fills)
     np.testing.assert_array_equal(np.asarray(shared), expected)
     np.testing.assert_array_equal(np.asarray(powered), expected**4)
+
+
+def test_conflicting_donation_is_rejected_before_running():
+    """A buffer passed both donated and not donated is rejected before the
+    program runs, so its error doesn't say that the program failed on the
+    device."""
+    device = jax.devices()[0]
+    add = jax.jit(lambda a, b: a + b, donate_argnums=0)
+    x = jax.device_put(np.ones((4, 4), np.float32), device)
+    jax.block_until_ready(add(jax.device_put(np.ones((4, 4), np.float32), device), x))
+    with pytest.raises(Exception, match=r"^INVALID_ARGUMENT: Input buffer 1 on device 0 is used in conflicting"):
+        jax.block_until_ready(add(x, x))
