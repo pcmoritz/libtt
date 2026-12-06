@@ -533,6 +533,7 @@ git_repository(
         "//third_party/tt_xla:tt_xla_free_donated_inputs.patch",
         "//third_party/tt_xla:tt_xla_verify_once.patch",
         "//third_party/tt_xla:tt_xla_export_ttnn_pipeline.patch",
+        "//third_party/tt_xla:tt_xla_execution_error_status.patch",
     ],
     remote = "https://github.com/tenstorrent/tt-xla.git",
 )

@@ -1,0 +1,48 @@
+diff --git a/pjrt_implementation/src/api/loaded_executable_instance.cc b/pjrt_implementation/src/api/loaded_executable_instance.cc
+--- a/pjrt_implementation/src/api/loaded_executable_instance.cc
++++ b/pjrt_implementation/src/api/loaded_executable_instance.cc
+@@ -15,6 +15,8 @@
+ #include <mutex>
+ #include <numeric>
+ #include <optional>
++#include <string>
++#include <string_view>
+ #include <unordered_set>
+ 
+ // tracy includes
+@@ -476,6 +478,21 @@
+   return mutex;
+ }
+ 
++// Builds the error of a failed execution. A device that ran out of memory is
++// reported as RESOURCE_EXHAUSTED rather than INTERNAL, and the message says
++// the program failed while running, since frameworks such as torch_tpu tend to
++// present every PJRT error as a compilation failure.
++static PJRT_Error *makeExecutionError(tt_pjrt_status status,
++                                      std::string_view errors) {
++  if (errors.find("Out of Memory") != std::string_view::npos) {
++    status = tt_pjrt_status::kResourceExhausted;
++  }
++  return *ErrorInstance::makeError(
++              status, "executing the program on the device failed: " +
++                          std::string(errors))
++              .release();
++}
++
+ namespace internal {
+ 
+ PJRT_Error *
+@@ -613,11 +630,10 @@
+   try {
+     status = instance->execute(args);
+   } catch (const std::exception &error) {
+-    return *ErrorInstance::makeError(tt_pjrt_status::kInternal, error.what())
+-                .release();
++    return makeExecutionError(tt_pjrt_status::kInternal, error.what());
+   }
+   if (!tt_pjrt_status_is_ok(status) && !execute_errors.errors.empty()) {
+-    return *ErrorInstance::makeError(status, execute_errors.errors).release();
++    return makeExecutionError(status, execute_errors.errors);
+   }
+   if (auto error = ErrorInstance::makeError(status)) {
+     return *error.release();
