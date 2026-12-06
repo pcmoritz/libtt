@@ -22,7 +22,9 @@ namespace mlir::tt::ttir::fusing {
 // rounding fewer), makes a typecast result in that type, and a reshape of it
 // to rows of several heads, [tokens, heads * D], in that layout. z, a slice
 // of heads of a projection (SGLang's qkvz), is read in place from the
-// projection's columns.
+// projection's columns. Only D2M runs the op: it forms one only in a shape
+// D2M takes (d2m_fusion::gatedNormInD2M: decode heads, or prefill's rows of
+// a head each); others keep the norm's ops.
 class RMSNormGatedFusing : public mlir::OpRewritePattern<MultiplyOp> {
 public:
   using OpRewritePattern<MultiplyOp>::OpRewritePattern;
