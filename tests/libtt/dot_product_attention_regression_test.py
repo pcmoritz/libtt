@@ -56,8 +56,13 @@ def test_dot_product_attention_has_no_padded_rows(fn, tmp_path):
 
 
 def test_out_of_memory_error_has_its_message():
-    # Nine FP32 results of 4 GiB each, more than a device's DRAM.
+    # Nine FP32 results of 4 GiB each, more than a device's DRAM: the error is
+    # RESOURCE_EXHAUSTED, says the program failed while running, and keeps
+    # tt-metal's message.
     run = jax.jit(lambda x: [jnp.exp(jnp.broadcast_to(x + i, (16, 8192, 8192))) for i in range(9)])
     x = jax.device_put(np.float32(0.5), jax.devices("tt")[0])
-    with pytest.raises(jax.errors.JaxRuntimeError, match="Out of Memory"):
+    with pytest.raises(
+        jax.errors.JaxRuntimeError,
+        match=r"^RESOURCE_EXHAUSTED: executing the program on the device failed: (?s:.)*Out of Memory",
+    ):
         jax.block_until_ready(run(x))

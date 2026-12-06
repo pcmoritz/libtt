@@ -1,0 +1,172 @@
+diff --git a/pjrt_implementation/inc/api/loaded_executable_instance.h b/pjrt_implementation/inc/api/loaded_executable_instance.h
+--- a/pjrt_implementation/inc/api/loaded_executable_instance.h
++++ b/pjrt_implementation/inc/api/loaded_executable_instance.h
+@@ -193,6 +193,12 @@ protected:
+ // the device when they are created.
+ std::mutex &deviceWorkMutex();
+ 
++// Starts the message of a program that failed on the device, as opposed to
++// arguments rejected before it ran: frameworks such as torch_tpu tend to
++// present every PJRT error as a compilation failure.
++inline constexpr char kExecutionFailed[] =
++    "executing the program on the device failed: ";
++
+ namespace internal {
+ 
+ // Implements PJRT_LoadedExecutable_Destroy API function.
+diff --git a/pjrt_implementation/inc/utils/utils.h b/pjrt_implementation/inc/utils/utils.h
+--- a/pjrt_implementation/inc/utils/utils.h
++++ b/pjrt_implementation/inc/utils/utils.h
+@@ -6,15 +6,34 @@
+ #define TT_XLA_PJRT_IMPLEMENTATION_INC_UTILS_UTILS_H_
+ 
+ #include "logging.h"
++#include "status.h"
+ #include <functional>
+ #include <optional>
+ #include <sstream>
++#include <system_error>
+ #include <type_traits>
+ #include <variant>
+ #include <vector>
+ 
+ namespace tt::pjrt::utils {
+ 
++// The status of the exception being handled, so only call it in a catch
++// block: RESOURCE_EXHAUSTED when the device ran out of memory, which tt-metal
++// reports as std::system_error with std::errc::not_enough_memory, and INTERNAL
++// for anything else. It rethrows the exception to match its type, since tt-xla
++// is built without RTTI (no dynamic_cast).
++inline tt_pjrt_status statusOfCurrentException() {
++  try {
++    throw;
++  } catch (const std::system_error &error) {
++    if (error.code() == std::errc::not_enough_memory) {
++      return tt_pjrt_status::kResourceExhausted;
++    }
++  } catch (...) {
++  }
++  return tt_pjrt_status::kInternal;
++}
++
+ // Converts a vector to a string representation for printing its content.
+ template <typename T> std::string to_string(const std::vector<T> vec) {
+   std::stringstream res;
+diff --git a/pjrt_implementation/src/api/buffer_instance.cc b/pjrt_implementation/src/api/buffer_instance.cc
+--- a/pjrt_implementation/src/api/buffer_instance.cc
++++ b/pjrt_implementation/src/api/buffer_instance.cc
+@@ -600,7 +600,8 @@ tt_pjrt_status BufferInstance::copyToHost(void *host_buffer,
+ 
+     } catch (const std::exception &error) {
+       LOG_F(ERROR, "Copy to host buffer failed with error: %s", error.what());
+-      EventInstance::markAsReadyAndCallback(e, tt_pjrt_status::kInternal);
++      EventInstance::markAsReadyAndCallback(
++          e, utils::statusOfCurrentException());
+     }
+     const std::lock_guard<std::mutex> lock(s_copies_to_host_mutex);
+     if (--s_copies_to_host_in_flight == 0)
+@@ -824,7 +825,8 @@ PJRT_Error *onBufferCopyToDevice(PJRT_Buffer_CopyToDevice_Args *args) {
+         dst_device, dst_memory,
+         reinterpret_cast<BufferInstance **>(&args->dst_buffer));
+   } catch (const std::exception &error) {
+-    return *ErrorInstance::makeError(tt_pjrt_status::kInternal, error.what())
++    return *ErrorInstance::makeError(utils::statusOfCurrentException(),
++                                     error.what())
+                 .release();
+   }
+   if (auto error = ErrorInstance::makeError(status)) {
+@@ -855,7 +857,8 @@ PJRT_Error *onBufferCopyToMemory(PJRT_Buffer_CopyToMemory_Args *args) {
+         dst_device, dst_memory,
+         reinterpret_cast<BufferInstance **>(&args->dst_buffer));
+   } catch (const std::exception &error) {
+-    return *ErrorInstance::makeError(tt_pjrt_status::kInternal, error.what())
++    return *ErrorInstance::makeError(utils::statusOfCurrentException(),
++                                     error.what())
+                 .release();
+   }
+   if (auto error = ErrorInstance::makeError(status)) {
+diff --git a/pjrt_implementation/src/api/client_instance.cc b/pjrt_implementation/src/api/client_instance.cc
+--- a/pjrt_implementation/src/api/client_instance.cc
++++ b/pjrt_implementation/src/api/client_instance.cc
+@@ -1391,7 +1391,8 @@ onBufferFromHostBuffer(PJRT_Client_BufferFromHostBuffer_Args *args) {
+           args->host_buffer_semantics,
+           reinterpret_cast<EventInstance **>(&args->done_with_host_buffer));
+     } catch (const std::exception &error) {
+-      return *ErrorInstance::makeError(tt_pjrt_status::kInternal, error.what())
++      return *ErrorInstance::makeError(utils::statusOfCurrentException(),
++                                       error.what())
+                   .release();
+     }
+   }
+diff --git a/pjrt_implementation/src/api/flatbuffer_loaded_executable_instance.cc b/pjrt_implementation/src/api/flatbuffer_loaded_executable_instance.cc
+--- a/pjrt_implementation/src/api/flatbuffer_loaded_executable_instance.cc
++++ b/pjrt_implementation/src/api/flatbuffer_loaded_executable_instance.cc
+@@ -302,17 +302,25 @@ tt_pjrt_status FlatbufferLoadedExecutableInstance::execute(
+     const DonationIndices released_indices =
+         releaseDonatedInputs(args, donated_indices, input_tensors);
+ 
+-    auto r = utils::invoke_noexcept(tt::runtime::submit, *runtime_device,
+-                                    executable_image->getFlatbufferBinary(),
+-                                    program_index, input_tensors);
+-
+-    if (!r) {
++    // A failed program logs its error, which the caller reports, and returns
++    // a status that says what kind of failure it was (RESOURCE_EXHAUSTED when
++    // the device ran out of memory). Only errors from here on say that the
++    // program failed on the device; rejected arguments above do not.
++    std::vector<tt::runtime::Tensor> output_tensors;
++    try {
++      output_tensors = tt::runtime::submit(
++          *runtime_device, executable_image->getFlatbufferBinary(),
++          program_index, input_tensors);
++    } catch (const std::exception &error) {
++      LOG_F(ERROR, "%s%s", kExecutionFailed, error.what());
++      invalidateDonatedInputs(args, released_indices);
++      return utils::statusOfCurrentException();
++    } catch (...) {
++      LOG_F(ERROR, "%sunknown exception", kExecutionFailed);
+       invalidateDonatedInputs(args, released_indices);
+       return tt_pjrt_status::kInternal;
+     }
+ 
+-    std::vector<tt::runtime::Tensor> &output_tensors = *r;
+-
+     if (output_tensors.size() != m_executable_image->getNumOutputs()) {
+       LOG_F(ERROR,
+             "Runtime produced different number of output tensors (%zu) than "
+diff --git a/pjrt_implementation/src/api/loaded_executable_instance.cc b/pjrt_implementation/src/api/loaded_executable_instance.cc
+--- a/pjrt_implementation/src/api/loaded_executable_instance.cc
++++ b/pjrt_implementation/src/api/loaded_executable_instance.cc
+@@ -15,6 +15,7 @@
+ #include <mutex>
+ #include <numeric>
+ #include <optional>
++#include <string>
+ #include <unordered_set>
+ 
+ // tracy includes
+@@ -39,6 +40,7 @@
+ #include "utils/assert.h"
+ #include "utils/data_type_utils.h"
+ #include "utils/logging.h"
++#include "utils/utils.h"
+ 
+ namespace tt::pjrt {
+ 
+@@ -610,10 +612,15 @@ onLoadedExecutableExecute(PJRT_LoadedExecutable_Execute_Args *args) {
+   // Execution can fail with an exception, e.g. when the device runs out of
+   // memory while converting an input's layout. As for compilation, it must not
+   // escape the C API, where it would terminate the process.
++  // An exception comes from work on the device (opening the mesh, preparing
++  // the inputs, running the program), so its message says the program failed
++  // there.
+   try {
+     status = instance->execute(args);
+   } catch (const std::exception &error) {
+-    return *ErrorInstance::makeError(tt_pjrt_status::kInternal, error.what())
++    return *ErrorInstance::makeError(
++                utils::statusOfCurrentException(),
++                std::string(kExecutionFailed) + error.what())
+                 .release();
+   }
+   if (!tt_pjrt_status_is_ok(status) && !execute_errors.errors.empty()) {
