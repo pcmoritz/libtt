@@ -36,7 +36,7 @@ def test_integer_powers_across_the_exponent_range(dtype, exponent):
     expected = np.power(x.astype(np.float64), exponent).astype(dtype).astype(np.float64)
     assert not np.isnan(got).any()
     # The device flushes results below the normal range to 0.
-    expected[np.abs(expected) < np.finfo(dtype).tiny] = 0
+    expected[np.abs(expected) < jnp.finfo(dtype).tiny] = 0
     rtol = 2e-6 if dtype == np.float32 else 2e-2
     np.testing.assert_allclose(got, expected, rtol=rtol, atol=0)
 
