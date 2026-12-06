@@ -7,6 +7,7 @@ training step at S = 512 ran out of device memory. A runtime failure such as
 that one reaches Python with its message rather than a bare status code.
 """
 
+import functools
 import re
 
 import jax
@@ -66,3 +67,27 @@ def test_out_of_memory_error_has_its_message():
         match=r"^RESOURCE_EXHAUSTED: executing the program on the device failed: (?s:.)*Out of Memory",
     ):
         jax.block_until_ready(run(x))
+
+
+def test_reading_a_result_back_without_device_memory_raises():
+    # Reading a tiled result back untilizes it on the device, which takes
+    # device memory of its own. With DRAM full, the read is RESOURCE_EXHAUSTED
+    # rather than an exception thrown through the PJRT C API, and the result is
+    # intact once memory is freed.
+    device = jax.devices("tt")[0]
+    a = jax.device_put(np.ones((4096, 4096), np.float32), device)
+    result = jax.block_until_ready(jax.jit(lambda a: a @ a)(a))
+    x = jax.device_put(np.float32(0.5), device)
+    held = []
+    # 1 GiB, 64 MiB and 4 MiB of float32 at a time, until less than the
+    # result's 64 MiB is left.
+    for rows in (32768, 2048, 128):
+        fill = jax.jit(functools.partial(jnp.broadcast_to, shape=(rows, 8192)))
+        with pytest.raises(Exception, match="^RESOURCE_EXHAUSTED"):
+            while True:
+                held.append(jax.block_until_ready(fill(x)))
+    with pytest.raises(jax.errors.JaxRuntimeError, match=r"^RESOURCE_EXHAUSTED: (?s:.)*Out of Memory"):
+        np.asarray(result)
+    del held
+    # JAX keeps the failed read's error on the array, so a copy is read.
+    np.testing.assert_array_equal(np.asarray(result * 1), 4096)

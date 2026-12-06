@@ -65,7 +65,36 @@ diff --git a/pjrt_implementation/src/api/buffer_instance.cc b/pjrt_implementatio
      }
      const std::lock_guard<std::mutex> lock(s_copies_to_host_mutex);
      if (--s_copies_to_host_in_flight == 0)
-@@ -824,7 +825,8 @@ PJRT_Error *onBufferCopyToDevice(PJRT_Buffer_CopyToDevice_Args *args) {
+@@ -781,11 +782,23 @@ PJRT_Error *onBufferToHostBuffer(PJRT_Buffer_ToHostBuffer_Args *args) {
+     return nullptr;
+   }
+ 
+-  return *ErrorInstance::makeError(
+-              buffer->copyToHost(
+-                  args->dst, args->dst_size,
+-                  reinterpret_cast<EventInstance **>(&args->event)))
+-              .release();
++  // Reading a tiled tensor untilizes it on the device first, which allocates
++  // and can run out of memory, e.g. right after a program did. As for the
++  // copies to the device, the exception must not escape the C API.
++  tt_pjrt_status status;
++  try {
++    status = buffer->copyToHost(
++        args->dst, args->dst_size,
++        reinterpret_cast<EventInstance **>(&args->event));
++  } catch (const std::exception &error) {
++    return *ErrorInstance::makeError(utils::statusOfCurrentException(),
++                                     error.what())
++                .release();
++  }
++  if (auto error = ErrorInstance::makeError(status)) {
++    return *error.release();
++  }
++  return nullptr;
+ }
+ 
+ PJRT_Error *onBufferDelete(PJRT_Buffer_Delete_Args *args) {
+@@ -824,7 +837,8 @@ PJRT_Error *onBufferCopyToDevice(PJRT_Buffer_CopyToDevice_Args *args) {
          dst_device, dst_memory,
          reinterpret_cast<BufferInstance **>(&args->dst_buffer));
    } catch (const std::exception &error) {
@@ -75,7 +104,7 @@ diff --git a/pjrt_implementation/src/api/buffer_instance.cc b/pjrt_implementatio
                  .release();
    }
    if (auto error = ErrorInstance::makeError(status)) {
-@@ -855,7 +857,8 @@ PJRT_Error *onBufferCopyToMemory(PJRT_Buffer_CopyToMemory_Args *args) {
+@@ -855,7 +869,8 @@ PJRT_Error *onBufferCopyToMemory(PJRT_Buffer_CopyToMemory_Args *args) {
          dst_device, dst_memory,
          reinterpret_cast<BufferInstance **>(&args->dst_buffer));
    } catch (const std::exception &error) {
