@@ -514,11 +514,12 @@ def test_empty_updates():
     assert_equal(run(lambda x, i: x.at[i].set(jnp.zeros((0, 5), jnp.float32)), x, idx), x)
 
 
-def _compile_ir(tmp_path, fn, *args):
+def _compile_ir(tmp_path, fn, *args, trace=False):
     # The TTNN IR the plugin exports for a program.
     device = jax.devices("tt")[0]
     options = dict(
         OPTIONS,
+        enable_trace=str(trace).lower(),
         export_path=str(tmp_path),
         export_model_name="routing",
         export_tensors="false",
@@ -601,6 +602,30 @@ def test_column_scatter_result_is_tilized_in_its_reshaped_shape(tmp_path):
     want = probs.copy()
     want[np.arange(64), labels] -= 1.0
     np.testing.assert_allclose(result, want * 0.5, rtol=1e-6)
+    scatters = [line for line in ir.splitlines() if '"ttnn.rows_scatter"' in line]
+    assert scatters and all("column = true" in line for line in scatters), scatters
+    assert not [line for line in ir.splitlines() if '"ttnn.to_layout"' in line and "64x1x4096" in line]
+
+
+@pytest.mark.parametrize("trace", [False, True])
+@pytest.mark.parametrize("dtype", [np.float32, np.int32, np.uint32, np.uint8])
+def test_returned_column_scatter_is_tilized_in_its_reshaped_shape(tmp_path, dtype, trace):
+    # As above, for a column scatter the program returns, as torch_tpu's eager
+    # scatter_add_ is: the return's to_layout tilizes the [N, M] tensor on the
+    # device, for every data type (uint8 too, so a trace can hold it), and the
+    # scatter's [N, 1, M] result stays row-major.
+    rng = np.random.default_rng(32)
+    table = rng.integers(0, 100, size=(64, 4096)).astype(dtype)
+    labels = rng.integers(0, 4096, size=64).astype(np.int32)
+    values = rng.integers(0, 100, size=64).astype(dtype)
+
+    def fn(t, l, v):
+        return jax.vmap(lambda row, label, value: row.at[label].set(value))(t, l, v)
+
+    result, ir = _compile_ir(tmp_path, fn, table, labels, values, trace=trace)
+    want = table.copy()
+    want[np.arange(64), labels] = values
+    assert_equal(result, want)
     scatters = [line for line in ir.splitlines() if '"ttnn.rows_scatter"' in line]
     assert scatters and all("column = true" in line for line in scatters), scatters
     assert not [line for line in ir.splitlines() if '"ttnn.to_layout"' in line and "64x1x4096" in line]
