@@ -69,6 +69,20 @@ def test_out_of_memory_error_has_its_message():
         jax.block_until_ready(run(x))
 
 
+def fill_device_memory(device):
+    """Fills the device's DRAM until less than 64 MiB is left, and returns the
+    arrays that hold it."""
+    x = jax.device_put(np.float32(0.5), device)
+    held = []
+    # 1 GiB, 64 MiB and 4 MiB of float32 at a time.
+    for rows in (32768, 2048, 128):
+        fill = jax.jit(functools.partial(jnp.broadcast_to, shape=(rows, 8192)))
+        with pytest.raises(Exception, match="^RESOURCE_EXHAUSTED"):
+            while True:
+                held.append(jax.block_until_ready(fill(x)))
+    return held
+
+
 def test_reading_a_result_back_without_device_memory_raises():
     # Reading a tiled result back untilizes it on the device, which takes
     # device memory of its own. With DRAM full, the read is RESOURCE_EXHAUSTED
@@ -77,17 +91,26 @@ def test_reading_a_result_back_without_device_memory_raises():
     device = jax.devices("tt")[0]
     a = jax.device_put(np.ones((4096, 4096), np.float32), device)
     result = jax.block_until_ready(jax.jit(lambda a: a @ a)(a))
-    x = jax.device_put(np.float32(0.5), device)
-    held = []
-    # 1 GiB, 64 MiB and 4 MiB of float32 at a time, until less than the
-    # result's 64 MiB is left.
-    for rows in (32768, 2048, 128):
-        fill = jax.jit(functools.partial(jnp.broadcast_to, shape=(rows, 8192)))
-        with pytest.raises(Exception, match="^RESOURCE_EXHAUSTED"):
-            while True:
-                held.append(jax.block_until_ready(fill(x)))
+    held = fill_device_memory(device)
     with pytest.raises(jax.errors.JaxRuntimeError, match=r"^RESOURCE_EXHAUSTED: (?s:.)*Out of Memory"):
         np.asarray(result)
     del held
     # JAX keeps the failed read's error on the array, so a copy is read.
     np.testing.assert_array_equal(np.asarray(result * 1), 4096)
+
+
+def test_copying_a_result_without_device_memory_raises():
+    # On one chip a copy on the device goes through the host, which untilizes
+    # the tiled source on the device first (on several chips it is a copy on
+    # the device). With DRAM full, either takes device memory the device does
+    # not have: the copy is RESOURCE_EXHAUSTED rather than an exception that
+    # ends the process, and the source is intact once memory is freed.
+    device = jax.devices("tt")[0]
+    a = jax.device_put(np.ones((4096, 4096), np.float32), device)
+    result = jax.block_until_ready(jax.jit(lambda a: a @ a)(a))
+    held = fill_device_memory(device)
+    with pytest.raises(jax.errors.JaxRuntimeError, match=r"^RESOURCE_EXHAUSTED: (?s:.)*Out of Memory"):
+        jax.device_put(result, device, may_alias=False)
+    del held
+    np.testing.assert_array_equal(np.asarray(jax.device_put(result, device, may_alias=False)), 4096)
+    np.testing.assert_array_equal(np.asarray(result), 4096)
