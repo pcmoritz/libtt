@@ -20,6 +20,10 @@
   and Llama 3's rotary embedding rotates pairs without a [..., D/2, 2] view;
   miles' torchtitan trainer's splash attention runs the same attention
   (`torchtitan_tpu_kernels`).
+- `x ** 2` and `x ** 3` of a floating-point tensor run as products, as PyTorch
+  computes them on a CPU: torch_tpu hands its programs a Python exponent as a
+  tensor, so the compiler can't see it is an integer and runs the floating-point
+  power kernel, 2 ** (y * log2(x)).
 """
 
 import importlib.abc
@@ -29,6 +33,7 @@ import pathlib
 import sys
 
 _HARDWARE_MODULE = "torch_tpu._internal.utils.hardware"
+_TORCH_TPU_MODULE = "torch_tpu"
 # Each Blackhole chip has 32 GB of GDDR6.
 _BLACKHOLE_DRAM_BYTES = 32 * 1024**3
 
@@ -54,6 +59,39 @@ def _patch_hardware(module):
     import torch
 
     torch.backends.cuda.enable_flash_sdp(False)
+
+
+# Keeps the kernel registered: a torch.library.Library drops its kernels when it is collected.
+_INTEGER_POW = None
+
+
+def _patch_integer_pow(_module):
+    """`aten::pow.Tensor_Scalar` on torch_tpu tensors, with x ** 2 and x ** 3 of a
+    floating-point x as products (x * x and x * x * x, as PyTorch's CPU kernel
+    computes them).
+
+    torch_tpu promotes a Python exponent to a tensor, which its programs take as
+    an argument (scalars stay out of its compile cache key). libtt then sees
+    pow(x, y) with y unknown and lowers it to ttnn.pow on two tensors, the SFPU
+    kernel 2 ** (y * log2(x)), instead of the products a constant 2 or 3 gets.
+    Every other exponent and dtype goes to torch_tpu's own kernel. torch_tpu
+    registers only `pow.Tensor_Scalar_out`, so this functional kernel overrides
+    nothing of it.
+    """
+    global _INTEGER_POW
+    import torch
+
+    pow_out = torch.ops.aten.pow.Tensor_Scalar_out
+
+    def pow_tensor_scalar(self, exponent):
+        if self.is_floating_point() and type(exponent) in (int, float) and exponent in (2, 3):
+            square = torch.mul(self, self)
+            return square if exponent == 2 else torch.mul(square, self)
+        out = torch.empty(self.shape, dtype=torch.result_type(self, exponent), device=self.device)
+        return pow_out(self, exponent, out=out)
+
+    _INTEGER_POW = torch.library.Library("aten", "IMPL")
+    _INTEGER_POW.impl("pow.Tensor_Scalar", pow_tensor_scalar, "PrivateUse1")
 
 
 class _PatchModules(importlib.abc.MetaPathFinder):
@@ -91,6 +129,7 @@ sys.meta_path.insert(
     _PatchModules(
         {
             _HARDWARE_MODULE: _patch_hardware,
+            _TORCH_TPU_MODULE: _patch_integer_pow,
             **sglang_tpu_kernels.PATCHES,
             **torchtitan_tpu_kernels.PATCHES,
         }
