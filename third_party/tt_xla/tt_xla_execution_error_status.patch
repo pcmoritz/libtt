@@ -14,6 +14,21 @@ diff --git a/pjrt_implementation/inc/api/loaded_executable_instance.h b/pjrt_imp
  namespace internal {
  
  // Implements PJRT_LoadedExecutable_Destroy API function.
+diff --git a/pjrt_implementation/inc/api/tensor.h b/pjrt_implementation/inc/api/tensor.h
+--- a/pjrt_implementation/inc/api/tensor.h
++++ b/pjrt_implementation/inc/api/tensor.h
+@@ -143,8 +143,9 @@ public: // Constructors needs to be public for std::shared_ptr.
+   // Returns whether all shards share the same runtime tensor.
+   static bool have_same_tensor(const std::vector<BufferInstance *> &shards);
+ 
+-  // Moves pjrt tensor to host.
+-  void move_to_host() noexcept;
++  // Moves pjrt tensor to host. It can throw, e.g. when the device runs out of
++  // memory, and the tensor is then as it was.
++  void move_to_host();
+ 
+   // Whether this is a buffer of one device holding the same data on every chip
+   // of the mesh in use (LoadedExecutableInstance::getOrCreateMeshDevice).
 diff --git a/pjrt_implementation/inc/utils/utils.h b/pjrt_implementation/inc/utils/utils.h
 --- a/pjrt_implementation/inc/utils/utils.h
 +++ b/pjrt_implementation/inc/utils/utils.h
@@ -65,7 +80,36 @@ diff --git a/pjrt_implementation/src/api/buffer_instance.cc b/pjrt_implementatio
      }
      const std::lock_guard<std::mutex> lock(s_copies_to_host_mutex);
      if (--s_copies_to_host_in_flight == 0)
-@@ -824,7 +825,8 @@ PJRT_Error *onBufferCopyToDevice(PJRT_Buffer_CopyToDevice_Args *args) {
+@@ -781,11 +782,23 @@ PJRT_Error *onBufferToHostBuffer(PJRT_Buffer_ToHostBuffer_Args *args) {
+     return nullptr;
+   }
+ 
+-  return *ErrorInstance::makeError(
+-              buffer->copyToHost(
+-                  args->dst, args->dst_size,
+-                  reinterpret_cast<EventInstance **>(&args->event)))
+-              .release();
++  // Reading a tiled tensor untilizes it on the device first, which allocates
++  // and can run out of memory, e.g. right after a program did. As for the
++  // copies to the device, the exception must not escape the C API.
++  tt_pjrt_status status;
++  try {
++    status = buffer->copyToHost(
++        args->dst, args->dst_size,
++        reinterpret_cast<EventInstance **>(&args->event));
++  } catch (const std::exception &error) {
++    return *ErrorInstance::makeError(utils::statusOfCurrentException(),
++                                     error.what())
++                .release();
++  }
++  if (auto error = ErrorInstance::makeError(status)) {
++    return *error.release();
++  }
++  return nullptr;
+ }
+ 
+ PJRT_Error *onBufferDelete(PJRT_Buffer_Delete_Args *args) {
+@@ -824,7 +837,8 @@ PJRT_Error *onBufferCopyToDevice(PJRT_Buffer_CopyToDevice_Args *args) {
          dst_device, dst_memory,
          reinterpret_cast<BufferInstance **>(&args->dst_buffer));
    } catch (const std::exception &error) {
@@ -75,7 +119,7 @@ diff --git a/pjrt_implementation/src/api/buffer_instance.cc b/pjrt_implementatio
                  .release();
    }
    if (auto error = ErrorInstance::makeError(status)) {
-@@ -855,7 +857,8 @@ PJRT_Error *onBufferCopyToMemory(PJRT_Buffer_CopyToMemory_Args *args) {
+@@ -855,7 +869,8 @@ PJRT_Error *onBufferCopyToMemory(PJRT_Buffer_CopyToMemory_Args *args) {
          dst_device, dst_memory,
          reinterpret_cast<BufferInstance **>(&args->dst_buffer));
    } catch (const std::exception &error) {
@@ -170,3 +214,46 @@ diff --git a/pjrt_implementation/src/api/loaded_executable_instance.cc b/pjrt_im
                  .release();
    }
    if (!tt_pjrt_status_is_ok(status) && !execute_errors.errors.empty()) {
+diff --git a/pjrt_implementation/src/api/tensor.cc b/pjrt_implementation/src/api/tensor.cc
+--- a/pjrt_implementation/src/api/tensor.cc
++++ b/pjrt_implementation/src/api/tensor.cc
+@@ -203,11 +203,9 @@ PjrtTensor::start_copy_to_host(BufferInstance *shard) {
+ //
+ // Additional note: for checking whether shard is nullptr, see comment in
+ // remove_shard().
+-void PjrtTensor::move_to_host() noexcept {
++void PjrtTensor::move_to_host() {
+   ZoneScoped;
+   const std::lock_guard<std::mutex> lock(m_state_mutex);
+-  // Kept host tensors carry the events of reads from the mesh being left.
+-  m_host_copies.clear();
+ 
+   // Shell-only tensors (deferred in distributed runtime) have no device-side
+   // data to move. This can happen legitimately if the runtime mesh is different
+@@ -219,17 +217,21 @@ void PjrtTensor::move_to_host() noexcept {
+ 
+   // A buffer of one device holds the same data on every chip of the mesh
+   // (LoadedExecutableInstance::getOrCreateMeshDevice); one chip's is read.
+-  if (on_every_chip()) {
+-    m_runtime_tensor = tt::runtime::getDeviceTensors(*m_runtime_tensor)[0];
+-  }
+-
++  // Reading a tiled tensor untilizes it on the device first, which allocates
++  // and can run out of memory. The tensor changes only once the read is done,
++  // so when it throws, the tensor is still on the device as it was.
++  const tt::runtime::Tensor source =
++      on_every_chip() ? tt::runtime::getDeviceTensors(*m_runtime_tensor)[0]
++                      : *m_runtime_tensor;
+   std::vector<tt::runtime::Tensor> tensors =
+-      tt::runtime::toHost(*m_runtime_tensor, /*untilize=*/true);
++      tt::runtime::toHost(source, /*untilize=*/true);
+ 
+   TT_FATAL(tensors.size() == m_shards.size() || tensors.size() == 1,
+            "Unexpected number of tensors after move to host: "
+            "tensors.size()={}, m_shards.size()={}",
+            tensors.size(), m_shards.size());
++  // Kept host tensors carry the events of reads from the mesh being left.
++  m_host_copies.clear();
+   m_runtime_tensor = std::move(tensors[0]);
+   m_checked_layout_id.reset();
+ 
