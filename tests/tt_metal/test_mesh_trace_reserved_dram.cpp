@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 #include <tt-metalium/allocator.hpp>
 #include <tt-metalium/distributed.hpp>
@@ -187,6 +188,52 @@ TEST_F(MeshTraceReservedDramTest, BufferInALaterTransientRegionMakesTheTraceUnsa
     EXPECT_TRUE(allocated_range(*buffer).overlaps(bank_range(mesh_device_.get(), second, size)));
     EXPECT_FALSE(mesh_device_->is_mesh_trace_replay_safe(trace_id));
     mesh_device_->release_mesh_trace(trace_id);
+}
+
+TEST_F(MeshTraceReservedDramTest, TraceBufferOnAnotherTracesTransientsMakesThatTraceUnsafe) {
+    // The first trace's transients take the free DRAM below its trace buffer, and the rest is filled, as when a
+    // trace is captured on a nearly full device. The second trace's buffer then only fits on the first trace's
+    // transients, below its DRAM high-water mark: tt-metal rejected that capture with TT_FATAL ("overlaps with DRAM
+    // activity captured by another live trace"). Now the first trace is unsafe to replay until the second one goes.
+    auto& cq = mesh_device_->mesh_command_queue();
+    const DeviceAddr num_banks = mesh_device_->allocator()->get_num_banks(BufferType::DRAM);
+    auto largest_free = [&] {
+        return mesh_device_->allocator()->get_statistics(BufferType::DRAM).largest_free_block_bytes;
+    };
+    // Leave room above the transient for the first trace's own buffer.
+    const DeviceAddr size = (largest_free() - 1024 * kPageSize) / kPageSize * kPageSize * num_banks;
+
+    const MeshTraceId first = BeginTraceCapture(mesh_device_.get(), cq.id());
+    DeviceAddr address = 0;
+    {
+        auto transient = create_dram_buffer(mesh_device_.get(), size);
+        address = transient->address();
+        EnqueueMeshWorkload(cq, blank_, false);
+    }
+    mesh_device_->end_mesh_trace(cq.id(), first);
+    const BankRange transient = bank_range(mesh_device_.get(), address, size);
+    ASSERT_TRUE(mesh_device_->is_mesh_trace_replay_safe(first));
+
+    std::vector<std::shared_ptr<MeshBuffer>> fillers;
+    while (largest_free() >= kPageSize) {
+        fillers.push_back(create_dram_buffer(mesh_device_.get(), largest_free() / kPageSize * kPageSize * num_banks));
+        ASSERT_FALSE(allocated_range(*fillers.back()).overlaps(transient));
+    }
+
+    const MeshTraceId second = BeginTraceCapture(mesh_device_.get(), cq.id());
+    EnqueueMeshWorkload(cq, blank_, false);
+    ASSERT_NO_THROW(mesh_device_->end_mesh_trace(cq.id(), second));
+    // The fillers avoided the reserved transients, so only the second trace's buffer can have taken them.
+    EXPECT_FALSE(mesh_device_->is_mesh_trace_replay_safe(first));
+    EXPECT_TRUE(mesh_device_->is_mesh_trace_replay_safe(second));
+    mesh_device_->replay_mesh_trace(cq.id(), second, false);
+    Finish(cq);
+
+    mesh_device_->release_mesh_trace(second);
+    EXPECT_TRUE(mesh_device_->is_mesh_trace_replay_safe(first));
+    mesh_device_->replay_mesh_trace(cq.id(), first, false);
+    Finish(cq);
+    mesh_device_->release_mesh_trace(first);
 }
 
 }  // namespace

@@ -1,0 +1,222 @@
+diff --git tt_metal/distributed/mesh_device.cpp tt_metal/distributed/mesh_device.cpp
+--- tt_metal/distributed/mesh_device.cpp
++++ tt_metal/distributed/mesh_device.cpp
+@@ -1729,6 +1729,10 @@
+         [](const auto& allocator_footprint) { return allocator_footprint.second.empty(); });
+ 
+     const DeviceAddr max_live_trace_high_water_mark = sub_device_manager_tracker_->get_max_trace_high_water_mark();
++    // The trace buffer must not land on this trace's own transients: the capture program replays the trace right
++    // away. If it only fits after the reserved transient DRAM is given up, keep this trace's part reserved.
++    mesh_allocator->pin_trace_dram_footprint(*trace_id);
++    auto unpin_on_exit = ttsl::make_cleanup([mesh_allocator]() { mesh_allocator->unpin_trace_dram_footprint(); });
+     MeshTrace::populate_mesh_buffer(
+         *(mesh_command_queues_[cq_id]),
+         trace_buffer,
+diff --git tt_metal/distributed/mesh_trace.cpp tt_metal/distributed/mesh_trace.cpp
+--- tt_metal/distributed/mesh_trace.cpp
++++ tt_metal/distributed/mesh_trace.cpp
+@@ -11,6 +11,7 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <cstddef>
++#include <exception>
+ #include <functional>
+ #include <iterator>
+ #include <memory>
+@@ -20,6 +21,7 @@
+ #include <vector>
+ 
+ #include <tt_stl/assert.hpp>
++#include <tt-logger/tt-logger.hpp>
+ #include <tt-metalium/experimental/allocation_context.hpp>
+ #include "buffer.hpp"
+ #include "buffer_types.hpp"
+@@ -92,64 +94,67 @@
+         .size = padded_size,
+     };
+ 
+-    // Trace storage is safe from every live trace: reserved BufferType::TRACE storage is disjoint from ordinary DRAM,
+-    // and dynamic top-down BufferType::DRAM storage is checked against every live trace's high-water mark below. The
+-    // "trace_storage" allocation context is explicitly recognized by the trace allocation tracker, which uses it to
+-    // exclude both forms from unsafe-allocation accounting (and from the tracking-disabled warning).
++    // Trace storage is safe from every live trace: reserved BufferType::TRACE storage is disjoint from ordinary DRAM.
++    // Dynamic top-down BufferType::DRAM storage is kept off this trace's own transients (end_mesh_trace pins their
++    // reservation while this buffer is allocated) and checked against them exactly below; a live trace whose
++    // transients it covers is no longer replay-safe (is_mesh_trace_replay_safe) and is captured again before its next
++    // replay. The "trace_storage" allocation context is explicitly recognized by the trace allocation tracker, which
++    // uses it to exclude both forms from unsafe-allocation accounting (and from the tracking-disabled warning).
+     {
+         auto trace_storage_context = tt::tt_metal::make_allocation_context_guard("trace_storage");
+-        trace_buffer->mesh_buffer =
+-            MeshBuffer::create(global_trace_buf_config, device_local_trace_buf_config, mesh_cq.device());
++        try {
++            trace_buffer->mesh_buffer =
++                MeshBuffer::create(global_trace_buf_config, device_local_trace_buf_config, mesh_cq.device());
++        } catch (const std::exception& error) {
++            if (trace_region_size != 0) {
++                throw;
++            }
++            TT_THROW(
++                "Not enough DRAM for the {} B trace buffer outside the DRAM that the trace uses for transient "
++                "buffers, which it must not overlap: {}",
++                padded_size,
++                error.what());
++        }
+     }
+ 
+-    // In dynamic allocation mode, validate that the new trace buffer is outside the replay footprint of every live
+-    // trace.
++    // Upstream compares the buffer's address with scalar high-water marks: everything below the highest DRAM address
++    // that this trace or any live trace touched while being captured. On a nearly full DRAM the top-down trace buffer
++    // lands below such a mark without touching any transient (or touches only another trace's), and the capture
++    // failed with TT_FATAL. The exact per-trace footprints (trace_allocation_state.patch) make the scalar marks
++    // unnecessary: only an overlap with this trace's own transients is unsafe, because the capture program replays
++    // the new trace at once without a replay-safety check.
+     trace_buffer->dram_high_water_mark = std::max(dram_allocation_high_water_mark, dram_deletion_high_water_mark);
+-    const DeviceAddr effective_high_water_mark = std::max({trace_buffer->dram_high_water_mark, max_live_trace_high_water_mark});
+-    if (trace_region_size == 0 && effective_high_water_mark > 0) {
+-        DeviceAddr trace_buffer_address = trace_buffer->mesh_buffer->address();
+-        if (trace_buffer_address < effective_high_water_mark) {
+-            // Determine which high water mark caused the overlap for a more specific error message
+-            bool allocation_overlap =
+-                dram_allocation_high_water_mark > 0 && trace_buffer_address < dram_allocation_high_water_mark;
+-            bool deletion_overlap =
+-                dram_deletion_high_water_mark > 0 && trace_buffer_address < dram_deletion_high_water_mark;
+-
+-            if (allocation_overlap && deletion_overlap) {
+-                TT_FATAL(
+-                    false,
+-                    "Trace buffer at address {} overlaps with DRAM activity during trace capture. "
+-                    "Allocation high water mark: {}, Deletion high water mark: {}. "
+-                    "Reduce allocations during trace capture or set a non-zero trace_region_size.",
+-                    trace_buffer_address,
+-                    dram_allocation_high_water_mark,
+-                    dram_deletion_high_water_mark);
+-            } else if (deletion_overlap) {
+-                TT_FATAL(
+-                    false,
+-                    "Trace buffer at address {} overlaps with buffers deallocated during trace capture "
+-                    "(deletion high water mark: {}). "
+-                    "Avoid deallocating DRAM buffers during trace capture or set a non-zero trace_region_size.",
+-                    trace_buffer_address,
+-                    dram_deletion_high_water_mark);
+-            } else if (allocation_overlap) {
+-                TT_FATAL(
+-                    false,
+-                    "Trace buffer at address {} overlaps with buffers allocated during trace capture "
+-                    "(allocation high water mark: {}). "
+-                    "Reduce allocations during trace capture or set a non-zero trace_region_size.",
+-                    trace_buffer_address,
+-                    dram_allocation_high_water_mark);
+-            } else {
++    if (trace_region_size == 0) {
++        const DeviceAddr trace_buffer_address = trace_buffer->mesh_buffer->address();
++        const Buffer* backing_buffer = trace_buffer->mesh_buffer->get_backing_buffer();
++        const DeviceAddr trace_buffer_end =
++            trace_buffer_address +
++            (backing_buffer != nullptr ? backing_buffer->aligned_size_per_bank() : trace_buffer->mesh_buffer->size());
++        AllocatorImpl* mesh_allocator = mesh_cq.device()->allocator_impl().get();
++        for (const auto& [allocator, footprint] : trace_buffer->allocation_footprints) {
++            if (allocator != mesh_allocator) {
++                continue;
++            }
++            for (const BankManager::AllocationRegion& region : footprint.dram) {
+                 TT_FATAL(
+-                    false,
+-                    "Trace buffer at address {} overlaps with DRAM activity captured by another live trace "
+-                    "(maximum live trace high water mark: {}). "
+-                    "Release the existing trace before capturing this trace or set a non-zero trace_region_size.",
++                    !(region.begin < trace_buffer_end && trace_buffer_address < region.end),
++                    "Trace buffer [{}, {}) overlaps DRAM [{}, {}) that the trace itself uses for transient buffers, "
++                    "so replaying it would overwrite its own commands.",
+                     trace_buffer_address,
+-                    max_live_trace_high_water_mark);
++                    trace_buffer_end,
++                    region.begin,
++                    region.end);
+             }
+         }
++        if (trace_buffer_address < std::max(trace_buffer->dram_high_water_mark, max_live_trace_high_water_mark)) {
++            log_debug(
++                tt::LogMetal,
++                "Trace buffer at {} is below a DRAM high-water mark (own {}, live traces {}); live traces whose "
++                "transients it covers are captured again before their next replay",
++                trace_buffer_address,
++                trace_buffer->dram_high_water_mark,
++                max_live_trace_high_water_mark);
++        }
+     }
+ 
+     std::unordered_map<MeshCoordinateRange, uint32_t> write_offset_per_device_range = {};
+diff --git tt_metal/impl/allocator/allocator.cpp tt_metal/impl/allocator/allocator.cpp
+--- tt_metal/impl/allocator/allocator.cpp
++++ tt_metal/impl/allocator/allocator.cpp
+@@ -81,13 +81,19 @@
+         config_->disable_interleaved);
+     // Without the transient DRAM reserved for captured traces a buffer would not fit: give it up rather than fail,
+     // until the next capture or trace release reserves it again. A trace whose transients the buffer overlaps is
+-    // captured again before its next replay. Runs with mutex_ held.
++    // captured again before its next replay. The pinned trace, whose own buffer is being allocated, keeps its part:
++    // it is replayed right after without that check. Runs with mutex_ held.
+     dram_manager_->set_out_of_memory_handler([this] {
+         if (trace_dram_reservations_.empty()) {
+             return false;
+         }
+         log_warning(tt::LogMetal, "Releasing the transient DRAM reserved for captured traces to fit a DRAM buffer");
+         this->release_trace_dram_reservations();
++        if (pinned_trace_id_.has_value()) {
++            if (auto it = trace_dram_footprints_.find(*pinned_trace_id_); it != trace_dram_footprints_.end()) {
++                trace_dram_reservations_ = dram_manager_->reserve_free_regions(it->second);
++            }
++        }
+         return true;
+     });
+     for (uint32_t bank_id = 0; bank_id < config_->num_dram_channels; bank_id++) {
+@@ -708,6 +714,16 @@
+     this->release_trace_dram_reservations();
+ }
+ 
++void AllocatorImpl::pin_trace_dram_footprint(uint32_t trace_id) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    pinned_trace_id_ = trace_id;
++}
++
++void AllocatorImpl::unpin_trace_dram_footprint() {
++    std::lock_guard<std::mutex> lock(mutex_);
++    pinned_trace_id_.reset();
++}
++
+ void AllocatorImpl::refresh_trace_dram_reservations() {
+     this->release_trace_dram_reservations();
+     for (const auto& [trace_id, footprint] : trace_dram_footprints_) {
+diff --git tt_metal/impl/allocator/allocator.hpp tt_metal/impl/allocator/allocator.hpp
+--- tt_metal/impl/allocator/allocator.hpp
++++ tt_metal/impl/allocator/allocator.hpp
+@@ -17,6 +17,7 @@
+ #include "impl/allocator/bank_manager.hpp"
+ #include "impl/allocator/persistent_l1_arena.hpp"
+ #include <map>
++#include <optional>
+ 
+ namespace tt::tt_metal {
+ 
+@@ -152,6 +153,10 @@
+     void remove_trace_dram_footprint(uint32_t trace_id);
+     // Frees the pool while a trace is captured, so the new trace's transients reuse it.
+     void suspend_trace_dram_reservations();
++    // While a trace's own buffer is allocated after its capture, keeps that trace's transient DRAM reserved even
++    // when the rest of the pool is given up to fit an allocation.
++    void pin_trace_dram_footprint(uint32_t trace_id);
++    void unpin_trace_dram_footprint();
+ 
+     // what does clear even mean on an allocator???
+     void clear();
+@@ -223,6 +228,8 @@
+     // DRAM footprints of live traces, and the parts of them currently reserved.
+     std::map<uint32_t, BankManager::AllocationFootprint> trace_dram_footprints_;
+     BankManager::AllocationFootprint trace_dram_reservations_;
++    // The trace whose reservation the out-of-memory handler keeps (pin_trace_dram_footprint).
++    std::optional<uint32_t> pinned_trace_id_;
+     // Releases the reservations and reserves the free parts of every live trace's footprint again.
+     void refresh_trace_dram_reservations();
+     void release_trace_dram_reservations();
