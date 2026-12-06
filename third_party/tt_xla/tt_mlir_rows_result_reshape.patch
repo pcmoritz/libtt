@@ -1,6 +1,6 @@
 --- a/lib/Dialect/TTNN/Transforms/TTNNLayout.cpp
 +++ b/lib/Dialect/TTNN/Transforms/TTNNLayout.cpp
-@@ -238,6 +238,22 @@
+@@ -238,6 +238,23 @@
    if (mlir::isa<ttir::RowsGatherOp, ttir::RowsScatterOp>(op)) {
      return true;
    }
@@ -8,15 +8,16 @@
 +  // using it tilize the reshaped tensor. Tilizing the rows op's result first
 +  // would pad a unit row dimension to 32 rows: a column scatter's [N, 1, M]
 +  // result would take 32 times the memory of the [N, M] tensor it is
-+  // reshaped to. A reshape the function returns keeps tiling its input: the
-+  // function's results are tilized after the program's last op, which moves
-+  // uint8 through the host, and a traced program can't do that.
++  // reshaped to. That holds for a reshape the function returns, too, which
++  // the return's to_layout tilizes on the device, as it does every data type
++  // here (uint8 too, tt_mlir_uint8_device_layout.patch). torch_tpu runs an
++  // eager scatter as a program of its own, whose result is that reshape:
++  // miles' cross-entropy backward, softmax.scatter_add_ on a [512, 1, 151936]
++  // f32 chunk at 4,096 tokens, asked for a 9.96 GB tiled buffer for its
++  // 311 MB result.
 +  if (auto reshape = mlir::dyn_cast<ttir::ReshapeOp>(op)) {
 +    Operation *input = reshape.getInput().getDefiningOp();
-+    if (input && mlir::isa<ttir::RowsGatherOp, ttir::RowsScatterOp>(input) &&
-+        llvm::none_of(op->getUsers(), [](Operation *user) {
-+          return mlir::isa<func::ReturnOp>(user);
-+        })) {
++    if (input && mlir::isa<ttir::RowsGatherOp, ttir::RowsScatterOp>(input)) {
 +      return true;
 +    }
 +  }
