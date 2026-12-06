@@ -64,6 +64,12 @@ The settings that matter:
   buffers, and a pool sized by the memory fraction alone has not been tried.
 - `--tpu-compile-bs` and `--tpu-compile-tokens` choose the shapes compiled at
   startup. Every other shape fails once the server is up.
+- `--disable-radix-cache` for outputs that must repeat bitwise. A request
+  whose first pages are in the prefix cache prefills only its other tokens,
+  in a smaller token bucket, which Tenstorrent chips don't compute bitwise
+  like a full prefill, so a greedy output can change once its prompt is
+  cached. Weight updates (`update_weights_from_disk`) flush the cache, so no
+  prefix computed under earlier weights is reused either way.
 
 ## Speed
 
