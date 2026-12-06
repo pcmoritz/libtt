@@ -1,0 +1,77 @@
+diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_binary_pow.h tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_binary_pow.h
+--- tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_binary_pow.h
++++ tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_binary_pow.h
+@@ -18,6 +18,25 @@
+ namespace sfpu {
+ 
+ /**
++ * @brief The NaN cases of base**pow, which the log2/exp2 bodies below get wrong: they read a
++ * NaN base as 2**128 times its mantissa and give a NaN pow no special case, so pow(NaN, 2)
++ * came out +inf. As in IEEE 754 (and C's pow), a NaN in either operand gives NaN, except that
++ * pow(x, +/-0) = 1 and pow(1, y) = 1 for every x and y, NaN and infinities included.
++ */
++sfpi_inline sfpi::vFloat _sfpu_binary_power_nan_(sfpi::vFloat base, sfpi::vFloat pow, sfpi::vFloat y) {
++    // Flat v_ifs: the sfpi compiler rejects an || of the compound is_nan conditions.
++    v_if(sfpi::is_nan(base)) { y = std::numeric_limits<float>::quiet_NaN(); }
++    v_endif;
++    v_if(sfpi::is_nan(pow)) { y = std::numeric_limits<float>::quiet_NaN(); }
++    v_endif;
++    v_if(sfpi::abs(pow) == 0.f) { y = 1.0f; }
++    v_endif;
++    v_if(base == 1.f) { y = 1.0f; }
++    v_endif;
++    return y;
++}
++
++/**
+  * @brief Computes base raised to the power of pow (base**pow)
+  *
+  * This function implements binary exponentiation using a polynomial approximation algorithm
+@@ -164,7 +183,8 @@
+         y = sfpi::convert<sfpi::vFloat16b>(y, sfpi::RoundMode::Nearest);
+     }
+ 
+-    return y;
++    // After the rounding above, which turns a NaN into an infinity.
++    return _sfpu_binary_power_nan_(base, pow, y);
+ }
+ 
+ /**
+@@ -172,7 +192,8 @@
+  *
+  * Same two-step log2/exp2 shape as _sfpu_binary_power_21f_, but with a wider log. The
+  * zero-base block below is fp32-only: _sfpu_binary_power_21f_ still carries the original
+- * one verbatim, so on a bf16 DST pow(0, NaN) returns +0 and pow(0, pow < 0) writes NaN.
++ * one verbatim, so on a bf16 DST pow(0, pow < 0) writes NaN, which the rounding to bf16
++ * turns into +inf. Both bodies end in _sfpu_binary_power_nan_ for NaN operands.
+  * See #53922, deferred there on tt-llk#675.
+  *
+  * @param base The base value (sfpi::vFloat vector), can be any floating point number
+@@ -304,9 +325,13 @@
+     // Checking out_exp (already needed by setexp) instead of keeping the float s live
+     // across the exp helper avoids pushing this kernel past the SFPU register-allocator
+     // budget (reload-insn ICE); out_exp >= 255 is equivalent to s >= 128.
++    // The clamp keeps k >= -127, but with 2**frac < 1 there out_exp is -1, which setexp wraps to
++    // 255 as well: pow(x, 2) was NaN for x within a few ulps of 2**-63.5. Flush it to 0, as the
++    // device flushes every result below the normal range.
+     sfpi::vInt out_exp = sfpi::exexp(y, sfpi::ExponentMode::Biased) + k_int;
+     y = sfpi::setexp(y, out_exp);
+     v_if(out_exp >= 255) { y = std::numeric_limits<float>::infinity(); }
++    v_elseif(out_exp < 0) { y = 0.0f; }
+     v_endif;
+ 
+     // |pow| removes a -0 exponent: convert<vSMag16> would round trip that back to something the
+@@ -357,12 +382,10 @@
+             y = sfpi::copysgn(sfpi::vFloat(std::numeric_limits<float>::infinity()), y);
+         }
+         v_endif;
+-        v_if(sfpi::is_nan(pow)) { y = std::numeric_limits<float>::quiet_NaN(); }
+-        v_endif;
+     }
+     v_endif;
+ 
+-    return y;
++    return _sfpu_binary_power_nan_(base, pow, y);
+ }
+ 
+ template <bool is_fp32_dest_acc_en>
