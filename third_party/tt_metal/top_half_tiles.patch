@@ -161,7 +161,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_f
  #include <tt-metalium/tensor_accessor_args.hpp>
  #include "ttnn/operations/eltwise/binary/common/binary_op_utils.hpp"
  #include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
-@@ -927,9 +928,22 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
+@@ -1001,9 +1002,22 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
                                      : raw_bfloat16_output ? unary::utils::raw_16bit_sfpu_format
                                                            : cb_dataformat_for(c_dtype);
  
@@ -187,7 +187,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_f
  
      // we parallelize the computation across the output tiles
      const CoreRangeSet all_device_cores =
-@@ -949,6 +963,10 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
+@@ -1023,6 +1037,10 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
                                 : OpConfig(op_type, std::in_place_type<OpConfig::FpuBinaryOp>, a_dtype, op_params);
  
      auto compute_kernel_defines = op_config.as_defines(is_fp16_comparison ? DataType::FLOAT32 : a_dtype);
@@ -198,7 +198,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_f
  
      // Quant/requant rounding depends on the output dtype. For uint8, we need fp32->uint8 rounding instead
      // of the default fp32->int8. The packer narrows the int32 SFPU result to uint8.
-@@ -1156,6 +1174,7 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
+@@ -1230,6 +1248,7 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
                  .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_0),
                  .data_format = a_data_format,
                  .page_size = a_single_tile_size,
@@ -206,7 +206,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_f
              }}},
              .buffer = a_sharded ? a_buffer : nullptr,
          });
-@@ -1166,7 +1185,7 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
+@@ -1240,7 +1259,7 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
              is_sfpu_op
                  ? (promote_narrow_float_inputs && a_dtype == DataType::FLOAT16 ? tt::DataFormat::Float32 : a_data_format)
                         : (op_has_exp ? tt::DataFormat::Float16_b : a_data_format);
@@ -215,7 +215,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_f
          desc.cbs.push_back(CBDescriptor{
              .total_size = a_intermediate_single_tile_size * num_tiles_per_cycle,
              .core_ranges = all_device_cores,
-@@ -1174,6 +1193,7 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
+@@ -1248,6 +1267,7 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
                  .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_3),
                  .data_format = a_intermediate_format,
                  .page_size = a_intermediate_single_tile_size,
@@ -223,7 +223,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_f
              }}},
          });
      }
-@@ -1188,6 +1208,7 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
+@@ -1262,6 +1282,7 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
                  .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_1),
                  .data_format = b_data_format,
                  .page_size = b_single_tile_size,
@@ -231,7 +231,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_f
              }}},
              .buffer = b_sharded ? b_buffer : nullptr,
          });
-@@ -1198,7 +1219,7 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
+@@ -1272,7 +1293,7 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
              is_sfpu_op
                  ? (promote_narrow_float_inputs && b_dtype == DataType::FLOAT16 ? tt::DataFormat::Float32 : b_data_format)
                         : (op_has_exp ? tt::DataFormat::Float16_b : b_data_format);
@@ -240,7 +240,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_f
          desc.cbs.push_back(CBDescriptor{
              .total_size = b_intermediate_single_tile_size * num_tiles_per_cycle,
              .core_ranges = all_device_cores,
-@@ -1206,6 +1227,7 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
+@@ -1280,6 +1301,7 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
                  .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_4),
                  .data_format = b_intermediate_format,
                  .page_size = b_intermediate_single_tile_size,
@@ -248,7 +248,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_f
              }}},
          });
      }
-@@ -1249,6 +1271,7 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
+@@ -1323,6 +1345,7 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
                  .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_16),
                  .data_format = c_pack_data_format,
                  .page_size = c_single_tile_size,
@@ -267,12 +267,12 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/unary/device/unary_device_operation.
  #include "ttnn/device_operation.hpp"
  #include "ttnn/operation.hpp"
  #include "ttnn/tensor/tensor_utils.hpp"
-@@ -415,7 +416,9 @@ ttsl::hash::hash_t UnaryDeviceOperation::compute_program_hash(
-             output_spec, tensor_args.output_tensor.has_value() ? &*tensor_args.output_tensor : nullptr, "output"),
-         src_shard_vol,
+@@ -418,7 +419,9 @@ ttsl::hash::hash_t UnaryDeviceOperation::compute_program_hash(
          dst_shard_vol,
--        interleaved_tiles);
-+        interleaved_tiles,
+         interleaved_tiles,
+         // The DRAM read flow selects kernel defines, dataflow buffers and semaphores.
+-        get_dram_read_plan(attributes.op_chain, input_tensor, output_spec, attributes.worker_grid).flow);
++        get_dram_read_plan(attributes.op_chain, input_tensor, output_spec, attributes.worker_grid).flow,
 +        // libtt: rows in the top halves of their tiles take 16x32 tiles.
 +        ttnn::operations::top_half_tile(input_tensor.tensor_spec(), output_spec));
  }
@@ -289,7 +289,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/unary/device/unary_program_factory.c
  #include <algorithm>
  #include <tt-metalium/bfloat16.hpp>
  #include <tt-metalium/host_api.hpp>
-@@ -478,8 +479,11 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
+@@ -511,8 +512,11 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
  
      const bool is_row_major = input.layout() == Layout::ROW_MAJOR;
  
@@ -302,7 +302,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/unary/device/unary_program_factory.c
      DataFormat dfb_data_format_output =
          promote_narrow_float && !use_native_fp16_pack ? raw_16bit_sfpu_format : cb_dataformat_for(output.dtype());
      if (uses_raw_bits) {
-@@ -487,7 +491,7 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
+@@ -520,7 +524,7 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
          // Unsigned semantics therefore apply to both unpacking and packing.
          dfb_data_format_output = input.element_size() == sizeof(uint16_t) ? DataFormat::UInt16 : DataFormat::UInt32;
      }
@@ -311,7 +311,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/unary/device/unary_program_factory.c
  
      const auto shard_specs = get_shard_specs(input.tensor_spec(), output.tensor_spec());
      const bool has_sharding = shard_specs.has_value();
-@@ -536,6 +540,10 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
+@@ -572,6 +576,10 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
      const bool math_approx_mode = false;
      std::map<std::string, std::string> unary_defines = get_block_defines(compute_ops_chain, "0", "0", input.dtype());
      add_input_dtype_defines(input.dtype(), unary_defines);
@@ -322,15 +322,15 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/unary/device/unary_program_factory.c
      const bool logit_clamp_enabled = pack_first_op_scalars(ops_chain[0], input.dtype(), packed_scalar1, packed_scalar2);
  
      const std::string compute_path = fmt::format(
-@@ -552,6 +560,7 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
-         .entry_size = input_dfb_page_size,
-         .num_entries = src_num_tiles_per_shard.value_or(2),
+@@ -589,6 +597,7 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
+         // Two bursts, so the next burst moves while compute works on the last one.
+         .num_entries = src_num_tiles_per_shard.value_or(2 * read_burst(plan.flow)),
          .data_format_metadata = dfb_data_format_for_input,
 +        .tile_format_metadata = half_tile,
          .borrowed_from = src_sharded ? std::optional<TensorParamName>(INPUT) : std::nullopt,
      });
  
-@@ -561,6 +570,7 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
+@@ -598,6 +607,7 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
              .entry_size = input_dfb_page_size,
              .num_entries = 2,
              .data_format_metadata = dfb_data_format,
@@ -338,9 +338,9 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/unary/device/unary_program_factory.c
          });
      }
  
-@@ -569,6 +579,7 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
+@@ -606,6 +616,7 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
          .entry_size = output_dfb_page_size,
-         .num_entries = dst_num_tiles_per_shard.value_or(2),
+         .num_entries = dst_num_tiles_per_shard.value_or(2 * write_burst(plan.flow)),
          .data_format_metadata = dfb_data_format_output,
 +        .tile_format_metadata = half_tile,
          .borrowed_from = dst_sharded ? std::optional<TensorParamName>(OUTPUT) : std::nullopt,

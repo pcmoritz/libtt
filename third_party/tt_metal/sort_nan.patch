@@ -1,76 +1,6 @@
 diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h
 --- tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h
 +++ tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h
-@@ -98,10 +98,12 @@ inline void calculate_topk_stamp_tile_rank_range(std::uint32_t dst_tile_index, s
-     _topk_stamp_tile_rank_range_<largest, TAG_BITS>(dst_tile_index, rank_base);
- }
- 
--template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
-+template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, bool canonicalize_nan = false>
- inline void calculate_topk_canonicalize_negzero() {
-     if constexpr (is_fp32_dest_acc_en && !TOPK_UINT16_IN_FP32_DEST) {
--        _topk_canonicalize_negzero_value_tiles_();
-+        _topk_canonicalize_negzero_value_tiles_<canonicalize_nan>();
-+    } else if constexpr (canonicalize_nan && !is_fp32_dest_acc_en) {
-+        _topk_canonicalize_negzero_value_tiles_<true, /*IS_32BIT_DEST=*/false>();
-     }
- }
- 
-diff --git tt_metal/hw/ckernels/quasar/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h tt_metal/hw/ckernels/quasar/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h
---- tt_metal/hw/ckernels/quasar/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h
-+++ tt_metal/hw/ckernels/quasar/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h
-@@ -128,7 +128,7 @@ inline void calculate_topk_stamp_tile_rank_range(std::uint32_t /*dst_tile_index*
-     static_assert(!APPROXIMATION_MODE && APPROXIMATION_MODE, "Rank-stamped stable TopK is not supported on Quasar");
- }
- 
--template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
-+template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, bool canonicalize_nan = false>
- inline void calculate_topk_canonicalize_negzero() {}
- 
- // Load 8 lanes (one value LREG pair + one index LREG pair) from Dest at runtime offsets.
-diff --git tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h
---- tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h
-+++ tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h
-@@ -98,10 +98,12 @@ inline void calculate_topk_stamp_tile_rank_range(std::uint32_t dst_tile_index, s
-     _topk_stamp_tile_rank_range_<largest, TAG_BITS>(dst_tile_index, rank_base);
- }
- 
--template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
-+template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, bool canonicalize_nan = false>
- inline void calculate_topk_canonicalize_negzero() {
-     if constexpr (is_fp32_dest_acc_en && !TOPK_UINT16_IN_FP32_DEST) {
--        _topk_canonicalize_negzero_value_tiles_();
-+        _topk_canonicalize_negzero_value_tiles_<canonicalize_nan>();
-+    } else if constexpr (canonicalize_nan && !is_fp32_dest_acc_en) {
-+        _topk_canonicalize_negzero_value_tiles_<true, /*IS_32BIT_DEST=*/false>();
-     }
- }
- 
-diff --git tt_metal/hw/inc/api/compute/topk.h tt_metal/hw/inc/api/compute/topk.h
---- tt_metal/hw/inc/api/compute/topk.h
-+++ tt_metal/hw/inc/api/compute/topk.h
-@@ -365,14 +365,16 @@ ALWI void topk_stamp_tile_rank_range(uint32_t idst, uint32_t dst_tile_index, uin
-  * Folds -0.0 into +0.0 in the two freshly loaded value tiles of a comparator-stable slab, so the
-  * sign-magnitude network treats both zeros as one tie class. Call once per fresh slab, before its
-  * first topk_local_sort, when stable_sort=true. No-op unless values are fp32-family in 32-bit DEST.
-+ * canonicalize_nan also folds every NaN but the sort padding word 0x7FFFFFFF into one quiet NaN, and
-+ * then also runs on bfloat16 values in 16-bit DEST.
-  */
--template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
-+template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, bool canonicalize_nan = false>
- ALWI void topk_canonicalize_negzero_values(uint32_t idst) {
-     MATH(SFPU_UNARY_CALL(
-         DST_SYNC_MODE,
-         is_fp32_dest_acc_en,
-         calculate_topk_canonicalize_negzero,
--        (true /* APPROXIMATE */, is_fp32_dest_acc_en),
-+        (true /* APPROXIMATE */, is_fp32_dest_acc_en, canonicalize_nan),
-         idst,
-         VectorMode::RC_custom));
- }
-diff --git tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/ckernel_sfpu_topk.h tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/ckernel_sfpu_topk.h
---- tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/ckernel_sfpu_topk.h
-+++ tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/ckernel_sfpu_topk.h
 @@ -900,21 +900,44 @@ inline void bitonic_topk_inc_x4_dest(std::uint32_t inc, bool cr)
  // fused packed keys never take the comparator-stable path (their bf16 slab is widened into
  // 32-bit DEST by the same SrcA datacopy, which canonicalizes +-0 before the fuse -- silicon-probed).
@@ -118,9 +48,36 @@ diff --git tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/ckernel_sfpu_topk.h 
      }
      set_dst_write_addr(0);
      TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
-diff --git tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/sfpu/ckernel_sfpu_topk.h tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/sfpu/ckernel_sfpu_topk.h
---- tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/sfpu/ckernel_sfpu_topk.h
-+++ tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/sfpu/ckernel_sfpu_topk.h
+@@ -1755,10 +1778,12 @@ inline void calculate_topk_stamp_tile_rank_range(std::uint32_t dst_tile_index, s
+     _topk_stamp_tile_rank_range_<largest, TAG_BITS>(dst_tile_index, rank_base);
+ }
+ 
+-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
++template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, bool canonicalize_nan = false>
+ inline void calculate_topk_canonicalize_negzero() {
+     if constexpr (is_fp32_dest_acc_en && !TOPK_UINT16_IN_FP32_DEST) {
+-        _topk_canonicalize_negzero_value_tiles_();
++        _topk_canonicalize_negzero_value_tiles_<canonicalize_nan>();
++    } else if constexpr (canonicalize_nan && !is_fp32_dest_acc_en) {
++        _topk_canonicalize_negzero_value_tiles_<true, /*IS_32BIT_DEST=*/false>();
+     }
+ }
+ 
+diff --git tt_metal/hw/ckernels/quasar/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h tt_metal/hw/ckernels/quasar/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h
+--- tt_metal/hw/ckernels/quasar/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h
++++ tt_metal/hw/ckernels/quasar/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h
+@@ -134,7 +134,7 @@ inline void calculate_topk_stamp_tile_rank_range(std::uint32_t /*dst_tile_index*
+     static_assert(!APPROXIMATION_MODE && APPROXIMATION_MODE, "Rank-stamped stable TopK is not supported on Quasar");
+ }
+ 
+-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
++template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, bool canonicalize_nan = false>
+ inline void calculate_topk_canonicalize_negzero() {}
+ 
+ // Load 8 lanes (one value LREG pair + one index LREG pair) from Dest at runtime offsets.
+diff --git tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h
+--- tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h
++++ tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h
 @@ -904,21 +904,44 @@ inline void bitonic_topk_inc_x4_dest(std::uint32_t inc, bool cr)
  // fused packed keys never take the comparator-stable path (their bf16 slab is widened into
  // 32-bit DEST by the same SrcA datacopy, which canonicalizes +-0 before the fuse -- silicon-probed).
@@ -168,6 +125,43 @@ diff --git tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/sfpu/ckernel_sfpu_topk.
      }
      set_dst_write_addr(0);
      TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+@@ -1716,10 +1739,12 @@ inline void calculate_topk_stamp_tile_rank_range(std::uint32_t dst_tile_index, s
+     _topk_stamp_tile_rank_range_<largest, TAG_BITS>(dst_tile_index, rank_base);
+ }
+ 
+-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
++template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, bool canonicalize_nan = false>
+ inline void calculate_topk_canonicalize_negzero() {
+     if constexpr (is_fp32_dest_acc_en && !TOPK_UINT16_IN_FP32_DEST) {
+-        _topk_canonicalize_negzero_value_tiles_();
++        _topk_canonicalize_negzero_value_tiles_<canonicalize_nan>();
++    } else if constexpr (canonicalize_nan && !is_fp32_dest_acc_en) {
++        _topk_canonicalize_negzero_value_tiles_<true, /*IS_32BIT_DEST=*/false>();
+     }
+ }
+ 
+diff --git tt_metal/hw/inc/api/compute/topk.h tt_metal/hw/inc/api/compute/topk.h
+--- tt_metal/hw/inc/api/compute/topk.h
++++ tt_metal/hw/inc/api/compute/topk.h
+@@ -365,14 +365,16 @@ ALWI void topk_stamp_tile_rank_range(uint32_t idst, uint32_t dst_tile_index, uin
+  * Folds -0.0 into +0.0 in the two freshly loaded value tiles of a comparator-stable slab, so the
+  * sign-magnitude network treats both zeros as one tie class. Call once per fresh slab, before its
+  * first topk_local_sort, when stable_sort=true. No-op unless values are fp32-family in 32-bit DEST.
++ * canonicalize_nan also folds every NaN but the sort padding word 0x7FFFFFFF into one quiet NaN, and
++ * then also runs on bfloat16 values in 16-bit DEST.
+  */
+-template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
++template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, bool canonicalize_nan = false>
+ ALWI void topk_canonicalize_negzero_values(uint32_t idst) {
+     MATH(SFPU_UNARY_CALL(
+         DST_SYNC_MODE,
+         is_fp32_dest_acc_en,
+         calculate_topk_canonicalize_negzero,
+-        (true /* APPROXIMATE */, is_fp32_dest_acc_en),
++        (true /* APPROXIMATE */, is_fp32_dest_acc_en, canonicalize_nan),
+         idst,
+         VectorMode::RC_custom));
+ }
 diff --git ttnn/cpp/ttnn/operations/data_movement/sort/device/kernels/compute/sort_common.hpp ttnn/cpp/ttnn/operations/data_movement/sort/device/kernels/compute/sort_common.hpp
 --- ttnn/cpp/ttnn/operations/data_movement/sort/device/kernels/compute/sort_common.hpp
 +++ ttnn/cpp/ttnn/operations/data_movement/sort/device/kernels/compute/sort_common.hpp

@@ -1,0 +1,47 @@
+diff --git ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_multicore_reuse_mcast_1d_program_factory.cpp ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_multicore_reuse_mcast_1d_program_factory.cpp
+--- ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_multicore_reuse_mcast_1d_program_factory.cpp
++++ ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_multicore_reuse_mcast_1d_program_factory.cpp
+@@ -72,10 +72,16 @@ static void reserve_multicast_tail(
+     Group<WorkUnitSpec>& work_units,
+     const CoreRangeSet& idle_cores,
+     const DFBSpecName& dfb,
++    tt::DataFormat dfb_format,
+     const DataMovementHardwareConfig& dm_config) {
+     if (idle_cores.num_cores() == 0) {
+         return;
+     }
++    // Blackhole rejects a compute kernel with a 16-bit Dest on a core with an FP8 buffer. The consumer
++    // does no math, so only that check sets its Dest width (32-bit for every buffer would make a
++    // Float32 one need an unpack mode).
++    tt::tt_metal::experimental::ComputeHardwareConfig consumer_hw{};
++    consumer_hw.enable_32_bit_dest = tt::is_fp8_format(dfb_format);
+     const KernelSpecName producer{"mcast_tail_producer"};
+     const KernelSpecName consumer{"mcast_tail_consumer"};
+     kernels.push_back(KernelSpec{
+@@ -90,7 +96,7 @@ static void reserve_multicast_tail(
+         .source = "ttnn/cpp/ttnn/operations/matmul/device/kernels/compute/mcast_tail_reservation.cpp",
+         .dfb_bindings = {DFBBinding{
+             .dfb_spec_name = dfb, .accessor_name = "reserved", .endpoint_type = DFBEndpointType::CONSUMER}},
+-        .hw_config = tt::tt_metal::experimental::ComputeHardwareConfig{},
++        .hw_config = consumer_hw,
+     });
+     work_units.push_back(WorkUnitSpec{
+         .name = "multicast_tail_storage", .kernels = {producer, consumer}, .target_nodes = idle_cores});
+@@ -4624,7 +4630,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
+     }
+ 
+     reserve_multicast_tail(
+-        kernels, work_units, mcast_storage_cores.subtract(all_cores), IN0_DFB, in0_sender_hw_config);
++        kernels, work_units, mcast_storage_cores.subtract(all_cores), IN0_DFB, in0_data_format, in0_sender_hw_config);
+ 
+     ////////////////////////////////////////////////////////////////////////////
+     //                      Tensor parameters
+@@ -6261,7 +6267,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
+     }
+ 
+     reserve_multicast_tail(
+-        kernels, work_units, mcast_storage_cores.subtract(all_cores), IN1_DFB, in1_writer_hw_config);
++        kernels, work_units, mcast_storage_cores.subtract(all_cores), IN1_DFB, in1_data_format, in1_writer_hw_config);
+ 
+     ////////////////////////////////////////////////////////////////////////////
+     //                      Tensor parameters

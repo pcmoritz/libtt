@@ -254,7 +254,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_device_op
      bool is_quant_op = ttnn::operations::binary::utils::is_quant_op(binary_op_type);
      bool is_where_op =
          (binary_op_type == ttnn::operations::binary_ng::BinaryOpType::WHERE_TTS ||
-@@ -849,8 +854,9 @@ ttnn::operations::binary_ng::BinaryNgDeviceOperation::tensor_return_value_t bina
+@@ -848,8 +853,9 @@ ttnn::operations::binary_ng::BinaryNgDeviceOperation::tensor_return_value_t bina
          fast_and_approximate_mode,
          output_tensor ? output_tensor->dtype() : output_dtype.value_or(dtype_a),
          input_tensor_a.device()->arch());
@@ -263,12 +263,12 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_device_op
 -        binary_op_type, dtype_a, dtype_a, fast_and_approximate_mode.value_or(false)));
 +        binary_op_type, dtype_a, dtype_a, dtype_c, fast_and_approximate_mode.value_or(false)));
      bool is_quant_op = ttnn::operations::binary::utils::is_quant_op(binary_op_type);
-     MemoryConfig mem_config_actual = memory_config.value_or(
-         output_tensor.has_value() ? output_tensor->memory_config() : input_tensor_a.memory_config());
+     // A preallocated output's own config takes precedence over any memory_config passed alongside it
+     MemoryConfig mem_config_actual = output_tensor.has_value() ? output_tensor->memory_config()
 diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_factory.cpp ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_factory.cpp
-@@ -879,6 +879,14 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
+@@ -953,6 +953,14 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
                              !is_block_float(a_dtype))                ? a_dtype
                                                                      : DataType::BFLOAT16;
      const auto c_dtype = c.dtype();
@@ -283,7 +283,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_f
      // Int8 input (dequant/requant operand A) is read through the UInt8 unpacker.
      const auto a_data_format = cb_dataformat_for(a_dtype);
      const auto b_data_format = datatype_to_dataformat_converter(b_dtype);
-@@ -1051,8 +1059,9 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
+@@ -1125,8 +1133,9 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
      // tiles a compute batch may hold in DST (below), not only the compute kernel config.
      const bool fp32_dest_acc_en =
          c_data_format == tt::DataFormat::UInt32 || c_data_format == tt::DataFormat::Int32 ||
@@ -295,7 +295,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_f
          c_data_format == tt::DataFormat::Float32 || a_data_format == tt::DataFormat::Float32 ||
          b_data_format == tt::DataFormat::Float32 ||
          (a_data_format == tt::DataFormat::Int32 && b_data_format == tt::DataFormat::Int32) ||
-@@ -1260,7 +1269,7 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
+@@ -1361,7 +1370,7 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
      std::vector<tt::tt_metal::UnpackToDestMode> unpack_to_dest_mode(
          NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
  

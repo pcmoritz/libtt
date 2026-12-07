@@ -1,8 +1,8 @@
 diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/kernels/dataflow/fill_tile_utils.hpp ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/kernels/dataflow/fill_tile_utils.hpp
 --- ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/kernels/dataflow/fill_tile_utils.hpp
 +++ ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/kernels/dataflow/fill_tile_utils.hpp
-@@ -410,57 +410,50 @@ FORCE_INLINE void fill_tile_with_first_row(uint32_t l1_write_ptr) {
-     noc_async_read_barrier();
+@@ -429,57 +429,50 @@ FORCE_INLINE void fill_tile_with_first_row(uint32_t l1_write_ptr) {
+     noc.async_read_barrier();
  }
  
 +// Fills faces 1 and 3 of a tile with faces 0 and 2, which the caller has written: two NoC reads.

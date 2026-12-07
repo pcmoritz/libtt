@@ -1,10 +1,11 @@
 diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_binary_pow.h tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_binary_pow.h
 --- tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_binary_pow.h
 +++ tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_binary_pow.h
-@@ -18,6 +18,19 @@
+@@ -17,6 +17,19 @@ using namespace sfpi;
+ namespace ckernel {
  namespace sfpu {
  
- /**
++/**
 + * @brief pow(NaN, pow) is NaN, apart from pow(NaN, +/-0) = 1. The log2/exp2 bodies below read
 + * a NaN base as 2**128 times its mantissa, so pow(NaN, 2) came out +inf.
 + */
@@ -17,11 +18,10 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_bi
 +    return y;
 +}
 +
-+/**
+ /**
   * @brief Computes base raised to the power of pow (base**pow)
   *
-  * This function implements binary exponentiation using a polynomial approximation algorithm
-@@ -164,7 +177,8 @@
+@@ -164,7 +177,8 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_21f_(sfpi::vFloat base, sfpi::vFloat
          y = sfpi::convert<sfpi::vFloat16b>(y, sfpi::RoundMode::Nearest);
      }
  
@@ -31,7 +31,7 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_bi
  }
  
  /**
-@@ -284,8 +298,12 @@
+@@ -284,8 +298,12 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_f32_(sfpi::vFloat base, sfpi::vFloat
      // |z_hi| >= |pow| > |z_lo|.
      sfpi::vFloat s = z_hi + z_lo;
      sfpi::vFloat e = z_lo - (s - z_hi);
@@ -46,7 +46,7 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_bi
          s = sfpi::vConstFloatPrgm1;
          e = 0.0f;
      }
-@@ -362,7 +380,7 @@
+@@ -362,7 +380,7 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_f32_(sfpi::vFloat base, sfpi::vFloat
      }
      v_endif;
  

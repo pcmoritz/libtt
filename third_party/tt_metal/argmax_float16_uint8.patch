@@ -174,7 +174,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/argmax/device/kernels/reader_argma
 +                });
 +
          } else if constexpr (data_format == DataFormat::UInt16) {
-             volatile tt_l1_ptr auto i_red_vals = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(
+             volatile tt_l1_ptr auto* volatile i_red_vals = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(
                  red_val_dfb_local_base_addr + (i * red_val_size_per_core));
 @@ -190,6 +214,13 @@ inline uint32_t find_argmax_from_intermediate_outputs(
              process_core_data<data_format>(
@@ -188,5 +188,5 @@ diff --git ttnn/cpp/ttnn/operations/reduction/argmax/device/kernels/reader_argma
 +                inner_idx, i_red_vals, i_red_idxs, max_val, max_idx, [](uint8_t a, uint8_t b) { return a > b; });
 +
          } else if constexpr (data_format == DataFormat::Float32) {
-             volatile tt_l1_ptr auto i_red_vals = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+             volatile tt_l1_ptr auto* volatile i_red_vals = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
                  red_val_dfb_local_base_addr + (i * red_val_size_per_core));
