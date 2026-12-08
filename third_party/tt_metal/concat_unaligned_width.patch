@@ -1,7 +1,7 @@
 diff --git ttnn/cpp/ttnn/operations/data_movement/concat/concat.cpp ttnn/cpp/ttnn/operations/data_movement/concat/concat.cpp
 --- ttnn/cpp/ttnn/operations/data_movement/concat/concat.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/concat/concat.cpp
-@@ -203,7 +203,8 @@
+@@ -217,7 +217,8 @@ MassagedConcat build_non_aligned_last_dim_concat(
  
      auto predicate = [dim_aligned](const std::vector<ttnn::Tensor>& tensors, int dim, unsigned int /*groups*/) -> bool {
          auto last_dim = tensors.front().logical_shape().rank() - 1;
@@ -14,14 +14,15 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/concat/concat.cpp ttnn/cpp/ttn
 diff --git ttnn/cpp/ttnn/operations/data_movement/concat/device/concat_device_operation.cpp ttnn/cpp/ttnn/operations/data_movement/concat/device/concat_device_operation.cpp
 --- ttnn/cpp/ttnn/operations/data_movement/concat/device/concat_device_operation.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/concat/device/concat_device_operation.cpp
-@@ -576,14 +576,6 @@
+@@ -576,15 +576,6 @@ Tensor concat_impl(
          }
          return concat_impl(interleaved_inputs, dim, groups, output_mem_config, sub_core_grids);
      }
 -    if (input_tensors[0].layout() == Layout::ROW_MAJOR && normalized_dim == ref_rank - 1) {
 -        for (const auto& input_tensor : input_tensors) {
 -            TT_FATAL(
--                (input_tensor.padded_shape()[dim] * input_tensor.element_size()) % input_tensor.buffer()->alignment() ==
+-                (input_tensor.padded_shape()[dim] * input_tensor.element_size()) %
+-                        input_tensor.mesh_buffer().alignment() ==
 -                    0,
 -                "Current concat implementation requires aligned last dim when concatting on last dim");
 -        }
@@ -32,22 +33,19 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/concat/device/concat_device_op
 diff --git ttnn/cpp/ttnn/operations/data_movement/concat/device/concat_program_factory.cpp ttnn/cpp/ttnn/operations/data_movement/concat/device/concat_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/data_movement/concat/device/concat_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/concat/device/concat_program_factory.cpp
-@@ -62,12 +62,34 @@
+@@ -63,14 +63,34 @@ ttnn::device_operation::ProgramArtifacts ConcatProgramFactory::create_program_ar
  
      uint32_t num_output_pages;
      uint32_t single_page_size;
--    const uint32_t common_align_len = std::max(
--        inputs[0].get().mesh_buffer().get_reference_buffer()->alignment(),
--        output.mesh_buffer().get_reference_buffer()->alignment());
 +    // Width concat builds each output stick in chunks of chunk_size bytes, from input bytes read
 +    // into a scratch area of scratch_size bytes past the chunk.
 +    uint32_t chunk_size = 0;
 +    uint32_t scratch_size = 0;
-+    uint32_t common_align_len = output.mesh_buffer().get_reference_buffer()->alignment();
-+    for (const auto& input : inputs) {
-+        common_align_len =
-+            std::max<uint32_t>(common_align_len, input.get().mesh_buffer().get_reference_buffer()->alignment());
-+    }
+     // Max over every input's alignment (not just inputs[0]) so mixed L1/DRAM inputs don't overflow the DFB page.
+     uint32_t common_align_len = output.mesh_buffer().get_reference_buffer()->alignment();
+     for (const auto& in : inputs) {
+         common_align_len = std::max(common_align_len, in.get().mesh_buffer().get_reference_buffer()->alignment());
+     }
 +    // Depth=2 is a prefetch optimization; fall back to depth=1 when it would overflow L1.
 +    const uint32_t l1_budget =
 +        (device.l1_size_per_core() / 2) - device.allocator()->get_base_allocator_addr(HalMemType::L1);
@@ -70,7 +68,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/concat/device/concat_program_f
      } else {
          num_output_pages = output.physical_volume() / TILE_HW;
          single_page_size = tt::tile_size(dfb_data_format);
-@@ -134,9 +156,6 @@
+@@ -137,9 +157,6 @@ ttnn::device_operation::ProgramArtifacts ConcatProgramFactory::create_program_ar
          num_tiles_per_core_group_2 = num_tiles_per_core_group_2_result;
      }
  
@@ -80,7 +78,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/concat/device/concat_program_f
      const uint32_t l1_capacity =
          device.l1_size_per_core() - device.allocator()->get_base_allocator_addr(HalMemType::L1);
      TT_FATAL(
-@@ -164,6 +183,7 @@
+@@ -167,6 +184,7 @@ ttnn::device_operation::ProgramArtifacts ConcatProgramFactory::create_program_ar
      std::vector<uint32_t> num_pages_per_block(num_input_tensors);
      std::vector<uint32_t> page_id_per_tensor(num_input_tensors);
      std::vector<uint32_t> page_size_per_tensor(num_input_tensors);
@@ -88,7 +86,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/concat/device/concat_program_f
  
      uint32_t num_accum_pages = 1;
      uint32_t scale_factor = 1;
-@@ -197,6 +217,9 @@
+@@ -200,6 +218,9 @@ ttnn::device_operation::ProgramArtifacts ConcatProgramFactory::create_program_ar
      if (rm_layout) {
          for (uint32_t i = 0; i < num_input_tensors; ++i) {
              page_size_per_tensor[i] = inputs[i].get().mesh_buffer().page_size();
@@ -98,7 +96,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/concat/device/concat_program_f
              if (dim == num_dims - 1) {
                  num_pages_per_block[i] = num_accum_pages;
              } else {
-@@ -258,6 +281,19 @@
+@@ -261,6 +282,19 @@ ttnn::device_operation::ProgramArtifacts ConcatProgramFactory::create_program_ar
          // takes its transfer size from the DFB's tile size.
          reader_advanced_options.compile_time_varargs = page_size_per_tensor;
      }
@@ -118,7 +116,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/concat/device/concat_program_f
  
      KernelSpec reader_spec{
          .unique_id = READER,
-@@ -275,6 +311,7 @@
+@@ -278,6 +312,7 @@ ttnn::device_operation::ProgramArtifacts ConcatProgramFactory::create_program_ar
                  },
              },
          .tensor_bindings = std::move(reader_tensor_bindings),
@@ -126,7 +124,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/concat/device/concat_program_f
          .runtime_arg_schema =
              {
                  // Slot 0's name follows each reader's own local: the tiled reader counts tiles, the
-@@ -288,12 +325,20 @@
+@@ -291,12 +326,20 @@ ttnn::device_operation::ProgramArtifacts ConcatProgramFactory::create_program_ar
      // --- Writer kernel ---
      // Both writers are Metal 2.0 forks of shared donor kernels that live beside their originals in
      // other ops' directories. Their binding names and argument sets are the forks' interface, not
@@ -151,7 +149,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/concat/device/concat_program_f
          .dfb_bindings =
              {
                  DFBBinding{
-@@ -306,6 +351,7 @@
+@@ -309,6 +352,7 @@ ttnn::device_operation::ProgramArtifacts ConcatProgramFactory::create_program_ar
              {
                  TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "dst"},
              },
@@ -181,7 +179,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/concat/device/kernels/dataflow
  }
  
  // Reads num_pages pages into the bound Dataflow Buffer in L1.
-@@ -47,18 +47,53 @@
+@@ -47,18 +47,53 @@ void kernel_main() {
  #ifdef WIDTH_CONCAT
      // Each output page is one page from every input, in input order. Every block is one page and
      // this core starts at input 0, so output page i of this core reads page (first page id + i)

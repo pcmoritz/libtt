@@ -124,7 +124,7 @@ genrule(
 )
 
 # unary_backward's CMake lists one #include per device/ops/*.def in unary_bw_ops.def.inc. The .def files only
-# invoke UNARY_BW_OP, so concatenating them is equivalent; 4b52b812 has none yet, which gives an empty list.
+# invoke UNARY_BW_OP, so concatenating them in glob's sorted order, which is CMake's, is equivalent.
 genrule(
     name = "ttnn_unary_bw_ops_def_inc",
     srcs = glob(
@@ -147,9 +147,9 @@ genrule(
     name = "tt_metal_version_hpp",
     srcs = ["cmake/tt_metal_version.hpp.in"],
     outs = ["tt_metal/impl/version.hpp"],
-    cmd = "sed -e 's/@VERSION_SHA@/4b52b812a644d6f72361159bfdb138f2623675cb/' " +
-          "-e 's/@VERSION_HASH@/4b52b812/' " +
-          "-e 's/@VERSION_FULL@/4b52b812/' " +
+    cmd = "sed -e 's/@VERSION_SHA@/4cb7610841d673a17e346f8c8c85a0546573b6f7/' " +
+          "-e 's/@VERSION_HASH@/4cb76108/' " +
+          "-e 's/@VERSION_FULL@/4cb76108/' " +
           "-e 's/@VERSION_DIRTY_CPP@/false/' $< > $@",
 )
 
@@ -618,6 +618,7 @@ genrule(
           "'namespace tt::tt_metal::experimental::inspector {' " +
           "'bool IsEnabled() { return false; }' " +
           "'bool ShouldCaptureTensorSpecs() { return false; }' " +
+          "'std::optional<tt::tt_metal::distributed::MeshTraceId> GetCurrentMeshTraceId(tt::tt_metal::distributed::MeshCommandQueue&) { return std::nullopt; }' " +
           "'std::optional<tt::tt_metal::distributed::MeshTraceId> GetCurrentMeshTraceId(tt::tt_metal::distributed::MeshDevice*, uint8_t) { return std::nullopt; }' " +
           "'void EmitMeshWorkloadDebugEntry(tt::tt_metal::distributed::MeshWorkload&, uint64_t, std::string_view, std::vector<TensorSpec>, std::optional<tt::tt_metal::distributed::MeshTraceId>) {}' " +
           "'void ReleaseTraceDebugEntries(tt::tt_metal::distributed::MeshTraceId) {}' " +
@@ -710,6 +711,7 @@ cc_library(
         "tt_metal/impl/tensor/spec/layout/layout.cpp",
         "tt_metal/impl/tensor/spec/layout/page_config.cpp",
         "tt_metal/impl/tensor/spec/layout/tensor_layout.cpp",
+        "tt_metal/impl/tensor/spec/layout/tensor_layout_apis_with_custom_alignment.cpp",
         "tt_metal/impl/tensor/spec/memory_config/memory_config.cpp",
         "tt_metal/impl/tensor/spec/tensor_spec.cpp",
         "tt_metal/impl/tensor/tensor_serialization_support.cpp",
@@ -788,6 +790,8 @@ TT_METAL_RUNTIME_HDRS = glob(
         "tt_metal/impl/lightmetal/**/*.hpp",
         "tt_metal/impl/memory_tracking/**/*.h",
         "tt_metal/impl/memory_tracking/**/*.hpp",
+        "tt_metal/impl/sram_arena/**/*.h",
+        "tt_metal/impl/sram_arena/**/*.hpp",
         "tt_metal/impl/graph/**/*.h",
         "tt_metal/impl/graph/**/*.hpp",
         "tt_metal/impl/experimental/**/*.h",
@@ -1176,9 +1180,11 @@ TT_FABRIC_SRCS = [
     "tt_metal/fabric/builder/fabric_core_placement.cpp",
     "tt_metal/fabric/builder/fabric_channel_allocator.cpp",
     "tt_metal/fabric/builder/fabric_static_sized_channels_allocator.cpp",
-    "tt_metal/fabric/builder/fabric_remote_channels_allocator.cpp",
     "tt_metal/fabric/builder/static_sized_channel_connection_writer_adapter.cpp",
     "tt_metal/fabric/builder/connection_registry.cpp",
+    "tt_metal/fabric/builder/fabric_slot_allocator.cpp",
+    "tt_metal/fabric/builder/fabric_trid_allocator.cpp",
+    "tt_metal/fabric/builder/router_channel_layouts.cpp",
     "tt_metal/fabric/builder/router_wiring_rules.cpp",
     "tt_metal/fabric/channel_trimming_export.cpp",
     "tt_metal/fabric/channel_trimming_import.cpp",
@@ -1200,6 +1206,7 @@ TT_FABRIC_SRCS = [
     "tt_metal/fabric/fabric_types.cpp",
     "tt_metal/fabric/compressed_direction_table.cpp",
     "tt_metal/fabric/compressed_routing_path.cpp",
+    "tt_metal/fabric/fabric_flat_address_routing_table_generator.cpp",
     "tt_metal/fabric/serialization/router_port_directions.cpp",
     "tt_metal/fabric/serialization/physical_system_descriptor_serialization.cpp",
     "tt_metal/fabric/serialization/intermesh_connections_serialization.cpp",
@@ -1270,7 +1277,10 @@ cc_library(
         "@//third_party/tt_xla:tt_metal_runtime_cold_stubs.cc",
         ":tt_metal_inspector_stub_source",
         "tt_metal/hal.cpp",
+        "tt_metal/impl/allocator/algorithms/address_ranges.cpp",
         "tt_metal/impl/allocator/algorithms/free_list_opt.cpp",
+        "tt_metal/impl/allocator/algorithms/size_class_index.cpp",
+        "tt_metal/impl/allocator/allocation_request.cpp",
         "tt_metal/impl/allocator/allocator.cpp",
         "tt_metal/impl/allocator/trace_allocation_tracker.cpp",
         "tt_metal/impl/allocator/allocator_state.cpp",
@@ -1292,8 +1302,11 @@ cc_library(
         "tt_metal/impl/buffers/semaphore.cpp",
         "tt_metal/impl/buffers/tensor_accessor_args.cpp",
         "tt_metal/impl/buffers/tensor_prefetcher_manager.cpp",
+        "tt_metal/impl/buffers/tensor_prefetcher_manager_dispatch_engine.cpp",
         "tt_metal/impl/context/metal_context.cpp",
         "tt_metal/impl/context/metal_env.cpp",
+        "tt_metal/impl/context/simulator_termination.cpp",
+        "tt_metal/impl/sram_arena/sram_arena.cpp",
         "tt_metal/impl/data_format/bfloat2.cpp",
         "tt_metal/impl/data_format/bfloat4.cpp",
         "tt_metal/impl/data_format/bfloat8.cpp",
@@ -1327,6 +1340,7 @@ cc_library(
         "tt_metal/impl/device/mock_device_util.cpp",
         "tt_metal/impl/debug/noc_debugging.cpp",
         "tt_metal/impl/debug/l1_ecc_halt.cpp",
+        "tt_metal/impl/dispatch/aux_region_allocator.cpp",
         "tt_metal/impl/dispatch/command_queue_common.cpp",
         "tt_metal/impl/dispatch/cq_shared_state.cpp",
         "tt_metal/impl/dispatch/data_collection.cpp",
@@ -1343,12 +1357,15 @@ cc_library(
         "tt_metal/impl/dispatch/hardware_command_queue.cpp",
         "tt_metal/impl/dispatch/host_device_transfer.cpp",
         "tt_metal/impl/dispatch/host_runtime_commands.cpp",
+        "tt_metal/impl/dispatch/host_transfer_stats.cpp",
         "tt_metal/impl/dispatch/operation_timeout.cpp",
         "tt_metal/impl/dispatch/kernel_config/dispatch.cpp",
         "tt_metal/impl/dispatch/kernel_config/dispatch_s.cpp",
         "tt_metal/impl/dispatch/kernel_config/fd_kernel.cpp",
         "tt_metal/impl/dispatch/kernel_config/prefetch.cpp",
         "tt_metal/impl/dispatch/kernel_config/relay_mux.cpp",
+        "tt_metal/impl/dispatch/kernel_config/tensor_prefetcher.cpp",
+        "tt_metal/impl/dispatch/kernel_config/tensor_prefetcher_kernels.cpp",
         "tt_metal/impl/dispatch/launch_message_ring_buffer_state.cpp",
         "tt_metal/impl/dispatch/realtime_profiler_tracy_handler.cpp",
         "tt_metal/impl/dispatch/ringbuffer_cache.cpp",
@@ -1392,6 +1409,7 @@ cc_library(
         "tt_metal/impl/metal2_host_api/program_spec/validation/resource/resource.cpp",
         "tt_metal/impl/metal2_host_api/program_spec/validation/resource/scratchpad.cpp",
         "tt_metal/impl/metal2_host_api/program_spec/validation/resource/semaphore.cpp",
+        "tt_metal/impl/metal2_host_api/program_spec/validation/resource/sram_arena.cpp",
         "tt_metal/impl/metal2_host_api/program_spec/validation/resource/tensor.cpp",
         "tt_metal/impl/metal2_host_api/program_spec/construction/construct_program.cpp",
         "tt_metal/impl/metal2_host_api/program_spec/construction/kernel_lowering.cpp",
@@ -1403,6 +1421,7 @@ cc_library(
         "tt_metal/impl/metal2_host_api/program_spec/construction/resource/tensor.cpp",
         "tt_metal/impl/metal2_host_api/program_spec/construction/processor_assignment/processor_assignment.cpp",
         "tt_metal/impl/metal2_host_api/program_run_args.cpp",
+        "tt_metal/impl/metal2_host_api/sram_arena_support.cpp",
         "tt_metal/impl/metal2_host_api/tensor_spec_relaxations.cpp",
         "tt_metal/impl/per_core_allocation/buffer.cpp",
         "tt_metal/impl/per_core_allocation/memory_config.cpp",
@@ -1487,6 +1506,8 @@ cc_library(
         "ttnn/core/graph/graph_trace_utils.cpp",
         "ttnn/core/graph/levelized_graph.cpp",
         "ttnn/core/operation.cpp",
+        "ttnn/core/per_device_program_merge.cpp",
+        "ttnn/core/per_device_run_args.cpp",
         "ttnn/core/reports.cpp",
         "ttnn/core/tensor/host_buffer/functions.cpp",
         "ttnn/core/tensor/storage.cpp",

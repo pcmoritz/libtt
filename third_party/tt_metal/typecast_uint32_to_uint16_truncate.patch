@@ -26,14 +26,10 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_ty
 diff --git tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_typecast.h tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_typecast.h
 --- tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_typecast.h
 +++ tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_typecast.h
-@@ -560,22 +560,11 @@ inline void calculate_typecast_uint16_to_uint32() {
+@@ -560,18 +560,11 @@ inline void calculate_typecast_uint16_to_uint32() {
  
  template <bool APPROXIMATION_MODE, int ITERATIONS>
  inline void calculate_typecast_uint32_to_uint16() {
--    // Kept as a plain loop (no SFPLOADMACRO): the historical macro used a LO16-load 2-macro
--    // pipeline on a different bit layout and computes a different result, so it is not
--    // equivalent and is not restored here. See #46751.
--    //
 -    // Saturation: x >= 2^16 exactly when clz(x) < 16 (SFPLZ returns 32 for x == 0, and reads
 -    // bit 31 as data), so those lanes are overwritten with 0xFFFF and the rest keep x, whose
 -    // high half is already zero. The LO16 store (SFPSTORE mode 9) swaps the 16-bit halves, so

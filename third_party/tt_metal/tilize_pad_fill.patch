@@ -37,7 +37,7 @@ diff --git ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp ttnn/cpp/ttnn/kernel_lib/l1_h
 diff --git ttnn/cpp/ttnn/operations/data_movement/tilize_with_val_padding/device/kernels/dataflow/reader_unary_pad_multicore_both_dims.cpp ttnn/cpp/ttnn/operations/data_movement/tilize_with_val_padding/device/kernels/dataflow/reader_unary_pad_multicore_both_dims.cpp
 --- ttnn/cpp/ttnn/operations/data_movement/tilize_with_val_padding/device/kernels/dataflow/reader_unary_pad_multicore_both_dims.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/tilize_with_val_padding/device/kernels/dataflow/reader_unary_pad_multicore_both_dims.cpp
-@@ -83,10 +83,10 @@ void kernel_main() {
+@@ -82,10 +82,10 @@ void kernel_main() {
                      {.page_id = size_2d + k, .offset_bytes = start_column_id},
                      {.offset_bytes = 0});
  
@@ -51,11 +51,11 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/tilize_with_val_padding/device
                      dataflow_kernel_lib::fill_l1_range<element_size>(
                          l1_write_addr + this_block_size, to_pad, pad_value);
                  }
-@@ -130,6 +130,7 @@ void kernel_main() {
+@@ -129,6 +129,7 @@ void kernel_main() {
          dataflow_kernel_lib::fill_l1_range<element_size>(l1_write_addr, row_pad_bytes, pad_value);
          l1_write_addr += row_pad_bytes;
  
 +        noc.async_read_barrier();
-         dfb_in0.push_back(single_block_size * has_rows);
+         dfb_in0.push_back(single_block_size);
      };
  

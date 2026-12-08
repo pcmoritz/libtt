@@ -46,7 +46,7 @@ diff --git tt_metal/api/tt-metalium/mesh_command_queue.hpp tt_metal/api/tt-metal
 diff --git tt_metal/distributed/distributed.cpp tt_metal/distributed/distributed.cpp
 --- tt_metal/distributed/distributed.cpp
 +++ tt_metal/distributed/distributed.cpp
-@@ -128,6 +128,11 @@ void EnqueueMeshWorkload(MeshCommandQueue& mesh_cq, MeshWorkload& mesh_workload,
+@@ -131,6 +131,11 @@ void EnqueueMeshWorkload(MeshCommandQueue& mesh_cq, MeshWorkload& mesh_workload,
          mesh_workload.impl().compile(mesh_cq.device());
          mesh_workload.impl().load_binaries(mesh_cq);
          mesh_workload.impl().generate_dispatch_commands(mesh_cq);
@@ -61,7 +61,7 @@ diff --git tt_metal/distributed/distributed.cpp tt_metal/distributed/distributed
 diff --git tt_metal/distributed/fd_mesh_command_queue.cpp tt_metal/distributed/fd_mesh_command_queue.cpp
 --- tt_metal/distributed/fd_mesh_command_queue.cpp
 +++ tt_metal/distributed/fd_mesh_command_queue.cpp
-@@ -60,6 +60,7 @@
+@@ -57,6 +57,7 @@
  #include <impl/dispatch/dispatch_mem_map.hpp>
  #include <distributed/mesh_device_impl.hpp>
  #include "dispatch/simple_trace_allocator.hpp"
@@ -69,7 +69,7 @@ diff --git tt_metal/distributed/fd_mesh_command_queue.cpp tt_metal/distributed/f
  #if defined(TT_UMD_BUILD_SIMULATION)
  #include "buffers/simulator_direct_write.hpp"
  #endif
-@@ -1617,6 +1618,31 @@ void FDMeshCommandQueue::record_begin(const MeshTraceId& trace_id, const std::sh
+@@ -1933,6 +1934,31 @@ void FDMeshCommandQueue::record_begin(const MeshTraceId& trace_id, const std::sh
      swap(this->dummy_prefetcher_cache_manager_, this->prefetcher_cache_manager_);
  }
  
@@ -99,21 +99,23 @@ diff --git tt_metal/distributed/fd_mesh_command_queue.cpp tt_metal/distributed/f
 +void FDMeshCommandQueue::record_case_end() { this->record_case_marker(MeshTraceNode::CaseMarker::End); }
 +
  void FDMeshCommandQueue::record_end() {
-     MetalContext& metal_ctx = MetalContext::instance(mesh_device_->impl().get_context_id());
-     const auto& hal = metal_ctx.hal();
-@@ -1669,6 +1695,11 @@ void FDMeshCommandQueue::record_end() {
+     MetalContext& metal_ctx = mesh_device_->impl().metal_context();
+     const auto& hal = mesh_device_->impl().metal_env().get_hal();
+@@ -1989,6 +2015,13 @@ void FDMeshCommandQueue::record_end() {
          DispatchArray<UnusedNodeData> unused_nodes;
  
          for (auto& mesh_node : trace_nodes_) {
 +            if (mesh_node.case_marker != MeshTraceNode::CaseMarker::None) {
 +                trace_nodes.push_back(nullptr);
 +                mesh_trace_nodes.push_back(&mesh_node);
++                // Keeps node_per_device_runtime_args indexed like trace_nodes.
++                node_per_device_runtime_args.emplace_back(range, nullptr);
 +                continue;
 +            }
              bool used = false;
-             for (auto& [device_range, node] : mesh_node.trace_nodes) {
-                 if (!device_range.intersects(range)) {
-@@ -1701,8 +1732,17 @@ void FDMeshCommandQueue::record_end() {
+             for (size_t program_idx = 0; program_idx < mesh_node.trace_nodes.size(); ++program_idx) {
+                 auto& [device_range, node] = mesh_node.trace_nodes[program_idx];
+@@ -2027,8 +2060,17 @@ void FDMeshCommandQueue::record_end() {
              }
              ringbuffer_configs.push_back({start, size});
          }
@@ -133,7 +135,7 @@ diff --git tt_metal/distributed/fd_mesh_command_queue.cpp tt_metal/distributed/f
  
          // Each device range produces an independent trace byte stream, so reset the prefetcher
          // cache manager to give each range a clean slate.
-@@ -1748,7 +1788,116 @@ void FDMeshCommandQueue::record_end() {
+@@ -2074,7 +2116,116 @@ void FDMeshCommandQueue::record_end() {
              starting_workers_completed[*sub_device_id] = trace_worker_descriptor.num_completion_worker_cores;
          }
  
@@ -250,7 +252,7 @@ diff --git tt_metal/distributed/fd_mesh_command_queue.cpp tt_metal/distributed/f
              auto& node = *trace_nodes[node_idx];
              auto sub_device_id = node.sub_device_id;
              auto& program = *node.program;
-@@ -1830,6 +1979,33 @@ void FDMeshCommandQueue::record_end() {
+@@ -2192,6 +2343,33 @@ void FDMeshCommandQueue::record_end() {
              }
              trace_worker_descriptors[sub_device_id].num_completion_worker_cores += num_workers;
          }
@@ -287,8 +289,8 @@ diff --git tt_metal/distributed/fd_mesh_command_queue.cpp tt_metal/distributed/f
 diff --git tt_metal/distributed/fd_mesh_command_queue.hpp tt_metal/distributed/fd_mesh_command_queue.hpp
 --- tt_metal/distributed/fd_mesh_command_queue.hpp
 +++ tt_metal/distributed/fd_mesh_command_queue.hpp
-@@ -137,7 +137,12 @@ private:
-         std::vector<std::pair<MeshCoordinateRange, TraceNode>> trace_nodes;
+@@ -149,7 +149,12 @@ private:
+         std::vector<std::shared_ptr<const PerDeviceRuntimeArgs>> per_device_runtime_args;
          bool multicast_go_signals{false};
          SubDeviceId sub_device_id;
 +        // Instead of a workload, a marker of a trace case (record_case_begin); a Begin marker holds the interleaved
@@ -300,7 +302,7 @@ diff --git tt_metal/distributed/fd_mesh_command_queue.hpp tt_metal/distributed/f
  
      // The following data structures are only popiulated when the MeshCQ is being used to trace workloads
      // i.e. between record_begin() and record_end() being called
-@@ -302,6 +307,9 @@ public:
+@@ -337,6 +342,9 @@ public:
          ttsl::Span<const uint32_t> workers_per_sub_device) override;
      void record_begin(const MeshTraceId& trace_id, const std::shared_ptr<MeshTraceDescriptor>& ctx) override;
      void record_end() override;
@@ -313,7 +315,7 @@ diff --git tt_metal/distributed/fd_mesh_command_queue.hpp tt_metal/distributed/f
 diff --git tt_metal/distributed/mesh_command_queue_base.hpp tt_metal/distributed/mesh_command_queue_base.hpp
 --- tt_metal/distributed/mesh_command_queue_base.hpp
 +++ tt_metal/distributed/mesh_command_queue_base.hpp
-@@ -135,6 +135,12 @@ public:
+@@ -210,6 +210,12 @@ public:
          const std::optional<std::unordered_set<MeshCoordinate>>& shards,
          bool blocking) override;
  

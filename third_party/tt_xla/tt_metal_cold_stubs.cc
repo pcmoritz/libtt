@@ -45,7 +45,7 @@ Tensor embedding(const Tensor &, const Tensor &, const std::optional<int> &,
                  const std::optional<Layout> &, ttnn::prim::EmbeddingsType,
                  std::optional<const DataType>,
                  const std::optional<MemoryConfig> &,
-                 const std::optional<Tensor> &) {
+                 const std::optional<Tensor> &, bool) {
   unsupported("ttnn::embedding");
 }
 Tensor embedding_bw(const Tensor &, const Tensor &, const Tensor &,

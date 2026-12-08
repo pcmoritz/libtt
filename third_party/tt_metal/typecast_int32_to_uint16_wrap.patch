@@ -57,7 +57,7 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_ty
      math::reset_counters(p_setrwc::SET_ABD_F);
 -#ifndef DISABLE_SFPLOADMACRO
 -    // InstructionTemplate[0]
--    TTI_SFPSWAP(0, p_sfpu::LCONST_0, 12, 0xf);  // L[VD] = max(0, L[VD])
+-    TTI_SFPSWAP(0, p_sfpu::LCONST_0, 12, sfpi::SFPSWAP_MOD1_VEC_MAX_MIN);  // L[VD] = max(0, L[VD])
 -
 -    // InstructionTemplate[1]
 -    TTI_SFP_STOCH_RND(0, 0, 0, 0, 13, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT16);
@@ -137,13 +137,13 @@ diff --git tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_
  }
  
  template <bool APPROXIMATION_MODE>
-@@ -947,33 +911,6 @@ template <bool APPROXIMATION_MODE>
+@@ -947,32 +911,6 @@ template <bool APPROXIMATION_MODE>
  inline void init_typecast_int32_to_uint16() {
      addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
      math::reset_counters(p_setrwc::SET_ABD_F);
 -#ifndef DISABLE_SFPLOADMACRO
 -    // InstructionTemplate[0]
--    TTI_SFPSWAP(0, p_sfpu::LCONST_0, 12, 0xf);  // L[VD] = max(0, L[VD])
+-    TTI_SFPSWAP(0, p_sfpu::LCONST_0, 12, sfpi::SFPSWAP_MOD1_VEC_MAX_MIN);  // L[VD] = max(0, L[VD])
 -
 -    // InstructionTemplate[1]
 -    TTI_SFP_STOCH_RND(0, 0, 0, 0, 13, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT16);
@@ -161,8 +161,7 @@ diff --git tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_
 -    }
 -
 -    // Misc: {
--    //   StoreMod0: SFPSTORE_MODE_SWAP_HI_LO16 (swap hi/lo 16 before write; changed from the
--    //              historical LO16 to match the plain loop's swap-hi-lo16 store),
+-    //   StoreMod0: SFPSTORE_MODE_SWAP_HI_LO16 (swap hi/lo 16 before write),
 -    //   UsesLoadMod0ForStore: {0},
 -    //   UnitDelayKind: {1}, (WaitForElapsedInstructions=1)
 -    // }
