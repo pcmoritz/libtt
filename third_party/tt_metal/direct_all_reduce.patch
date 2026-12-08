@@ -107,12 +107,12 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all
              (input_tensor.memory_config().buffer_type() != BufferType::DRAM),
 @@ -35,6 +89,8 @@ void AllReduceAsyncDeviceOperation::validate_on_program_cache_miss(
      TT_FATAL(input_tensor.storage_type() == StorageType::DEVICE, "Operands to all_reduce need to be on device!");
-     TT_FATAL(input_tensor.buffer() != nullptr, "Operands to all_reduce need to be allocated in buffers on device!");
+     TT_FATAL(input_tensor.is_allocated(), "Operands to all_reduce need to be allocated in buffers on device!");
  
 +    TT_FATAL(tensor_args.buffer_tensor.has_value(), "all_reduce_async needs a buffer tensor");
 +    const Tensor& buffer_tensor = *tensor_args.buffer_tensor;
      TT_FATAL(buffer_tensor.storage_type() == StorageType::DEVICE, "Operands to all_reduce need to be on device!");
-     TT_FATAL(buffer_tensor.buffer() != nullptr, "Operands to all_reduce need to be allocated in buffers on device!");
+     TT_FATAL(buffer_tensor.is_allocated(), "Operands to all_reduce need to be allocated in buffers on device!");
  
 @@ -254,11 +310,11 @@ namespace ttnn::prim {
  

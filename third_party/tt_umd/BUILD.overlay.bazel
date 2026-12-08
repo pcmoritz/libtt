@@ -7,17 +7,23 @@ filegroup(
     srcs = glob(["tests/cluster_descriptor_examples/**"]),
 )
 
-# tt-metal resolves simulator descriptors through SimulationChip without building the simulation backend.
+# tt-metal resolves simulator descriptors through SimulationChip, and probes a simulator image's architecture
+# through TTSimCommunicator, without building the simulation backend.
 genrule(
     name = "simulation_chip_path_stub",
     outs = ["simulation_chip_path_stub.cpp"],
     cmd = "printf '%s\\n' " +
           "'#include <filesystem>' " +
           "'#include <string>' " +
-          "'#include \"tt-umd/simulation/simulation_chip.hpp\"' " +
+          "'#include <stdexcept>' " +
+          "'#include \"tt-umd-workload/simulation/simulation_chip.hpp\"' " +
+          "'#include \"tt-umd/simulation/tt_sim_communicator.hpp\"' " +
           "'namespace tt::umd {' " +
           "'std::string SimulationChip::get_soc_descriptor_path_from_simulator_path(const std::filesystem::path& simulator_path) {' " +
           "'    return (simulator_path.extension() == \".so\") ? (simulator_path.parent_path() / \"soc_descriptor.yaml\").string() : (simulator_path / \"soc_descriptor.yaml\").string();' " +
+          "'}' " +
+          "'uint16_t TTSimCommunicator::read_pci_device_id(const std::filesystem::path&) {' " +
+          "'    throw std::runtime_error(\"This build has no simulator support (TT_UMD_BUILD_SIMULATION is off).\");' " +
           "'}' " +
           "'}  // namespace tt::umd' " +
           "> $@",
@@ -39,12 +45,19 @@ cc_library(
 cc_library(
     name = "tt-umd-utils",
     srcs = glob(["tt-umd-utils/src/**/*.cpp"]),
-    hdrs = glob(["tt-umd-utils/api/**/*.hpp"]),
+    hdrs = glob([
+        "tt-umd-utils/api/**/*.hpp",
+        # Header-only helpers that UMD's own sources share (tt-umd-utils::internal).
+        "tt-umd-utils/internal/**/*.hpp",
+    ]),
     copts = [
         "-std=c++17",
         "-march=x86-64-v3",
     ],
-    includes = ["tt-umd-utils/api"],
+    includes = [
+        "tt-umd-utils/api",
+        "tt-umd-utils/internal",
+    ],
     linkopts = ["-lrt"],
     deps = [
         "@fmt//:fmt-header-only",
@@ -58,15 +71,21 @@ cc_library(
         [
             "tt-umd/src/**/*.cpp",
             "tt-umd/src/**/*.hpp",
+            # The workload layer (Cluster and the chips), which UMD links into the same tt-umd library.
+            "tt-umd-workload/src/**/*.cpp",
         ],
         exclude = [
             # Simulation and emulation backends (TT_UMD_BUILD_SIMULATION / TT_UMD_BUILD_EMULE are off).
-            "tt-umd/src/chip/sw_emule_chip.cpp",
+            "tt-umd-workload/src/chip/sw_emule_chip.cpp",
+            "tt-umd-workload/src/simulation/**/*.cpp",
             "tt-umd/src/chip_helpers/simulation_tlb_allocator.cpp",
             "tt-umd/src/pcie/rtl_sim_tlb_handle.cpp",
             "tt-umd/src/pcie/rtl_sim_tlb_window.cpp",
             "tt-umd/src/pcie/tt_sim_tlb_handle.cpp",
             "tt-umd/src/pcie/tt_sim_tlb_window.cpp",
+            "tt-umd/src/tt_device/protocol/simulation_noc_protocol.cpp",
+            "tt-umd/src/tt_device/reset/rtl_sim_risc_reset.cpp",
+            "tt-umd/src/tt_device/reset/tt_sim_risc_reset.cpp",
             # Their headers stay: cluster.cpp includes the socket's, which needs no asio.
             "tt-umd/src/simulation/**/*.cpp",
             "tt-umd/src/tt_device/protocol/tt_sim_protocol.cpp",
@@ -80,7 +99,10 @@ cc_library(
             "tt-umd/src/warm_reset_with_recovery.cpp",
         ],
     ),
-    hdrs = glob(["tt-umd/api/**/*.hpp"]),
+    hdrs = glob([
+        "tt-umd/api/**/*.hpp",
+        "tt-umd-workload/api/**/*.hpp",
+    ]),
     copts = [
         "-std=c++17",
         "-march=x86-64-v3",
@@ -92,6 +114,7 @@ cc_library(
     ],
     includes = [
         "tt-umd/api",
+        "tt-umd-workload/api",
     ],
     linkopts = [
         "-lrt",

@@ -70,7 +70,7 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/config/matmul_program_config_t
 diff --git ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_multicore_reuse_mcast_1d_program_factory.cpp ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_multicore_reuse_mcast_1d_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_multicore_reuse_mcast_1d_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_multicore_reuse_mcast_1d_program_factory.cpp
-@@ -3385,6 +3385,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
+@@ -3226,6 +3226,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
      uint32_t out_block_w,
      uint32_t per_core_M,
      uint32_t per_core_N,
@@ -78,7 +78,7 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_multicore_reuse
      std::optional<UnaryWithParam> fused_activation,
      const MeshTensor& in0_tensor,
      const MeshTensor& in1_tensor,
-@@ -3548,6 +3549,19 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
+@@ -3389,6 +3390,19 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
  
      uint32_t num_blocks_y = ((M - 1) / per_core_M) + 1;
      uint32_t num_blocks_x = ((N - 1) / per_core_N) + 1;
@@ -98,7 +98,7 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_multicore_reuse
      uint32_t num_blocks_total = num_blocks_y * num_blocks_x;
      uint32_t num_cores_with_work = num_blocks_total;
  
-@@ -4681,6 +4695,27 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
+@@ -4410,6 +4424,27 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
          const auto& core = cores[i];
          uint32_t output_idx_x = i % num_blocks_x;
          uint32_t output_idx_y = i / num_blocks_x;
@@ -125,24 +125,18 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_multicore_reuse
 +            (out_block_w / out_subblock_w - core_last_block_num_nonzero_subblocks_w);
  
          if (in0_is_sharded) {
-             std::vector<uint32_t> varargs;
-@@ -4721,36 +4756,34 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
-                 {{"in0_mcast_sender_noc_x", static_cast<uint32_t>(top_left_core_physical.x)},
-                  {"in0_mcast_sender_noc_y", static_cast<uint32_t>(top_left_core_physical.y)}});
+             auto& dst = (i < num_cores_with_work)            ? in0_sender_run_args
+@@ -4426,30 +4461,29 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
+                  {"last_block_h", in0_last_out_block_h}});
          }
--
          if (i < num_cores_with_work) {
 -            const bool last_x = (output_idx_x == num_blocks_x - 1);
              AddRuntimeArgsForNode(
                  in1_sender_run_args.runtime_arg_values,
                  core,
 -                {{"in1_tensor_start_tile_id", static_cast<uint32_t>(in1_tensor_start_tile_id_stride * output_idx_x)},
-+                {{"in1_tensor_start_tile_id", static_cast<uint32_t>(core_n_start * in1_tensor_stride_w)},
-                  {"in1_mcast_dest_noc_start_x", 0u},
-                  {"in1_mcast_dest_noc_start_y", 0u},
-                  {"in1_mcast_dest_noc_end_x", 0u},
-                  {"in1_mcast_dest_noc_end_y", 0u},
 -                 {"out_tensor_start_tile_id", (output_idx_x * per_core_N) + (output_idx_y * per_core_M * N)},
++                {{"in1_tensor_start_tile_id", static_cast<uint32_t>(core_n_start * in1_tensor_stride_w)},
 +                 {"out_tensor_start_tile_id", core_n_start + (output_idx_y * per_core_M * N)},
                   // padding args (READER)
 -                 {"last_block_w", last_x ? last_out_block_w : out_block_w},
@@ -172,7 +166,7 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_multicore_reuse
              }
          }
      }
-@@ -6465,6 +6498,7 @@ ttnn::device_operation::ProgramArtifacts create_sparse_mcast_in0_artifacts(
+@@ -6202,6 +6236,7 @@ ttnn::device_operation::ProgramArtifacts create_sparse_mcast_in0_artifacts(
          program_config.out_block_w,
          program_config.per_core_M,
          program_config.per_core_N,
@@ -180,7 +174,7 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_multicore_reuse
          program_config.fused_activation,
          in0_tensor,
          in1_tensor,
-@@ -6861,6 +6895,7 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseMcast1DProgramFacto
+@@ -6598,6 +6633,7 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseMcast1DProgramFacto
      auto out_block_w = program_config.out_block_w;
      auto per_core_M = program_config.per_core_M;
      auto per_core_N = program_config.per_core_N;
@@ -188,7 +182,7 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_multicore_reuse
      auto mcast_in0 = program_config.mcast_in0;
      auto gather_in0 = program_config.gather_in0;
  
-@@ -7002,6 +7037,7 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseMcast1DProgramFacto
+@@ -6740,6 +6776,7 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseMcast1DProgramFacto
              out_block_w,
              per_core_M,
              per_core_N,

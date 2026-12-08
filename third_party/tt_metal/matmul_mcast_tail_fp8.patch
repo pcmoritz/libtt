@@ -1,7 +1,7 @@
 diff --git ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_multicore_reuse_mcast_1d_program_factory.cpp ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_multicore_reuse_mcast_1d_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_multicore_reuse_mcast_1d_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_multicore_reuse_mcast_1d_program_factory.cpp
-@@ -72,10 +72,16 @@ static void reserve_multicast_tail(
+@@ -73,10 +73,16 @@ static void reserve_multicast_tail(
      Group<WorkUnitSpec>& work_units,
      const CoreRangeSet& idle_cores,
      const DFBSpecName& dfb,
@@ -18,7 +18,7 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_multicore_reuse
      const KernelSpecName producer{"mcast_tail_producer"};
      const KernelSpecName consumer{"mcast_tail_consumer"};
      kernels.push_back(KernelSpec{
-@@ -90,7 +96,7 @@ static void reserve_multicast_tail(
+@@ -91,7 +97,7 @@ static void reserve_multicast_tail(
          .source = "ttnn/cpp/ttnn/operations/matmul/device/kernels/compute/mcast_tail_reservation.cpp",
          .dfb_bindings = {DFBBinding{
              .dfb_spec_name = dfb, .accessor_name = "reserved", .endpoint_type = DFBEndpointType::CONSUMER}},
@@ -27,7 +27,7 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_multicore_reuse
      });
      work_units.push_back(WorkUnitSpec{
          .name = "multicast_tail_storage", .kernels = {producer, consumer}, .target_nodes = idle_cores});
-@@ -4624,7 +4630,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
+@@ -4369,7 +4375,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
      }
  
      reserve_multicast_tail(
@@ -36,7 +36,7 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_multicore_reuse
  
      ////////////////////////////////////////////////////////////////////////////
      //                      Tensor parameters
-@@ -6261,7 +6267,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
+@@ -6012,7 +6018,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
      }
  
      reserve_multicast_tail(

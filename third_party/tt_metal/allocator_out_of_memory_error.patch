@@ -9,7 +9,7 @@ diff --git tt_metal/impl/allocator/algorithms/free_list_opt.cpp tt_metal/impl/al
  
  #include <tt_stl/assert.hpp>
  #include <algorithm>
-@@ -158,21 +159,22 @@ std::optional<DeviceAddr> FreeListOpt::allocate(DeviceAddr size_bytes, bool bott
+@@ -156,21 +157,22 @@ std::optional<DeviceAddr> FreeListOpt::allocate(DeviceAddr size_bytes, bool bott
      TT_ASSERT(segregated_item_index < segregated_list->size(), "Segregated item index out of bounds");
      TT_ASSERT(
          block_is_allocated_[*target_block_index] == false, "Block we are trying allocate from is already allocated");
@@ -45,10 +45,10 @@ diff --git tt_metal/impl/allocator/bank_manager.cpp tt_metal/impl/allocator/bank
  #include <tt-metalium/allocator.hpp>
  #include "allocator_state.hpp"
 +#include "out_of_memory.hpp"
- #include <limits>
  #include <string>
- #include <string_view>
-@@ -503,8 +504,7 @@ uint64_t BankManager::allocate_buffer(
+ #include <tuple>
+ #include <utility>
+@@ -500,8 +501,7 @@ uint64_t BankManager::allocate_buffer(
          }
          if (!address.has_value()) {
              auto mem_stats = alloc->get_statistics();
@@ -58,7 +58,7 @@ diff --git tt_metal/impl/allocator/bank_manager.cpp tt_metal/impl/allocator/bank
                  "Out of Memory: Not enough space to allocate {} B {} buffer across {} banks, where each bank needs to "
                  "store {} B, but bank size is {} B (allocated: {} B, free: {} B, largest free block: {} B).{}",
                  size,
-@@ -573,8 +573,7 @@ uint64_t BankManager::allocate_buffer(
+@@ -570,8 +570,7 @@ uint64_t BankManager::allocate_buffer(
              placeable_bytes += (r.second - r.first);
              largest_placeable = std::max(largest_placeable, r.second - r.first);
          }

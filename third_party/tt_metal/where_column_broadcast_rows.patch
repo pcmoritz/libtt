@@ -1,7 +1,7 @@
 diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/kernels/dataflow/fill_tile_utils.hpp ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/kernels/dataflow/fill_tile_utils.hpp
 --- ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/kernels/dataflow/fill_tile_utils.hpp
 +++ ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/kernels/dataflow/fill_tile_utils.hpp
-@@ -423,9 +423,24 @@
+@@ -442,9 +442,24 @@ FORCE_INLINE void copy_left_faces_right(uint32_t l1_write_ptr, uint32_t face_byt
  // Reads the very first column of the CB and fills the entire tile with the same column.
  // Tile is assumed to have 16-bit elements. A row of the tile is a row of faces 0 and 1 (rows 0 to
  // 15) or 2 and 3: the left faces' rows are filled from their first elements and copied right.
@@ -27,7 +27,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/kernels/dataflow/fi
      for (uint32_t face_offset = 0; face_offset < 1024; face_offset += 512) {
          for (uint32_t row_offset = 0; row_offset < 256; row_offset += 16) {
              const uint32_t first = ptr[face_offset + row_offset];
-@@ -442,8 +457,23 @@
+@@ -461,8 +476,23 @@ FORCE_INLINE void fill_tile_with_first_column_bfloat16(uint32_t l1_write_ptr) {
  
  // Reads the very first column of the CB and fills the entire tile with the same column.
  // Tile is assumed to have 32-bit elements (float32/int32), filled as the 16-bit case.
@@ -55,69 +55,69 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/kernels/dataflow/fi
 diff --git ttnn/cpp/ttnn/operations/eltwise/ternary/device/kernels/dataflow/ternary_reader_colbcast_ttt.cpp ttnn/cpp/ttnn/operations/eltwise/ternary/device/kernels/dataflow/ternary_reader_colbcast_ttt.cpp
 --- ttnn/cpp/ttnn/operations/eltwise/ternary/device/kernels/dataflow/ternary_reader_colbcast_ttt.cpp
 +++ ttnn/cpp/ttnn/operations/eltwise/ternary/device/kernels/dataflow/ternary_reader_colbcast_ttt.cpp
-@@ -41,6 +41,8 @@
-     const uint32_t false_num_tiles = get_arg_val<uint32_t>(24);
-     const uint32_t dst_shard_width = get_arg_val<uint32_t>(25);
-     const uint32_t src_num_tiles = get_arg_val<uint32_t>(26);  // moved to end
+@@ -39,6 +39,8 @@ void kernel_main() {
+     const uint32_t false_num_tiles = get_arg(args::src_c_num_tiles);
+     const uint32_t dst_shard_width = get_arg(args::dst_shard_width);
+     const uint32_t src_num_tiles = get_arg(args::src_a_num_tiles);  // moved to end
 +    // Rows of the last tile row that hold data: the broadcast fills skip the padding rows.
-+    const uint32_t last_tile_rows = get_arg_val<uint32_t>(27);
++    const uint32_t last_tile_rows = get_arg(args::last_tile_rows);
  
      // For compatibility, map to old variable names
-     const uint32_t src_addr = src0_addr;       // predicate address
-@@ -143,36 +145,40 @@
+     const uint32_t start_tile_id = start_id;   // start tile id
+@@ -127,36 +129,40 @@ void kernel_main() {
              for (uint32_t n = start_n; n < N && num_tiles_read < dst_num_tiles; ++n, start_c = 0) {
                  for (uint32_t c = start_c; c < C && num_tiles_read < dst_num_tiles; ++c, start_th = 0) {
                      for (uint32_t th = start_th; th < Ht && num_tiles_read < dst_num_tiles; ++th) {
 +                        const uint32_t rows = th == Ht - 1 ? last_tile_rows : 32;
 +                        // Read the broadcast operands together, then wait once and fill them.
  #if SRC_BCAST_A
-                         cb_pred.reserve_back(onetile);
+                         dfb_pred.reserve_back(onetile);
  #if !SRC_SHARDED_A
                          noc.async_read(
-                             s0, cb_pred, src0_tile_bytes, {.page_id = tile_offset + th}, {.offset_bytes = 0});
+                             s0, dfb_pred, src0_tile_bytes, {.page_id = tile_offset + th}, {.offset_bytes = 0});
 -                        noc.async_read_barrier();
  #endif
--                        FILL_TILE_WITH_FIRST_COLUMN(cb_pred.get_write_ptr());
--                        cb_pred.push_back(onetile);
+-                        FILL_TILE_WITH_FIRST_COLUMN(dfb_pred.get_write_ptr());
+-                        dfb_pred.push_back(onetile);
  #endif
  #if SRC_BCAST_B
-                         cb_true.reserve_back(onetile);
+                         dfb_true.reserve_back(onetile);
  #if !SRC_SHARDED_B
                          noc.async_read(
-                             s1, cb_true, src1_tile_bytes, {.page_id = true_tile_offset + th}, {.offset_bytes = 0});
+                             s1, dfb_true, src1_tile_bytes, {.page_id = true_tile_offset + th}, {.offset_bytes = 0});
 -                        noc.async_read_barrier();
  #endif
--                        FILL_TILE_WITH_FIRST_COLUMN_B(cb_true.get_write_ptr());
--                        cb_true.push_back(onetile);
+-                        FILL_TILE_WITH_FIRST_COLUMN_B(dfb_true.get_write_ptr());
+-                        dfb_true.push_back(onetile);
  #endif
 -
 -                        // False tensor broadcast (same as true tensor)
  #if SRC_BCAST_C
-                         cb_false.reserve_back(onetile);
+                         dfb_false.reserve_back(onetile);
  #if !SRC_SHARDED_C
                          noc.async_read(
-                             s2, cb_false, src2_tile_bytes, {.page_id = false_tile_offset + th}, {.offset_bytes = 0});
+                             s2, dfb_false, src2_tile_bytes, {.page_id = false_tile_offset + th}, {.offset_bytes = 0});
 +#endif
 +#endif
                          noc.async_read_barrier();
 +#if SRC_BCAST_A
-+                        FILL_TILE_WITH_FIRST_COLUMN(cb_pred.get_write_ptr(), rows);
-+                        cb_pred.push_back(onetile);
++                        FILL_TILE_WITH_FIRST_COLUMN(dfb_pred.get_write_ptr(), rows);
++                        dfb_pred.push_back(onetile);
 +#endif
 +#if SRC_BCAST_B
-+                        FILL_TILE_WITH_FIRST_COLUMN_B(cb_true.get_write_ptr(), rows);
-+                        cb_true.push_back(onetile);
++                        FILL_TILE_WITH_FIRST_COLUMN_B(dfb_true.get_write_ptr(), rows);
++                        dfb_true.push_back(onetile);
  #endif
--                        FILL_TILE_WITH_FIRST_COLUMN_C(cb_false.get_write_ptr());
+-                        FILL_TILE_WITH_FIRST_COLUMN_C(dfb_false.get_write_ptr());
 +#if SRC_BCAST_C
-+                        FILL_TILE_WITH_FIRST_COLUMN_C(cb_false.get_write_ptr(), rows);
-                         cb_false.push_back(onetile);
++                        FILL_TILE_WITH_FIRST_COLUMN_C(dfb_false.get_write_ptr(), rows);
+                         dfb_false.push_back(onetile);
  #endif
                          for (uint32_t tw = start_tw; tw < end_tw && num_tiles_read < dst_num_tiles;
 diff --git ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_program_factory.cpp ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_program_factory.cpp
-@@ -638,7 +638,7 @@
+@@ -644,7 +644,7 @@ uint32_t pack_compute_scalar_arg(
  
  // Per-kernel runtime-arg counts.  Both the cache-miss and cache-hit paths fill exactly this many
  // slots for every core, which is what lets the hit path copy a fixed-width row per core.
@@ -126,7 +126,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_program_facto
  constexpr size_t kNumWriterArgs = 11;
  constexpr size_t kNumComputeArgs = 4;
  
-@@ -882,6 +882,9 @@
+@@ -854,6 +854,9 @@ TernaryPerCoreArgs build_per_core_runtime_args(
              reader_runtime_args[24] = f_num_tiles;              // 24: false_num_tiles
              reader_runtime_args[25] = c_current_shard_width;    // 25: dst_shard_width
              reader_runtime_args[26] = a_num_tiles;              // 26: src_num_tiles (predicate)
@@ -134,5 +134,22 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_program_facto
 +            const uint32_t height = out_rank >= 2 ? output.logical_shape()[-2] : 1;
 +            reader_runtime_args[27] = height % tile_h == 0 ? tile_h : height % tile_h;
  
-             // Slots 0,1,2 already hold the three CURRENT buffer base addresses (set above);
-             // reader_buffer_slots records them for create_descriptor()'s bindings.
+             result.reader.insert(result.reader.end(), reader_runtime_args.begin(), reader_runtime_args.end());
+         } else {
+@@ -949,7 +952,7 @@ const TensorParamName OUTPUT_TENSOR{"output"};
+ // name is not passed to the kernel.  Reader slots 0-2 and writer slot 0 held buffer base addresses,
+ // which the tensor bindings carry now.  Writer slot 10 was padding that no kernel reads.
+ //
+-// Every reader source shares one table, the way every reader used to receive the same 27-word row.
++// Every reader source shares one table, the way every reader used to receive the same 28-word row.
+ // Each source reads only the names it needs.
+ constexpr std::array<const char*, kNumReaderArgs> kReaderArgNames = {
+     nullptr,            // 0: src0_addr -> tensor::src_a
+@@ -979,6 +982,7 @@ constexpr std::array<const char*, kNumReaderArgs> kReaderArgNames = {
+     "src_c_num_tiles",  // 24
+     "dst_shard_width",  // 25
+     "src_a_num_tiles",  // 26
++    "last_tile_rows",   // 27
+ };
+ constexpr std::array<const char*, kNumWriterArgs> kWriterArgNames = {
+     nullptr,            // 0: dst_addr -> tensor::dst

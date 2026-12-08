@@ -129,7 +129,7 @@ diff --git a/include/ttmlir/Support/IRHasher.h b/include/ttmlir/Support/IRHasher
 diff --git a/include/ttmlir/Target/TTKernel/TTKernelIncludesMap.h b/include/ttmlir/Target/TTKernel/TTKernelIncludesMap.h
 --- a/include/ttmlir/Target/TTKernel/TTKernelIncludesMap.h
 +++ b/include/ttmlir/Target/TTKernel/TTKernelIncludesMap.h
-@@ -26,7 +26,6 @@ inline const llvm::StringMap<HeaderRequirement> &getCalleeToHeadersMap() {
+@@ -26,7 +26,6 @@
          {"compute_kernel_hw_startup",                      {"api/compute/compute_kernel_hw_startup.h", ""}},
          {"init_sfpu",                                      {"api/compute/eltwise_unary/eltwise_unary.h", ""}},
          {"unary_op_init_common",                           {"api/compute/eltwise_unary/eltwise_unary.h", ""}},
@@ -137,7 +137,7 @@ diff --git a/include/ttmlir/Target/TTKernel/TTKernelIncludesMap.h b/include/ttml
          {"get_arg_val",                                    {"api/compute/common.h", "api/dataflow/dataflow_api.h"}},
          {"get_common_arg_val",                             {"api/compute/common.h", "api/dataflow/dataflow_api.h"}},
          // The TTKernelToEmitC pass inserts this as a LiteralOp, so the TTKernelToCpp pass won't hit this entry.
-@@ -60,7 +59,7 @@ inline const llvm::StringMap<HeaderRequirement> &getCalleeToHeadersMap() {
+@@ -60,7 +59,7 @@
          {"add_int_tile",                                   {"api/compute/add_int_sfpu.h", ""}},
          {"add_int_tile_init",                              {"api/compute/add_int_sfpu.h", ""}},
          {"add_tiles",                                      {"api/compute/eltwise_binary.h", ""}},
@@ -146,7 +146,7 @@ diff --git a/include/ttmlir/Target/TTKernel/TTKernelIncludesMap.h b/include/ttml
          {"add_unary_tile",                                 {"api/compute/eltwise_unary/binop_with_scalar.h", ""}},
          {"add_unary_tile_int32",                           {"api/compute/eltwise_unary/binop_with_scalar.h", ""}},
          {"asin_tile",                                      {"api/compute/eltwise_unary/trigonometry.h", ""}},
-@@ -70,8 +69,12 @@ inline const llvm::StringMap<HeaderRequirement> &getCalleeToHeadersMap() {
+@@ -70,8 +69,12 @@
          {"atan_tile",                                      {"api/compute/eltwise_unary/trigonometry.h", ""}},
          {"atan_tile_init",                                 {"api/compute/eltwise_unary/trigonometry.h", ""}},
          {"binary_bitwise_tile_init",                       {"api/compute/binary_bitwise_sfpu.h", ""}},
@@ -161,7 +161,15 @@ diff --git a/include/ttmlir/Target/TTKernel/TTKernelIncludesMap.h b/include/ttml
          {"binary_left_shift_tile",                         {"api/compute/binary_shift.h", ""}},
          {"binary_logical_right_shift_tile",                {"api/compute/binary_shift.h", ""}},
          {"binary_max_int32_tile",                          {"api/compute/binary_max_min.h", ""}},
-@@ -171,7 +174,6 @@ inline const llvm::StringMap<HeaderRequirement> &getCalleeToHeadersMap() {
+@@ -99,6 +102,7 @@
+         {"copy_dest_values_init",                          {"api/compute/copy_dest_values.h", ""}},
+         {"copy_tile",                                      {"api/compute/tile_move_copy.h", ""}},
+         {"copy_tile_init",                                 {"api/compute/tile_move_copy.h", ""}},
++        {"copy_init",                                      {"api/compute/tile_move_copy.h", ""}},
+         {"cos_tile",                                       {"api/compute/eltwise_unary/trigonometry.h", ""}},
+         {"cos_tile_init",                                  {"api/compute/eltwise_unary/trigonometry.h", ""}},
+         {"div_binary_tile",                                {"api/compute/eltwise_binary_sfpu.h", ""}},
+@@ -171,7 +175,6 @@
          {"mul_int_tile",                                   {"api/compute/mul_int_sfpu.h", ""}},
          {"mul_int_tile_init",                              {"api/compute/mul_int_sfpu.h", ""}},
          {"mul_tiles",                                      {"api/compute/eltwise_binary.h", ""}},
@@ -169,7 +177,7 @@ diff --git a/include/ttmlir/Target/TTKernel/TTKernelIncludesMap.h b/include/ttml
          {"mul_unary_tile",                                 {"api/compute/eltwise_unary/binop_with_scalar.h", ""}},
          {"negative_tile",                                  {"api/compute/eltwise_unary/negative.h", ""}},
          {"negative_tile_init",                             {"api/compute/eltwise_unary/negative.h", ""}},
-@@ -188,6 +190,7 @@ inline const llvm::StringMap<HeaderRequirement> &getCalleeToHeadersMap() {
+@@ -188,6 +191,7 @@
          {"pack_untilize_init",                             {"api/compute/pack_untilize.h", ""}},
          {"pack_untilize_uninit",                           {"api/compute/pack_untilize.h", ""}},
          {"reconfig_data_format_srca",                      {"api/compute/reconfig_data_format.h", ""}},
@@ -177,7 +185,7 @@ diff --git a/include/ttmlir/Target/TTKernel/TTKernelIncludesMap.h b/include/ttml
          {"power_binary_tile",                              {"api/compute/eltwise_binary_sfpu.h", ""}},
          {"power_binary_tile_init",                         {"api/compute/eltwise_binary_sfpu.h", ""}},
          {"power_tile",                                     {"api/compute/compute_kernel_api.h", ""}},
-@@ -230,7 +233,6 @@ inline const llvm::StringMap<HeaderRequirement> &getCalleeToHeadersMap() {
+@@ -230,7 +234,6 @@
          {"sub_int_tile",                                   {"api/compute/sub_int_sfpu.h", ""}},
          {"sub_int_tile_init",                              {"api/compute/sub_int_sfpu.h", ""}},
          {"sub_tiles",                                      {"api/compute/eltwise_binary.h", ""}},
@@ -185,7 +193,7 @@ diff --git a/include/ttmlir/Target/TTKernel/TTKernelIncludesMap.h b/include/ttml
          {"sub_unary_tile",                                 {"api/compute/eltwise_unary/binop_with_scalar.h", ""}},
          {"sub_unary_tile_int32",                           {"api/compute/eltwise_unary/binop_with_scalar.h", ""}},
          {"tan_tile",                                       {"api/compute/eltwise_unary/trigonometry.h", ""}},
-@@ -251,6 +253,7 @@ inline const llvm::StringMap<HeaderRequirement> &getCalleeToHeadersMap() {
+@@ -251,6 +254,7 @@
          {"typecast_tile_init",                             {"api/compute/eltwise_unary/typecast.h", ""}},
          {"unary_bcast",                                    {"api/compute/bcast.h", ""}},
          {"unary_bcast_init",                               {"api/compute/bcast.h", ""}},
@@ -362,16 +370,19 @@ diff --git a/lib/Conversion/D2MToTTNN/D2MToTTNN.cpp b/lib/Conversion/D2MToTTNN/D
 diff --git a/lib/Conversion/TTKernelToEmitC/TTKernelToEmitC.cpp b/lib/Conversion/TTKernelToEmitC/TTKernelToEmitC.cpp
 --- a/lib/Conversion/TTKernelToEmitC/TTKernelToEmitC.cpp
 +++ b/lib/Conversion/TTKernelToEmitC/TTKernelToEmitC.cpp
-@@ -736,6 +736,38 @@ public:
+@@ -736,6 +736,41 @@
        : OpConversionPattern<SourceOp>(typeConverter, ctx), opName(opName) {}
  
    std::string getOpName(SourceOp op) const {
 +    // libtt: tt-metal's binary API as of its 2026 rename: the hardware
 +    // startup, binary_tiles_init<full_init, type> and the per-type reuse-DST
 +    // calls replace binary_op_init_common, {add,sub,mul}_tiles_init and
-+    // binary_dest_reuse_tiles{,_init}.
++    // binary_dest_reuse_tiles{,_init}. copy_init replaces copy_tile_init (and
++    // init_sfpu, see matchAndRewrite).
 +    if constexpr (std::is_same_v<SourceOp, ttkernel::BinaryOpInitCommonOp>) {
 +      return "compute_kernel_hw_startup";
++    } else if constexpr (std::is_same_v<SourceOp, ttkernel::CopyTileInitOp>) {
++      return "copy_init";
 +    } else if constexpr (std::is_same_v<SourceOp, ttkernel::AddTilesInitOp> ||
 +                         std::is_same_v<SourceOp, ttkernel::SubTilesInitOp> ||
 +                         std::is_same_v<SourceOp, ttkernel::MulTilesInitOp>) {
@@ -401,7 +412,7 @@ diff --git a/lib/Conversion/TTKernelToEmitC/TTKernelToEmitC.cpp b/lib/Conversion
      auto name =
          opName.empty() ? op.getOperation()->getName().getStringRef() : opName;
      return getTTKernelCalleeName(name);
-@@ -859,6 +891,8 @@ public:
+@@ -859,6 +894,8 @@
            datatypeToDataformatEnumNameOpaqueAttr(builder, op.getDataFormat()));
        return ArrayAttr::get(op.getContext(), template_args);
      } else if constexpr (std::is_same_v<SourceOp, ttkernel::UnaryBcastInitOp> ||
@@ -410,7 +421,7 @@ diff --git a/lib/Conversion/TTKernelToEmitC/TTKernelToEmitC.cpp b/lib/Conversion
                           std::is_same_v<SourceOp, ttkernel::UnaryBcastTileOp>) {
        SmallVector<Attribute, 1> template_args;
        template_args.push_back(emitc::OpaqueAttr::get(
-@@ -895,25 +929,26 @@ public:
+@@ -895,25 +932,26 @@
        template_args.push_back(
            datatypeToDataformatEnumValueOpaqueAttr(builder, op.getOutDtype()));
        return ArrayAttr::get(op.getContext(), template_args);
@@ -452,7 +463,29 @@ diff --git a/lib/Conversion/TTKernelToEmitC/TTKernelToEmitC.cpp b/lib/Conversion
        StringRef reuseType =
            op.getReuseType() == ttkernel::BinaryDestReuseType::DestToSrcA
                ? "EltwiseBinaryReuseDestType::DEST_TO_SRCA"
-@@ -2686,6 +2721,7 @@ public:
+@@ -1121,6 +1159,21 @@
+       resultTypes.push_back(ct);
+     }
+ 
++    // libtt: tt-metal removed init_sfpu(icb, ocb), which ran the hardware
++    // startup and then copy_init(icb).
++    if constexpr (std::is_same_v<SourceOp, ttkernel::InitSFPUOp>) {
++      ValueRange operands = adaptor.getOperands();
++      rewriter.create<emitc::CallOpaqueOp>(
++          op.getLoc(), TypeRange{}, "compute_kernel_hw_startup", ArrayAttr(),
++          ArrayAttr(), ValueRange{operands[0], operands[1]});
++      rewriter.create<emitc::CallOpaqueOp>(op.getLoc(), TypeRange{},
++                                           "copy_init", ArrayAttr(),
++                                           ArrayAttr(),
++                                           ValueRange{operands[0]});
++      rewriter.eraseOp(op);
++      return success();
++    }
++
+     rewriter.replaceOpWithNewOp<emitc::CallOpaqueOp>(
+         op, resultTypes, getOpName(op), getCallArgs(rewriter, op),
+         getTemplateArgs(rewriter, op), adaptor.getOperands());
+@@ -2686,6 +2739,7 @@
          TTKernelToEmitCOpaqueRewriter<ttkernel::PackUntilizeInitOp>,
          TTKernelToEmitCOpaqueRewriter<ttkernel::PackUntilizeUninitOp>,
          TTKernelToEmitCOpaqueRewriter<ttkernel::ReconfigDataFormatSrcAOp>,
@@ -460,7 +493,7 @@ diff --git a/lib/Conversion/TTKernelToEmitC/TTKernelToEmitC.cpp b/lib/Conversion
          TTKernelToEmitCOpaqueRewriter<
              ttkernel::ExperimentalPackUntilizeBlockOp>,
  
-@@ -2889,6 +2925,7 @@ public:
+@@ -2889,6 +2943,7 @@
          TTKernelToEmitCOpaqueRewriter<ttkernel::ExperimentalWriteColMaskTileOp>,
          TTKernelToEmitCOpaqueRewriter<ttkernel::ExperimentalFillArangeTileOp>,
          TTKernelToEmitCOpaqueRewriter<ttkernel::UnaryBcastInitOp>,

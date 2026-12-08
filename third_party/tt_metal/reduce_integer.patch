@@ -136,34 +136,34 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_re
                  tile_row_offset, block_ct_dim, recip);
          }
      }
-@@ -1323,17 +1371,17 @@ inline void init_reduce_sum_avg() {
-         lltt::record(0, 9);
+@@ -1324,17 +1372,17 @@ inline void init_reduce_sum_avg() {
+     if constexpr (is_integer_mode) {
+         load_replay_buf(0, 9, [] {
+             // Full reduce (positions 0-5): interleaved upper/lower face summation
+-            TTI_SFPIADD(0, p_sfpu::LREG3, p_sfpu::LREG2, 4);  // LREG2 = LREG2 + LREG3
+-            TTI_SFPIADD(0, p_sfpu::LREG7, p_sfpu::LREG6, 4);  // LREG6 = LREG6 + LREG7
+-            TTI_SFPIADD(0, p_sfpu::LREG2, p_sfpu::LREG1, 4);  // LREG1 = LREG1 + LREG2
+-            TTI_SFPIADD(0, p_sfpu::LREG6, p_sfpu::LREG5, 4);  // LREG5 = LREG5 + LREG6
+-            TTI_SFPIADD(0, p_sfpu::LREG1, p_sfpu::LREG0, 4);  // LREG0 = LREG0 + LREG1
+-            TTI_SFPIADD(0, p_sfpu::LREG5, p_sfpu::LREG4, 4);  // LREG4 = LREG4 + LREG5
++            integer_combine<pool_type, p_sfpu::LREG3, p_sfpu::LREG2>();  // LREG2 = LREG2 + LREG3
++            integer_combine<pool_type, p_sfpu::LREG7, p_sfpu::LREG6>();  // LREG6 = LREG6 + LREG7
++            integer_combine<pool_type, p_sfpu::LREG2, p_sfpu::LREG1>();  // LREG1 = LREG1 + LREG2
++            integer_combine<pool_type, p_sfpu::LREG6, p_sfpu::LREG5>();  // LREG5 = LREG5 + LREG6
++            integer_combine<pool_type, p_sfpu::LREG1, p_sfpu::LREG0>();  // LREG0 = LREG0 + LREG1
++            integer_combine<pool_type, p_sfpu::LREG5, p_sfpu::LREG4>();  // LREG4 = LREG4 + LREG5
  
-         // Full reduce (positions 0-5): interleaved upper/lower face summation
--        TTI_SFPIADD(0, p_sfpu::LREG3, p_sfpu::LREG2, 4);  // LREG2 = LREG2 + LREG3
--        TTI_SFPIADD(0, p_sfpu::LREG7, p_sfpu::LREG6, 4);  // LREG6 = LREG6 + LREG7
--        TTI_SFPIADD(0, p_sfpu::LREG2, p_sfpu::LREG1, 4);  // LREG1 = LREG1 + LREG2
--        TTI_SFPIADD(0, p_sfpu::LREG6, p_sfpu::LREG5, 4);  // LREG5 = LREG5 + LREG6
--        TTI_SFPIADD(0, p_sfpu::LREG1, p_sfpu::LREG0, 4);  // LREG0 = LREG0 + LREG1
--        TTI_SFPIADD(0, p_sfpu::LREG5, p_sfpu::LREG4, 4);  // LREG4 = LREG4 + LREG5
-+        integer_combine<pool_type, p_sfpu::LREG3, p_sfpu::LREG2>();  // LREG2 = LREG2 + LREG3
-+        integer_combine<pool_type, p_sfpu::LREG7, p_sfpu::LREG6>();  // LREG6 = LREG6 + LREG7
-+        integer_combine<pool_type, p_sfpu::LREG2, p_sfpu::LREG1>();  // LREG1 = LREG1 + LREG2
-+        integer_combine<pool_type, p_sfpu::LREG6, p_sfpu::LREG5>();  // LREG5 = LREG5 + LREG6
-+        integer_combine<pool_type, p_sfpu::LREG1, p_sfpu::LREG0>();  // LREG0 = LREG0 + LREG1
-+        integer_combine<pool_type, p_sfpu::LREG5, p_sfpu::LREG4>();  // LREG4 = LREG4 + LREG5
- 
-         // Half reduce (positions 6-8): upper face only (LREG0-3)
--        TTI_SFPIADD(0, p_sfpu::LREG3, p_sfpu::LREG2, 4);  // LREG2 = LREG2 + LREG3
--        TTI_SFPIADD(0, p_sfpu::LREG2, p_sfpu::LREG1, 4);  // LREG1 = LREG1 + LREG2
--        TTI_SFPIADD(0, p_sfpu::LREG1, p_sfpu::LREG0, 4);  // LREG0 = LREG0 + LREG1
-+        integer_combine<pool_type, p_sfpu::LREG3, p_sfpu::LREG2>();  // LREG2 = LREG2 + LREG3
-+        integer_combine<pool_type, p_sfpu::LREG2, p_sfpu::LREG1>();  // LREG1 = LREG1 + LREG2
-+        integer_combine<pool_type, p_sfpu::LREG1, p_sfpu::LREG0>();  // LREG0 = LREG0 + LREG1
+             // Half reduce (positions 6-8): upper face only (LREG0-3)
+-            TTI_SFPIADD(0, p_sfpu::LREG3, p_sfpu::LREG2, 4);  // LREG2 = LREG2 + LREG3
+-            TTI_SFPIADD(0, p_sfpu::LREG2, p_sfpu::LREG1, 4);  // LREG1 = LREG1 + LREG2
+-            TTI_SFPIADD(0, p_sfpu::LREG1, p_sfpu::LREG0, 4);  // LREG0 = LREG0 + LREG1
++            integer_combine<pool_type, p_sfpu::LREG3, p_sfpu::LREG2>();  // LREG2 = LREG2 + LREG3
++            integer_combine<pool_type, p_sfpu::LREG2, p_sfpu::LREG1>();  // LREG1 = LREG1 + LREG2
++            integer_combine<pool_type, p_sfpu::LREG1, p_sfpu::LREG0>();  // LREG0 = LREG0 + LREG1
+         });
      } else {
-         lltt::record(0, 9);
- 
-@@ -1588,11 +1636,13 @@ inline void calculate_reduce_sum_avg(std::uint32_t block_ct_dim, std::uint32_t b
+         load_replay_buf(0, 9, [] {
+@@ -1590,11 +1638,13 @@ inline void calculate_reduce_sum_avg(std::uint32_t block_ct_dim, std::uint32_t b
      static_assert(
          reduce_dim == ReduceDim::REDUCE_COL ||
              (reduce_dim == ReduceDim::REDUCE_ROW &&
@@ -181,7 +181,7 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_re
  
      // Supported instruction modes for SFPU reduce sum/avg (integer and float)
      constexpr bool is_supported_reduce_instr_mode =
-@@ -1922,7 +1972,7 @@ inline void init_reduce(std::uint32_t block_ct_dim = 1) {
+@@ -1925,7 +1975,7 @@ inline void init_reduce(std::uint32_t block_ct_dim = 1) {
              // above, for both column and row reduce.
              init_reduce_max_min<INSTRUCTION_MODE, pool_type, false>(block_ct_dim);
          }
@@ -190,7 +190,7 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_re
          init_reduce_sum_avg<INSTRUCTION_MODE, pool_type>();
      } else {
          static_assert(
-@@ -1969,8 +2019,8 @@ inline void calculate_reduce(
+@@ -1972,8 +2022,8 @@ inline void calculate_reduce(
          reduce_dim == ReduceDim::REDUCE_COL ||
              (reduce_dim == ReduceDim::REDUCE_ROW &&
               (pool_type == PoolType::SUM || pool_type == PoolType::MAX || pool_type == PoolType::MIN ||
@@ -201,7 +201,7 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_re
      static_assert(
          is_supported_reduce_format(format),
          "Unsupported data format. Supported formats: Int32, UInt32, UInt16, Float32, Float16_b");
-@@ -2058,7 +2108,7 @@ inline void calculate_reduce(
+@@ -2061,7 +2111,7 @@ inline void calculate_reduce(
              calculate_reduce_max_min<pool_type, reduce_dim, INSTRUCTION_MODE, false, pack_low16>(block_rt_dim);
  #endif
          }
@@ -213,7 +213,7 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_re
 diff --git tt_metal/hw/inc/api/compute/compute_kernel_api.h tt_metal/hw/inc/api/compute/compute_kernel_api.h
 --- tt_metal/hw/inc/api/compute/compute_kernel_api.h
 +++ tt_metal/hw/inc/api/compute/compute_kernel_api.h
-@@ -761,16 +761,24 @@ ALWI void sfpu_reduce(uint32_t idst, uint32_t ct_dim = 1, uint32_t rt_dim = 1) {
+@@ -798,16 +798,24 @@ ALWI void sfpu_reduce(uint32_t idst, uint32_t ct_dim = 1, uint32_t rt_dim = 1) {
      static_assert(
          reduce_dim == ReduceDim::REDUCE_COL ||
              (reduce_dim == ReduceDim::REDUCE_ROW &&
@@ -242,7 +242,7 @@ diff --git tt_metal/hw/inc/api/compute/compute_kernel_api.h tt_metal/hw/inc/api/
  
      // This kernel is optimized for 32x32 tiles and uses RC_custom vector mode for custom reduction
  #ifdef ARCH_QUASAR
-@@ -810,8 +818,12 @@ template <PoolType pool_type, DataFormat format, bool is_fp32_dest_acc_en = DST_
+@@ -847,8 +855,12 @@ template <PoolType pool_type, DataFormat format, bool is_fp32_dest_acc_en = DST_
  ALWI void sfpu_reduce_init() {
      static_assert(
          pool_type == PoolType::SUM || pool_type == PoolType::AVG || pool_type == PoolType::MAX ||
