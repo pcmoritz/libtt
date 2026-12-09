@@ -1,20 +1,21 @@
 diff --git ttnn/cpp/ttnn/operations/data_movement/permute/device/kernels/compute/transpose_xw_tiled.cpp ttnn/cpp/ttnn/operations/data_movement/permute/device/kernels/compute/transpose_xw_tiled.cpp
 --- ttnn/cpp/ttnn/operations/data_movement/permute/device/kernels/compute/transpose_xw_tiled.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/permute/device/kernels/compute/transpose_xw_tiled.cpp
-@@ -45,7 +45,8 @@ void kernel_main() {
+@@ -62,8 +62,8 @@ void kernel_main() {
              cb_tilize,
              compute_kernel_lib::tilize_config::InitUninitMode::InitAndUninit,
              compute_kernel_lib::tilize_config::WaitMode::WaitBlock,
--            compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(1);
+-            compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(
+-            dfb_in_exp, dfb_tilize_exp, 1);
 +            compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure,
-+            compute_kernel_lib::tilize_config::Fp32Mode::Lossless>(1);
++            compute_kernel_lib::tilize_config::Fp32Mode::Lossless>(dfb_in_exp, dfb_tilize_exp, 1);
  
          // transpose input
          dfb_tilize_exp.wait_front(1);
 diff --git ttnn/cpp/ttnn/operations/data_movement/permute/device/permute_tiled_program_factory.cpp ttnn/cpp/ttnn/operations/data_movement/permute/device/permute_tiled_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/data_movement/permute/device/permute_tiled_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/permute/device/permute_tiled_program_factory.cpp
-@@ -691,6 +691,11 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTiledG
+@@ -693,6 +693,11 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTiledG
              case DataType::BFLOAT16:
                  padding_val_packed = pack_two_bfloat16_into_uint32({bfloat16(pad_value), bfloat16(pad_value)});
                  break;

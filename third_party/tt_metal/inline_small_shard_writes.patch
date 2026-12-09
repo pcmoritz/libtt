@@ -9,7 +9,7 @@ diff --git tt_metal/distributed/mesh_command_queue_base.cpp tt_metal/distributed
  #include <tt_stl/fmt.hpp>
  #include "mesh_command_queue_base.hpp"
  
-@@ -254,15 +255,31 @@ void MeshCommandQueueBase::enqueue_write_shards_nolock(
+@@ -269,6 +270,15 @@ void MeshCommandQueueBase::enqueue_write_shards_nolock(
              }
          };
  
@@ -22,23 +22,22 @@ diff --git tt_metal/distributed/mesh_command_queue_base.cpp tt_metal/distributed
 +            const auto& region = transfer.region();
 +            return (region ? region->size : buffer.device_local_size()) <= max_inline_shard_bytes;
 +        });
+     std::vector<uint32_t> local_shards;
+     std::vector<uint32_t> device_ids;
      for (std::size_t shard_idx = 0; shard_idx < shard_data_transfers.size(); shard_idx++) {
-         auto shard_coord = shard_data_transfers[shard_idx].shard_coord();
--        if (mesh_device_->impl().is_local(shard_coord)) {
-+        if (!mesh_device_->impl().is_local(shard_coord)) {
-+            continue;
-+        }
-+        if (inline_writes) {
-+            dispatch_lambda(shard_idx);
-+        } else {
-             dispatch_thread_pool_->enqueue(
-                 [&dispatch_lambda, shard_idx]() { dispatch_lambda(shard_idx); },
-                 mesh_device_->impl().get_device(shard_coord)->id());
+@@ -278,8 +288,14 @@ void MeshCommandQueueBase::enqueue_write_shards_nolock(
+             device_ids.push_back(mesh_device_->impl().get_device(shard_coord)->id());
          }
      }
--    dispatch_thread_pool_->wait();
-+    if (!inline_writes) {
-+        dispatch_thread_pool_->wait();
+-    dispatch_thread_pool_->parallel_for(
+-        device_ids, [&dispatch_lambda, &local_shards](size_t i) { dispatch_lambda(local_shards[i]); });
++    if (inline_writes) {
++        for (uint32_t shard_idx : local_shards) {
++            dispatch_lambda(shard_idx);
++        }
++    } else {
++        dispatch_thread_pool_->parallel_for(
++            device_ids, [&dispatch_lambda, &local_shards](size_t i) { dispatch_lambda(local_shards[i]); });
 +    }
  
      if (any_pinned_used.load(std::memory_order_relaxed)) {

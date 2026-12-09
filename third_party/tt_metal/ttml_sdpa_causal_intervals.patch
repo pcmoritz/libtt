@@ -39,8 +39,8 @@ diff --git tt-train/sources/ttml/metal/common/dataflow_utils.hpp tt-train/source
 --- tt-train/sources/ttml/metal/common/dataflow_utils.hpp
 +++ tt-train/sources/ttml/metal/common/dataflow_utils.hpp
 @@ -14,6 +14,7 @@
- #include "api/debug/dprint.h"
  #include "api/debug/dprint_pages.h"
+ #include "api/tile_constants.h"
  #include "ttnn/operations/kernel_helper_functions/pad_tile.hpp"
 +#include "tt-train/sources/ttml/metal/common/const_utils.hpp"
  

@@ -52,12 +52,14 @@ diff --git a/lib/OpModel/TTNN/SingletonDeviceContext.cpp b/lib/OpModel/TTNN/Sing
  // Pick the dispatch core type for a device opened on this env. When every
 @@ -293,9 +288,12 @@
  
-   auto device = env->create_mesh_device(
-       ::tt::tt_metal::distributed::MeshDeviceConfig{shape},
+-  auto device = env->create_mesh_device(
+-      ::tt::tt_metal::distributed::MeshDeviceConfig{shape},
 -      ::tt::constants::L1_SMALL_SIZE, traceRegionSize,
 -      /*num_command_queues=*/1,
 -      ::tt::tt_metal::DispatchCoreConfig{selectDispatchCoreType(*env)});
-+      ::tt::tt_metal::CreateMeshDeviceOptions{
++  auto device = ::tt::tt_metal::distributed::MeshDevice::open_mesh_device(
++      *env, ::tt::tt_metal::distributed::MeshDeviceConfig{shape},
++      ::tt::tt_metal::distributed::OpenMeshDeviceOptions{
 +          .l1_small_size = ::tt::constants::L1_SMALL_SIZE,
 +          .trace_region_size = traceRegionSize,
 +          .num_command_queues = 1,
@@ -77,12 +79,14 @@ diff --git a/lib/OpModel/TTNN/SingletonDeviceContext.cpp b/lib/OpModel/TTNN/Sing
    // Flush the program cache before destroying the env-backed device; see the
 @@ -339,9 +337,12 @@
  
-   m_device = m_env->create_mesh_device(
-       ::tt::tt_metal::distributed::MeshDeviceConfig{shape},
+-  m_device = m_env->create_mesh_device(
+-      ::tt::tt_metal::distributed::MeshDeviceConfig{shape},
 -      ::tt::constants::L1_SMALL_SIZE, traceRegionSize,
 -      /*num_command_queues=*/1,
 -      ::tt::tt_metal::DispatchCoreConfig{dispatchCoreType});
-+      ::tt::tt_metal::CreateMeshDeviceOptions{
++  m_device = ::tt::tt_metal::distributed::MeshDevice::open_mesh_device(
++      *m_env, ::tt::tt_metal::distributed::MeshDeviceConfig{shape},
++      ::tt::tt_metal::distributed::OpenMeshDeviceOptions{
 +          .l1_small_size = ::tt::constants::L1_SMALL_SIZE,
 +          .trace_region_size = traceRegionSize,
 +          .num_command_queues = 1,
@@ -94,6 +98,24 @@ diff --git a/lib/OpModel/TTNN/SingletonDeviceContext.cpp b/lib/OpModel/TTNN/Sing
 diff --git a/lib/OpModel/TTNN/TTNNOpModel.cpp b/lib/OpModel/TTNN/TTNNOpModel.cpp
 --- a/lib/OpModel/TTNN/TTNNOpModel.cpp
 +++ b/lib/OpModel/TTNN/TTNNOpModel.cpp
+@@ -2217,7 +2217,7 @@
+         detail::getOpSymbol<OpTy>(), device, initialStateOpt, inputSpec,
+         dimArgConverted, keepDim, detail::getNullableMemoryConfig(outputLayout),
+         /*compute_kernel_config=*/std::nullopt,
+-        /*scalar=*/1.0f, /*correction=*/true,
++        /*scalar=*/1.0f,
+         /*sub_core_grids=*/std::nullopt);
+   };
+ 
+@@ -2254,7 +2254,7 @@
+         detail::getOpSymbol<OpTy>(), device, inputSpec, dimArgConverted,
+         keepDim, detail::getNullableMemoryConfig(outputLayout),
+         /*compute_kernel_config=*/std::nullopt,
+-        /*scalar=*/1.0f, /*correction=*/true,
++        /*scalar=*/1.0f,
+         /*sub_core_grids=*/std::nullopt);
+   };
+ 
 @@ -8098,7 +8098,6 @@
      return QUERY_OP_CONSTRAINTS_WITH_STATE(
          ::ttnn::group_norm, device, initialStateOpt, inputSpec, numGroupsInt,

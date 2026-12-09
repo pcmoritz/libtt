@@ -129,7 +129,7 @@ diff --git ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/ke
 diff --git ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels/dataflow/reader_chunk_gdn_scan.cpp ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels/dataflow/reader_chunk_gdn_scan.cpp
 --- ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels/dataflow/reader_chunk_gdn_scan.cpp
 +++ ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels/dataflow/reader_chunk_gdn_scan.cpp
-@@ -609,15 +609,27 @@ void kernel_main() {
+@@ -613,15 +613,27 @@ void kernel_main() {
      WAYPOINT("DONE");
  
  #else
@@ -169,12 +169,12 @@ diff --git ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/ke
 diff --git ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels/dataflow/writer_chunk_gdn_scan.cpp ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels/dataflow/writer_chunk_gdn_scan.cpp
 --- ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels/dataflow/writer_chunk_gdn_scan.cpp
 +++ ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels/dataflow/writer_chunk_gdn_scan.cpp
-@@ -21,11 +21,17 @@ void kernel_main() {
+@@ -22,11 +22,17 @@ void kernel_main() {
      constexpr auto o_a = TensorAccessorArgs<4>();
      constexpr auto fs_a = TensorAccessorArgs<o_a.next_compile_time_args_offset()>();
  
--    const uint32_t h = get_arg_val<uint32_t>(0);
-+    const uint32_t first_head = get_arg_val<uint32_t>(0);
+-    const uint32_t h = get_arg_val<uint32_t>(fused_rt::kScanWriterHeadArg);  // the output row of this head
++    const uint32_t first_head = get_arg_val<uint32_t>(fused_rt::kScanWriterHeadArg);  // this core's first output row
      const uint32_t vb = get_arg_val<uint32_t>(1);
      const uint32_t NC = get_arg_val<uint32_t>(2);
      const uint32_t o_addr = get_arg_val<uint32_t>(3);
@@ -188,7 +188,7 @@ diff --git ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/ke
  
      // Mixed precision: o is bf16 (cb_out), the final state is fp32 (cb_final). Each write MUST use
      // its own tile size, else the fp32 state written at the bf16 stride is garbage (and vice versa).
-@@ -40,36 +46,38 @@ void kernel_main() {
+@@ -41,36 +47,38 @@ void kernel_main() {
      Noc noc;
      CircularBuffer cbout(cb_out);
  

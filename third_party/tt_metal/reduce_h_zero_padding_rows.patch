@@ -37,7 +37,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/common.hpp ttnn/cpp
 diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/kernels/dataflow/reader_unary_transpose_wh_universal_input_cols_partitioned.cpp ttnn/cpp/ttnn/operations/reduction/generic/device/kernels/dataflow/reader_unary_transpose_wh_universal_input_cols_partitioned.cpp
 --- ttnn/cpp/ttnn/operations/reduction/generic/device/kernels/dataflow/reader_unary_transpose_wh_universal_input_cols_partitioned.cpp
 +++ ttnn/cpp/ttnn/operations/reduction/generic/device/kernels/dataflow/reader_unary_transpose_wh_universal_input_cols_partitioned.cpp
-@@ -70,6 +70,26 @@ void kernel_main() {
+@@ -71,6 +71,26 @@ void kernel_main() {
      // Batch only when row_chunk matches the host's tiles_per_batch; SFPU shortens the chunk.
      constexpr bool batch_reads = (row_chunk == tiles_per_batch);
  #endif
@@ -64,9 +64,9 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/kernels/dataflow/re
      if constexpr (num_h_slices > 1) {
          // Work units are (nc, slice, wt) in wt-fastest order. col_start_tile_id is the global id
          // (curr_col_in_batch unused). Nesting matches the un-split DEST_AUTO_LIMIT chunking.
-@@ -103,6 +123,11 @@ void kernel_main() {
+@@ -104,6 +124,11 @@ void kernel_main() {
                              tile_bytes,
-                             {.page_id = nc * HtWt + ht * Wt + wt},
+                             {.page_id = (nc * HtWt) + (ht * Wt) + wt},
                              {.offset_bytes = filled * tile_bytes});
 +                        if (valid_rows != 0 && ht == Ht - 1) {
 +                            noc.async_read_barrier();
@@ -76,7 +76,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/kernels/dataflow/re
                      } else if constexpr (reduce_selects) {
                          noc.async_read(
                              tensor_accessor,
-@@ -243,6 +268,10 @@ void kernel_main() {
+@@ -244,6 +269,10 @@ void kernel_main() {
                          dfb_in0.reserve_back(onetile);
                          noc.async_read(tensor_accessor, dfb_in0, tile_bytes, {.page_id = curr_id}, {.offset_bytes = 0});
                          noc.async_read_barrier();
@@ -87,7 +87,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/kernels/dataflow/re
                          dfb_in0.push_back(onetile);
                      }
  
-@@ -259,6 +288,12 @@ void kernel_main() {
+@@ -260,6 +289,12 @@ void kernel_main() {
                  }
                  if (batch_chunk) {
                      noc.async_read_barrier();
@@ -103,7 +103,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/kernels/dataflow/re
 diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_multi_core_h_program_factory.cpp ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_multi_core_h_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_multi_core_h_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_multi_core_h_program_factory.cpp
-@@ -518,6 +518,13 @@ ReduceDeviceOperation::ReduceMultiCoreHProgramFactory::create_program_artifacts(
+@@ -515,6 +515,13 @@ ReduceDeviceOperation::ReduceMultiCoreHProgramFactory::create_program_artifacts(
              // {1, Ht} is the un-split reduce.
              {"num_h_slices", tile_h_split ? num_h_slices : 1u},
              {"slice_Ht", tile_h_split ? slice_Ht : Ht},
@@ -132,12 +132,10 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/welford_reduce_prog
 diff --git ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp
 --- ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp
 +++ ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp
-@@ -614,8 +614,21 @@ Tensor reduce(
+@@ -659,8 +659,20 @@ Tensor reduce(
                                                    is_bitwise_reduce_type(reduce_type)
                                                ? ttnn::PadValue{std::bit_cast<uint32_t>(pad_value)}
                                                : ttnn::PadValue{pad_value};
--    auto input_tensor =
--        is_tiled ? ttnn::fill_implicit_tile_padding(input_tensor_arg, fill_pad_value) : input_tensor_arg;
 +    // An H sum or mean whose reader zeroes the padding rows needs no fill_pad first, nor does a W
 +    // reduction of whole tile columns: its padding rows reduce into padding rows of the result.
 +    const int in_rank = static_cast<int>(input_tensor_arg.logical_shape().rank());
@@ -150,9 +148,9 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp ttn
 +    const bool whole_tile_columns =
 +        dim.size() == 1 && dim[0] == in_rank - 1 &&
 +        input_tensor_arg.logical_shape()[-1] % input_tensor_arg.tensor_spec().tile().get_width() == 0;
-+    auto input_tensor = is_tiled && !reader_zeroes_padding && !whole_tile_columns
-+                            ? ttnn::fill_implicit_tile_padding(input_tensor_arg, fill_pad_value)
-+                            : input_tensor_arg;
- 
-     // bf16 multi-axis Sum/Mean precision chain: carry FP32 between stages and pack bf16
-     // only on the final stage. Skipped for full-tensor reductions (dim covers every
+     auto input_tensor = input_tensor_arg;
+-    if (is_tiled &&
++    if (is_tiled && !reader_zeroes_padding && !whole_tile_columns &&
+         (input_tensor.logical_shape()[-2] % tt::constants::TILE_HEIGHT != 0 ||
+          input_tensor.logical_shape()[-1] % tt::constants::TILE_WIDTH != 0)) {
+         // fill_pad writes in place. A reduction must not rewrite its caller's tensor.

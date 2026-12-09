@@ -1,7 +1,7 @@
 diff --git ttnn/cpp/ttnn/operations/ccl/reduce_scatter/device/reduce_scatter_program_factory.cpp ttnn/cpp/ttnn/operations/ccl/reduce_scatter/device/reduce_scatter_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/ccl/reduce_scatter/device/reduce_scatter_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/ccl/reduce_scatter/device/reduce_scatter_program_factory.cpp
-@@ -36,8 +36,13 @@ ReduceScatterDeviceOperation::ReduceScatterProgram::create_mesh_workload(
+@@ -29,8 +29,13 @@ tt::tt_metal::WorkloadDescriptor ReduceScatterDeviceOperation::ReduceScatterProg
      auto subdevice_core_range_set = mesh_device->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, sd_id);
      // create semaphores
      // 3 semaphores used for within op synchronizations
@@ -14,6 +14,6 @@ diff --git ttnn/cpp/ttnn/operations/ccl/reduce_scatter/device/reduce_scatter_pro
 +                                   mesh_device->allocator()->get_bank_size(tt::tt_metal::BufferType::L1_SMALL) > 0
 +                               ? tt::tt_metal::BufferType::L1_SMALL
 +                               : tt::tt_metal::BufferType::L1;
-     std::vector<tt::tt_metal::GlobalSemaphore> multidevice_semaphores = {
+     workload_descriptor.semaphores = {
          ttnn::global_semaphore::create_global_semaphore(mesh_device, subdevice_core_range_set, 0, sem_buffer_type),
          ttnn::global_semaphore::create_global_semaphore(mesh_device, subdevice_core_range_set, 0, sem_buffer_type),

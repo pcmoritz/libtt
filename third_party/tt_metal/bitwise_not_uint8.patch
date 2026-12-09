@@ -30,7 +30,7 @@ diff --git tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_
 -template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 +template <bool APPROXIMATION_MODE, DataFormat DATA_FORMAT = DataFormat::Int32, int ITERATIONS = 8>
  inline void calculate_bitwise_not() {
- #pragma GCC unroll 0
+ #pragma GCC unroll 8
      for (int d = 0; d < ITERATIONS; d++) {
 -        // Load/store as two's-complement int32 (sfpi DataLayout::I32 == InstrModLoadStore::INT32),
 -        // matching the original TTI path. A plain vInt load would read the raw sign-magnitude dest
@@ -82,7 +82,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/unary/common/unary_op_utils.cpp ttnn
 diff --git ttnn/cpp/ttnn/operations/eltwise/unary/device/unary_device_operation.cpp ttnn/cpp/ttnn/operations/eltwise/unary/device/unary_device_operation.cpp
 --- ttnn/cpp/ttnn/operations/eltwise/unary/device/unary_device_operation.cpp
 +++ ttnn/cpp/ttnn/operations/eltwise/unary/device/unary_device_operation.cpp
-@@ -71,7 +71,8 @@ bool unary_op_supports_integer_dtype(UnaryOpType op_type, DataType dtype) {
+@@ -73,7 +73,8 @@ bool unary_op_supports_integer_dtype(UnaryOpType op_type, DataType dtype) {
          case UnaryOpType::RIGHT_SHIFT:
          case UnaryOpType::SQUARE: return is_int32_uint32_uint16(dtype);
  

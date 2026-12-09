@@ -1,10 +1,10 @@
 diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/kernels/dataflow/fill_tile_utils.hpp ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/kernels/dataflow/fill_tile_utils.hpp
 --- ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/kernels/dataflow/fill_tile_utils.hpp
 +++ ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/kernels/dataflow/fill_tile_utils.hpp
-@@ -5,6 +5,27 @@
- #pragma once
- 
- #include "api/dataflow/dataflow_api.h"
+@@ -8,6 +8,27 @@
+ #include "api/dataflow/noc.h"
+ #include "api/dataflow/endpoints.h"
+ #include "api/core_local_mem.h"
 +#include "ckernel.h"
 +
 +// Fills a tile in L1 with copies of its first face row, which the caller has written: the NoC
@@ -29,7 +29,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/kernels/dataflow/fi
  
  // Fills one full tile of bfloat16 with a scalar value
  // Scalar is assumed to be a 16-bit value double packed into a u32
-@@ -32,26 +53,28 @@ FORCE_INLINE void fill_tile_with_first_element_bfloat16(uint32_t l1_write_ptr) {
+@@ -35,26 +56,28 @@ FORCE_INLINE void fill_tile_with_first_element_bfloat16(uint32_t l1_write_ptr) {
      const uint16_t first_elem = read_ptr[0];
      const uint32_t packed_first_elem = (static_cast<uint32_t>(first_elem) << 16) | static_cast<uint32_t>(first_elem);
  

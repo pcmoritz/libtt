@@ -1,7 +1,7 @@
 diff --git ttnn/cpp/ttnn/kernel_lib/index_tile_dataflow.hpp ttnn/cpp/ttnn/kernel_lib/index_tile_dataflow.hpp
 --- ttnn/cpp/ttnn/kernel_lib/index_tile_dataflow.hpp
 +++ ttnn/cpp/ttnn/kernel_lib/index_tile_dataflow.hpp
-@@ -26,13 +26,14 @@ namespace dataflow_kernel_lib {
+@@ -28,13 +28,14 @@ namespace dataflow_kernel_lib {
   * and the two lower faces repeat the two upper ones. Only 32 of the 1024 entries are distinct.
   *
   * Rather than store all 1024 entries with the RISC, seed two rows of each upper face and let the
@@ -18,20 +18,16 @@ diff --git ttnn/cpp/ttnn/kernel_lib/index_tile_dataflow.hpp ttnn/cpp/ttnn/kernel
 + * UInt16 index tile (LO16 dest, WH/BH), uint32_t for the 32-bit index tile (FP32 values or
 + * UInt32 indices on WH/BH, INT32 dest on Quasar).
   *
-  * @param dfb_id Dataflow buffer to write the generated index tile to
-  * @param wt     Width tile position [0, Wt)
-@@ -49,87 +50,67 @@ FORCE_INLINE void generate_index_tile(const uint32_t dfb_id, const uint32_t wt)
+  * @param dfb The kernel's dataflow buffer to write the generated index tile to. Construct it once at
+  *            kernel scope and pass it by reference: on Quasar a DataflowBuffer drains when it goes out
+@@ -52,87 +53,67 @@ FORCE_INLINE void generate_index_tile(DFB& dfb, const uint32_t wt) {
      const uint32_t tile_addr = dfb.get_write_ptr();
      const uint32_t w = wt << 5;  // wt * 32
  
 -    if constexpr (sizeof(T) == 2) {
 -        constexpr uint32_t face_line_bytes = face_size * sizeof(T);         // 32
 -        constexpr uint32_t face_bytes = face_size * face_size * sizeof(T);  // 512
-+    static_assert(sizeof(T) == 2 || sizeof(T) == 4, "index tiles hold 16- or 32-bit indices");
-+    constexpr uint32_t face_line_bytes = face_size * sizeof(T);         // 32 or 64
-+    constexpr uint32_t face_bytes = face_size * face_size * sizeof(T);  // 512 or 1024
-+    constexpr uint32_t words_per_line = face_line_bytes / sizeof(uint32_t);
- 
+-
 -        // How many rows of each upper face the RISC seeds before the NoC replicates them. Per tile
 -        // that is tile_faces * seed_rows * (face_size / 2) stores and
 -        // tile_faces * (face_size / seed_rows - 1) + 1 NoC read commands, so a second seed row
@@ -48,21 +44,11 @@ diff --git ttnn/cpp/ttnn/kernel_lib/index_tile_dataflow.hpp ttnn/cpp/ttnn/kernel
 -        constexpr uint32_t seed_rows = 2;
 -        constexpr uint32_t seed_words = seed_rows * face_size / 2;
 -        constexpr uint32_t seed_bytes = seed_rows * face_line_bytes;
-+    // How many rows of each upper face the RISC seeds before the NoC replicates them: each more
-+    // row trades tile_faces * words_per_line stores for fewer NoC read commands. Two measured
-+    // best for 16-bit indices on Blackhole and no worse than one or four for 32-bit ones; the
-+    // best value depends on a store's cost against a read's.
-+    constexpr uint32_t seed_rows = 2;
-+    constexpr uint32_t seed_words = seed_rows * words_per_line;
-+    constexpr uint32_t seed_bytes = seed_rows * face_line_bytes;
- 
+-
 -        Noc noc;
 -        const uint8_t noc_id = noc.get_noc_id();
 -        UnicastEndpoint local_l1;
-+    Noc noc;
-+    const uint8_t noc_id = noc.get_noc_id();
-+    UnicastEndpoint local_l1;
- 
+-
 -        for (uint32_t j = 0; j < tile_faces; ++j) {
 -            // Seed rows of the face: two 16-bit indices per 32-bit word, every row identical.
 -            const uint32_t face_addr = tile_addr + j * face_bytes;
@@ -71,6 +57,23 @@ diff --git ttnn/cpp/ttnn/kernel_lib/index_tile_dataflow.hpp ttnn/cpp/ttnn/kernel
 -                uint32_t value = w + face_size * j;
 -                for (uint32_t m = 0; m < face_size / 2; ++m) {
 -                    seed[r * (face_size / 2) + m] = ((value + 1) << 16) | value;
++    static_assert(sizeof(T) == 2 || sizeof(T) == 4, "index tiles hold 16- or 32-bit indices");
++    constexpr uint32_t face_line_bytes = face_size * sizeof(T);         // 32 or 64
++    constexpr uint32_t face_bytes = face_size * face_size * sizeof(T);  // 512 or 1024
++    constexpr uint32_t words_per_line = face_line_bytes / sizeof(uint32_t);
++
++    // How many rows of each upper face the RISC seeds before the NoC replicates them: each more
++    // row trades tile_faces * words_per_line stores for fewer NoC read commands. Two measured
++    // best for 16-bit indices on Blackhole and no worse than one or four for 32-bit ones; the
++    // best value depends on a store's cost against a read's.
++    constexpr uint32_t seed_rows = 2;
++    constexpr uint32_t seed_words = seed_rows * words_per_line;
++    constexpr uint32_t seed_bytes = seed_rows * face_line_bytes;
++
++    Noc noc;
++    const uint8_t noc_id = noc.get_noc_id();
++    UnicastEndpoint local_l1;
++
 +    for (uint32_t j = 0; j < tile_faces; ++j) {
 +        // Seed rows of the face, every row identical: two 16-bit indices or one 32-bit index per
 +        // 32-bit word.
@@ -119,12 +122,7 @@ diff --git ttnn/cpp/ttnn/kernel_lib/index_tile_dataflow.hpp ttnn/cpp/ttnn/kernel
 -        dfb.push_back(one_tile);
 -        return;
 -    }
-+        // A baby-RISCV store can retire before its write lands in L1, and the RISCV core and
-+        // the NoC are different L1 clients with no program-order guarantee between them
-+        // (WormholeB0/TensixTile/BabyRISCV/MemoryOrdering.md). Read the last written word back
-+        // so the seed is in L1 before the NoC reads it.
-+        (void)ckernel::load_blocking(seed + (seed_words - 1));
- 
+-
 -    volatile tt_l1_ptr T* ptr = reinterpret_cast<volatile tt_l1_ptr T*>(tile_addr);
 -    uint32_t count = 0;
 -    for (uint32_t i = 0; i < tile_faces; ++i) {
@@ -135,6 +133,12 @@ diff --git ttnn/cpp/ttnn/kernel_lib/index_tile_dataflow.hpp ttnn/cpp/ttnn/kernel
 -                    count++;
 -                }
 -            }
++        // A baby-RISCV store can retire before its write lands in L1, and the RISCV core and
++        // the NoC are different L1 clients with no program-order guarantee between them
++        // (WormholeB0/TensixTile/BabyRISCV/MemoryOrdering.md). Read the last written word back
++        // so the seed is in L1 before the NoC reads it.
++        (void)ckernel::load_blocking(seed + (seed_words - 1));
++
 +        // Replicate the seed down the remaining rows of the face.
 +        for (uint32_t k = seed_rows; k < face_size; k += seed_rows) {
 +            noc.async_read(

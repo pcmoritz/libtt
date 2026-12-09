@@ -27,72 +27,59 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_re
  // Tile-layout address tables for the manual column MAX/MIN reduce path (calculate_reduce_max_min_uint16).
  // Hoisted to file scope alongside the other reduce kernels for consistency.
  //   COL_REDUCE_ODD_COLUMNS:    dest-word offset between the even- and odd-column halves of a face.
-@@ -245,7 +264,7 @@ inline void perform_reduce_col_sum_avg() {
-         // Step 2: Cross-face addition. Unlike the old approach where only position 0 of the
-         // cross-face sum was meaningful, here ALL 4 positions carry useful partial sums.
-         if constexpr (is_integer_mode) {
--            TTI_SFPIADD(0, p_sfpu::LREG4, p_sfpu::LREG0, 4);  // LREG0 = upper + lower (int)
-+            integer_combine<pool_type, p_sfpu::LREG4, p_sfpu::LREG0>();  // LREG0 = upper + lower (int)
-         } else {
-             TTI_SFPADD(
-                 p_sfpu::LREG0, p_sfpu::LCONST_1, p_sfpu::LREG4, p_sfpu::LREG0, 0);  // LREG0 = upper + lower (float)
-@@ -343,11 +362,11 @@ inline void horizontal_reduce_rotate() {
-  *
-  * @tparam is_integer_mode True for integer types (uses SFPIADD), false for float (uses SFPADD)
-  */
--template <bool is_integer_mode>
-+template <bool is_integer_mode, PoolType pool_type = PoolType::SUM>
- inline void horizontal_reduce_add() {
-     if constexpr (is_integer_mode) {
--        TTI_SFPIADD(0, p_sfpu::LREG1, p_sfpu::LREG0, 4);
--        TTI_SFPIADD(0, p_sfpu::LREG5, p_sfpu::LREG4, 4);
-+        integer_combine<pool_type, p_sfpu::LREG1, p_sfpu::LREG0>();
-+        integer_combine<pool_type, p_sfpu::LREG5, p_sfpu::LREG4>();
-     } else {
-         TTI_SFPADD(
-             p_sfpu::LREG0, p_sfpu::LCONST_1, p_sfpu::LREG1, p_sfpu::LREG0, 0);  // lreg0 = lreg0 * 1.0 + lreg1 (float)
-@@ -378,14 +397,14 @@ inline void horizontal_reduce_swap() {
-  *
-  * @tparam is_integer_mode True for integer types (SFPIADD), false for float (SFPADD).
-  */
--template <bool is_integer_mode>
-+template <bool is_integer_mode, PoolType pool_type = PoolType::SUM>
- inline void horizontal_reduce() {
-     horizontal_reduce_rotate<4 /*shift*/>();
--    horizontal_reduce_add<is_integer_mode>();
-+    horizontal_reduce_add<is_integer_mode, pool_type>();
-     horizontal_reduce_rotate<2 /*shift*/>();
--    horizontal_reduce_add<is_integer_mode>();
-+    horizontal_reduce_add<is_integer_mode, pool_type>();
-     horizontal_reduce_rotate<1 /*shift*/>();
--    horizontal_reduce_add<is_integer_mode>();
-+    horizontal_reduce_add<is_integer_mode, pool_type>();
- }
+@@ -288,7 +307,7 @@ inline void perform_reduce_col_sum_avg() {
  
+             // Step 2: Cross-face addition. Unlike the old approach where only position 0 of the
+             // cross-face sum was meaningful, here ALL 4 positions carry useful partial sums.
+-            TTI_SFPIADD(0, p_sfpu::LREG4, p_sfpu::LREG0, 4);  // LREG0 = upper + lower
++            integer_combine<pool_type, p_sfpu::LREG4, p_sfpu::LREG0>();  // LREG0 = upper + lower
+ 
+             // Result of column reduction now stored in LREG0 as 4 partial sums
+             // Step 3: Transpose to rearrange the 4 partial sums for final reduction
+@@ -557,10 +576,28 @@ enum class RowFold {
+     FloatAdd,
+     IntAdd,
+     MinMax,
++    IntAnd,
++    IntOr,
++    IntXor,
+ };
+ 
++// The fold of an integer row SUM, or of a bitwise integer row reduction.
++template <PoolType pool_type>
++constexpr RowFold integer_row_fold() {
++    if constexpr (pool_type == PoolType::AND) {
++        return RowFold::IntAnd;
++    } else if constexpr (pool_type == PoolType::OR) {
++        return RowFold::IntOr;
++    } else if constexpr (pool_type == PoolType::XOR) {
++        return RowFold::IntXor;
++    } else {
++        return RowFold::IntAdd;
++    }
++}
++
  /**
-@@ -808,7 +827,11 @@ inline void load_row_avg_reciprocal_into(std::uint32_t scratch_lreg, RowAvgRecip
-     TT_SFPLOADI(scratch_lreg, sfpi::SFPLOADI_MOD0_LOWER, recip.low16);
- }
- 
--template <InstrModLoadStore INSTRUCTION_MODE, bool clear_high_bits, bool is_avg = false>
-+template <
-+    InstrModLoadStore INSTRUCTION_MODE,
-+    bool clear_high_bits,
-+    bool is_avg = false,
-+    PoolType pool_type = PoolType::SUM>
- inline void perform_reduce_row_sum_tile(
-     std::uint32_t tile_row_offset,
-     std::uint32_t result_store_mode,
-@@ -856,7 +879,7 @@ inline void perform_reduce_row_sum_tile(
- 
-             // Horizontal reduction, inline (see the horizontal-reduce section): every column of LREG0 / LREG4
-             // then holds its 4-row group's full row sum.
--            horizontal_reduce<is_integer_mode>();
-+            horizontal_reduce<is_integer_mode, pool_type>();
- 
-             // For a single-column-tile AVG the per-tile sum is already the full row sum, so divide it
-             // here (float-only path; row AVG is restricted to float formats). When block_ct_dim > 1 the
-@@ -904,7 +927,12 @@ inline void perform_reduce_row_sum_tile(
+- * @brief dst = dst op src: SFPADD, SFPIADD, or SFPSWAP keeping the extreme in dst (direction from SFPCONFIG bit 8).
++ * @brief dst = dst op src: SFPADD, SFPIADD, SFPAND/SFPOR/SFPXOR, or SFPSWAP keeping the extreme in dst (direction
++ *        from SFPCONFIG bit 8).
+  */
+ template <RowFold fold, std::uint32_t dst, std::uint32_t src>
+ inline void row_fold() {
+@@ -568,6 +605,12 @@ inline void row_fold() {
+         TTI_SFPADD(dst, p_sfpu::LCONST_1, src, dst, 0);
+     } else if constexpr (fold == RowFold::IntAdd) {
+         TTI_SFPIADD(0, src, dst, sfpi::SFPIADD_MOD1_CC_NONE);
++    } else if constexpr (fold == RowFold::IntAnd) {
++        TTI_SFPAND(0, src, dst, 0);
++    } else if constexpr (fold == RowFold::IntOr) {
++        TTI_SFPOR(0, src, dst, 0);
++    } else if constexpr (fold == RowFold::IntXor) {
++        TTI_SFPXOR(0, src, dst, 0);
+     } else {
+         TTI_SFPSWAP(0, dst, src, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
+     }
+@@ -1046,7 +1089,12 @@ inline void perform_reduce_row_max_min(std::uint32_t block_ct_dim, std::uint32_t
   * @param tile_row_base Base address of the first tile in this row of tiles
   * @param block_ct_dim Number of tiles along x axis of tensor (column tiles)
   */
@@ -106,7 +93,7 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_re
  inline void sum_first_columns_across_tiles(
      std::uint32_t tile_row_base, std::uint32_t block_ct_dim, RowAvgReciprocal recip = {}) {
      constexpr bool is_integer_mode =
-@@ -942,10 +970,10 @@ inline void sum_first_columns_across_tiles(
+@@ -1084,10 +1132,10 @@ inline void sum_first_columns_across_tiles(
  
              // Add LREG4-7 into LREG0-3
              if constexpr (is_integer_mode) {
@@ -121,7 +108,7 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_re
              } else {
                  TTI_SFPADD(p_sfpu::LREG0, p_sfpu::LCONST_1, p_sfpu::LREG4, p_sfpu::LREG0, 0);
                  TTI_SFPADD(p_sfpu::LREG1, p_sfpu::LCONST_1, p_sfpu::LREG5, p_sfpu::LREG1, 0);
-@@ -983,8 +1011,8 @@ inline void sum_first_columns_across_tiles(
+@@ -1125,15 +1173,15 @@ inline void sum_first_columns_across_tiles(
  template <PoolType pool_type, InstrModLoadStore INSTRUCTION_MODE, bool clear_high_bits, bool pack_low16>
  inline void perform_reduce_row_sum_avg(std::uint32_t block_ct_dim, std::uint32_t block_rt_dim) {
      static_assert(
@@ -132,14 +119,15 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_re
  
      // AVG divides each row sum by the number of reduced columns (32 per tile * block_ct_dim tiles).
      // The reciprocal is computed once and passed down to whichever step performs the final store.
-@@ -1009,13 +1037,13 @@ inline void perform_reduce_row_sum_avg(std::uint32_t block_ct_dim, std::uint32_t
-         // Step 1: Reduce each tile individually (horizontal reduction within each tile)
-         for (std::uint32_t j = 0; j < block_ct_dim; j++) {
-             std::uint32_t tile_offset = tile_row_offset + (ROWS_PER_TILE * j);
--            perform_reduce_row_sum_tile<INSTRUCTION_MODE, clear_high_bits, is_avg>(
-+            perform_reduce_row_sum_tile<INSTRUCTION_MODE, clear_high_bits, is_avg, pool_type>(
-                 tile_offset, tile_store_mode, divide_in_tile, recip);
-         }
+     constexpr bool is_avg = (pool_type == PoolType::AVG);
+     constexpr bool is_integer_mode =
+         (INSTRUCTION_MODE == InstrModLoadStore::INT32 || INSTRUCTION_MODE == InstrModLoadStore::LO16);
+-    constexpr RowFold row_sum_fold = is_integer_mode ? RowFold::IntAdd : RowFold::FloatAdd;
++    constexpr RowFold row_sum_fold = is_integer_mode ? integer_row_fold<pool_type>() : RowFold::FloatAdd;
+     const RowAvgReciprocal recip = is_avg ? make_row_avg_reciprocal(32u * block_ct_dim) : RowAvgReciprocal{};
+ 
+     // When there is a single column tile, the per-tile store is the final packer-visible result and must
+@@ -1160,7 +1208,7 @@ inline void perform_reduce_row_sum_avg(std::uint32_t block_ct_dim, std::uint32_t
  
          // Step 2: Sum column 0 from all tiles in this row into tile 0's column 0
          if (block_ct_dim > 1) {
@@ -148,7 +136,7 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_re
                  tile_row_offset, block_ct_dim, recip);
          }
      }
-@@ -1178,17 +1206,17 @@ inline void init_reduce_sum_avg() {
+@@ -1323,17 +1371,17 @@ inline void init_reduce_sum_avg() {
          lltt::record(0, 9);
  
          // Full reduce (positions 0-5): interleaved upper/lower face summation
@@ -175,7 +163,7 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_re
      } else {
          lltt::record(0, 9);
  
-@@ -1443,11 +1471,13 @@ inline void calculate_reduce_sum_avg(std::uint32_t block_ct_dim, std::uint32_t b
+@@ -1588,11 +1636,13 @@ inline void calculate_reduce_sum_avg(std::uint32_t block_ct_dim, std::uint32_t b
      static_assert(
          reduce_dim == ReduceDim::REDUCE_COL ||
              (reduce_dim == ReduceDim::REDUCE_ROW &&
@@ -193,7 +181,7 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_re
  
      // Supported instruction modes for SFPU reduce sum/avg (integer and float)
      constexpr bool is_supported_reduce_instr_mode =
-@@ -1838,7 +1868,7 @@ inline void init_reduce(std::uint32_t block_ct_dim = 1) {
+@@ -1922,7 +1972,7 @@ inline void init_reduce(std::uint32_t block_ct_dim = 1) {
              // above, for both column and row reduce.
              init_reduce_max_min<INSTRUCTION_MODE, pool_type, false>(block_ct_dim);
          }
@@ -202,7 +190,7 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_re
          init_reduce_sum_avg<INSTRUCTION_MODE, pool_type>();
      } else {
          static_assert(
-@@ -1882,8 +1912,8 @@ inline void calculate_reduce(
+@@ -1969,8 +2019,8 @@ inline void calculate_reduce(
          reduce_dim == ReduceDim::REDUCE_COL ||
              (reduce_dim == ReduceDim::REDUCE_ROW &&
               (pool_type == PoolType::SUM || pool_type == PoolType::MAX || pool_type == PoolType::MIN ||
@@ -213,7 +201,7 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_re
      static_assert(
          is_supported_reduce_format(format),
          "Unsupported data format. Supported formats: Int32, UInt32, UInt16, Float32, Float16_b");
-@@ -1971,7 +2001,7 @@ inline void calculate_reduce(
+@@ -2058,7 +2108,7 @@ inline void calculate_reduce(
              calculate_reduce_max_min<pool_type, reduce_dim, INSTRUCTION_MODE, false, pack_low16>(block_rt_dim);
  #endif
          }
@@ -225,7 +213,7 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_re
 diff --git tt_metal/hw/inc/api/compute/compute_kernel_api.h tt_metal/hw/inc/api/compute/compute_kernel_api.h
 --- tt_metal/hw/inc/api/compute/compute_kernel_api.h
 +++ tt_metal/hw/inc/api/compute/compute_kernel_api.h
-@@ -758,16 +758,24 @@ ALWI void sfpu_reduce(uint32_t idst, uint32_t ct_dim = 1, uint32_t rt_dim = 1) {
+@@ -761,16 +761,24 @@ ALWI void sfpu_reduce(uint32_t idst, uint32_t ct_dim = 1, uint32_t rt_dim = 1) {
      static_assert(
          reduce_dim == ReduceDim::REDUCE_COL ||
              (reduce_dim == ReduceDim::REDUCE_ROW &&
@@ -254,7 +242,7 @@ diff --git tt_metal/hw/inc/api/compute/compute_kernel_api.h tt_metal/hw/inc/api/
  
      // This kernel is optimized for 32x32 tiles and uses RC_custom vector mode for custom reduction
  #ifdef ARCH_QUASAR
-@@ -807,8 +815,12 @@ template <PoolType pool_type, DataFormat format, bool is_fp32_dest_acc_en = DST_
+@@ -810,8 +818,12 @@ template <PoolType pool_type, DataFormat format, bool is_fp32_dest_acc_en = DST_
  ALWI void sfpu_reduce_init() {
      static_assert(
          pool_type == PoolType::SUM || pool_type == PoolType::AVG || pool_type == PoolType::MAX ||
@@ -508,10 +496,29 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op.cpp ttnn/
      const bool decomposes_hw = is_multicore_hw || use_two_step_hw_sfpu_reduce;
  
      // A decomposed HW reduce applies the scalar on its H half, so derive the mode for H.
+diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_device_operation.cpp ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_device_operation.cpp
+--- ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_device_operation.cpp
++++ ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_device_operation.cpp
+@@ -133,9 +133,13 @@ void ReduceDeviceOperation::validate_on_program_cache_miss(
+         }
+         // INT32 MIN/MAX/SUM is supported via the SFPU reduce path (format deduced from the input CB
+         // in compute_kernel_lib::reduce). See common.hpp.
+-        const bool is_int32_sfpu_reduce = tensor_args.dtype() == DataType::INT32 &&
++        // Bitwise AND, OR and XOR take UINT32 too, on the same SFPU integer path.
++        const bool is_bitwise_uint32 = tensor_args.dtype() == DataType::UINT32 &&
++                                       tt::tt_metal::is_bitwise_reduce_math(operation_attributes.math_op);
++        const bool is_int32_sfpu_reduce = (tensor_args.dtype() == DataType::INT32 || is_bitwise_uint32) &&
+                                           use_sfpu_reduce_path(tensor_args.dtype(), operation_attributes.math_op);
+-        // UINT32 is not accepted here. ttnn.sum/max/min convert UINT32 to INT32 before reaching this op.
++        // Other UINT32 reductions are not accepted here. ttnn.sum/max/min convert UINT32 to INT32 before reaching
++        // this op.
+         TT_FATAL(
+             tensor_args.dtype() == DataType::BFLOAT16 || tensor_args.dtype() == DataType::FLOAT32 ||
+                 tensor_args.dtype() == DataType::BFLOAT8_B || is_int32_sfpu_reduce,
 diff --git ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp
 --- ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp
 +++ ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp
-@@ -91,26 +91,46 @@ std::pair<ttsl::SmallVector<int>, ttsl::SmallVector<int>> split_height_width_dim
+@@ -94,26 +94,46 @@ std::pair<ttsl::SmallVector<int>, ttsl::SmallVector<int>> split_height_width_dim
      return {non_height_width_dims, height_width_dims};
  }
  
@@ -561,7 +568,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp ttn
  
      return reduce_type == reduction_common::ReduceType::Max
                 ? -std::numeric_limits<float>::infinity()
-@@ -205,8 +225,17 @@ static Tensor reduce_impl(
+@@ -208,8 +228,17 @@ static Tensor reduce_impl(
  
                      bool transpose = i_dim < rank - 2;
                      int reduce_dim = i_dim;
@@ -580,7 +587,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp ttn
                          reduce_dim = rank - 2;
                      }
                      // Only the smallest-axis sub-step ends the chain; earlier sub-steps stay in fp32.
-@@ -239,7 +268,7 @@ static Tensor reduce_impl(
+@@ -242,7 +271,7 @@ static Tensor reduce_impl(
                              /*fast_and_approximate_mode=*/fast_and_approximate_mode);
                      }
                      if (transpose) {
@@ -589,7 +596,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp ttn
                      }
                  }
              }
-@@ -247,7 +276,8 @@ static Tensor reduce_impl(
+@@ -250,7 +279,8 @@ static Tensor reduce_impl(
          };
          constexpr bool linear_type = reduce_type == reduction_common::ReduceType::Sum ||
                                       reduce_type == reduction_common::ReduceType::Max ||
@@ -599,7 +606,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp ttn
          if (dim.size() == 1 || linear_type) {
              output_tensor = reduce_nd_loop(/*use_reduce_type=*/true, scalar);
          } else if constexpr (reduce_type == reduction_common::ReduceType::Mean) {
-@@ -337,6 +367,16 @@ static Tensor reduce_impl(
+@@ -340,6 +370,16 @@ static Tensor reduce_impl(
                  sub_core_grids,
                  /*negate=*/false,
                  /*fast_and_approximate_mode=*/fast_and_approximate_mode);
@@ -616,7 +623,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp ttn
          } else {
              TT_THROW("Unsupported reduction operation");
          }
-@@ -569,7 +609,9 @@ Tensor reduce(
+@@ -614,7 +654,9 @@ Tensor reduce(
      bool is_tiled = input_tensor_arg.layout() == TILE_LAYOUT;
      // For INT32 the pad sentinel is carried as a raw bit pattern (see get_pad_value); pass it through
      // PadValue's integer arm so fill_pad reinterprets the bits rather than decoding numerically.
@@ -626,8 +633,8 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp ttn
 +                                                  is_bitwise_reduce_type(reduce_type)
                                                ? ttnn::PadValue{std::bit_cast<uint32_t>(pad_value)}
                                                : ttnn::PadValue{pad_value};
-     auto input_tensor =
-@@ -801,6 +843,36 @@ Tensor min(
+     auto input_tensor = input_tensor_arg;
+@@ -842,6 +884,36 @@ Tensor min(
          fast_and_approximate_mode);
  }
  
@@ -667,7 +674,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp ttn
 diff --git ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.hpp ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.hpp
 --- ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.hpp
 +++ ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.hpp
-@@ -82,6 +82,28 @@ Tensor min(
+@@ -78,6 +78,28 @@ Tensor min(
      // When false (default), fp32 min runs on the accurate SFPU path; true selects the faster tf32 FPU path.
      bool fast_and_approximate_mode = false);
  

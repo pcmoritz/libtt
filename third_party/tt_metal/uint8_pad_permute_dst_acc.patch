@@ -28,7 +28,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/fill_pad/device/fill_pad_progr
 diff --git ttnn/cpp/ttnn/operations/data_movement/permute/device/kernels/dataflow/reader_permute_interleaved_tiled_generic.cpp ttnn/cpp/ttnn/operations/data_movement/permute/device/kernels/dataflow/reader_permute_interleaved_tiled_generic.cpp
 --- ttnn/cpp/ttnn/operations/data_movement/permute/device/kernels/dataflow/reader_permute_interleaved_tiled_generic.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/permute/device/kernels/dataflow/reader_permute_interleaved_tiled_generic.cpp
-@@ -204,11 +204,13 @@ void kernel_main() {
+@@ -207,11 +207,13 @@ void kernel_main() {
                  for (uint8_t i = 0; i < real_faces_w; i++) {
                      uint32_t total_offset = base_face_line_offset_bytes + w_offset;
                      if constexpr (misalignment > 0) {
@@ -56,8 +56,8 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/permute/device/permute_tiled_p
 +                                cb_data_format == tt::DataFormat::UInt8;
          ComputeHardwareConfig compute_cfg{.enable_32_bit_dest = fp32_dest_acc_en};
          // Legacy set unpack_to_dest_mode[c_0] = UnpackToDestFp32 for Float32 → UnpackMode::UnpackToDest.
-         // Compute consumes SRC0 (c_0); the required-entry rule fires only for Float32.
-@@ -475,7 +476,8 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTileRo
+         // Compute consumes SRC0 (c_0). Int32/UInt32 also unpack to Dest: Quasar's transpose needs it
+@@ -476,7 +477,8 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTileRo
      // ---- Compute (donor fork: transpose_wh, swap-hw only) ----
      if (swap_hw) {
          bool fp32_dest_acc_en = cb_data_format == tt::DataFormat::Float32 || cb_data_format == tt::DataFormat::Int32 ||
@@ -66,8 +66,8 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/permute/device/permute_tiled_p
 +                                cb_data_format == tt::DataFormat::UInt8;
          ComputeHardwareConfig compute_cfg{.enable_32_bit_dest = fp32_dest_acc_en};
          // Legacy set unpack_to_dest_mode[c_0] = UnpackToDestFp32 for Float32 → UnpackMode::UnpackToDest.
-         // Compute consumes SRC0 (c_0); the required-entry rule fires only for Float32.
-@@ -701,12 +703,15 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTiledG
+         // Compute consumes SRC0 (c_0). Int32/UInt32 also unpack to Dest: Quasar's transpose needs it
+@@ -703,12 +705,15 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTiledG
                      pack_two_uint16_into_uint32({float_to_uint16(pad_value), float_to_uint16(pad_value)});
                  break;
              case DataType::FLOAT32: padding_val_packed = std::bit_cast<uint32_t>(pad_value); break;
@@ -84,7 +84,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/permute/device/permute_tiled_p
          }
      }
  
-@@ -787,7 +792,8 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTiledG
+@@ -789,7 +794,8 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTiledG
  
      // ---- Compute config (Style B: build ComputeHardwareConfig directly, mirroring legacy) ----
      bool fp32_dest_acc_en = cb_data_format == tt::DataFormat::Float32 || cb_data_format == tt::DataFormat::Int32 ||

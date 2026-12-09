@@ -1,34 +1,3 @@
-diff --git tt_metal/impl/allocator/bank_manager.cpp tt_metal/impl/allocator/bank_manager.cpp
---- tt_metal/impl/allocator/bank_manager.cpp
-+++ tt_metal/impl/allocator/bank_manager.cpp
-@@ -7,6 +7,7 @@
- #include <enchantum/enchantum.hpp>
- #include <tt-metalium/allocator.hpp>
- #include "allocator_state.hpp"
-+#include "out_of_memory.hpp"
- #include <limits>
- #include <string>
- #include <string_view>
-@@ -503,8 +504,7 @@
-         }
-         if (!address.has_value()) {
-             auto mem_stats = alloc->get_statistics();
--            TT_FATAL(
--                false,
-+            throw_out_of_memory(
-                 "Out of Memory: Not enough space to allocate {} B {} buffer across {} banks, where each bank needs to "
-                 "store {} B, but bank size is {} B (allocated: {} B, free: {} B, largest free block: {} B).{}",
-                 size,
-@@ -573,8 +573,7 @@
-             placeable_bytes += (r.second - r.first);
-             largest_placeable = std::max(largest_placeable, r.second - r.first);
-         }
--        TT_FATAL(
--            false,
-+        throw_out_of_memory(
-             "Out of Memory: Not enough space after considering dependencies to allocate {} B {} across {} banks ({} B "
-             "per bank), bank size is {} B (allocated: {} B, free: {} B, largest free block: {} B). After subtracting "
-             "{} dependency range(s) and {} additional occupied range(s), {} B remained placeable across {} window(s), "
 diff --git tt_metal/impl/allocator/algorithms/free_list_opt.cpp tt_metal/impl/allocator/algorithms/free_list_opt.cpp
 --- tt_metal/impl/allocator/algorithms/free_list_opt.cpp
 +++ tt_metal/impl/allocator/algorithms/free_list_opt.cpp
@@ -40,7 +9,7 @@ diff --git tt_metal/impl/allocator/algorithms/free_list_opt.cpp tt_metal/impl/al
  
  #include <tt_stl/assert.hpp>
  #include <algorithm>
-@@ -158,21 +159,22 @@
+@@ -158,21 +159,22 @@ std::optional<DeviceAddr> FreeListOpt::allocate(DeviceAddr size_bytes, bool bott
      TT_ASSERT(segregated_item_index < segregated_list->size(), "Segregated item index out of bounds");
      TT_ASSERT(
          block_is_allocated_[*target_block_index] == false, "Block we are trying allocate from is already allocated");
@@ -68,6 +37,37 @@ diff --git tt_metal/impl/allocator/algorithms/free_list_opt.cpp tt_metal/impl/al
      update_lowest_occupied_address(start_address);
      return start_address + offset_bytes_;
  }
+diff --git tt_metal/impl/allocator/bank_manager.cpp tt_metal/impl/allocator/bank_manager.cpp
+--- tt_metal/impl/allocator/bank_manager.cpp
++++ tt_metal/impl/allocator/bank_manager.cpp
+@@ -7,6 +7,7 @@
+ #include <enchantum/enchantum.hpp>
+ #include <tt-metalium/allocator.hpp>
+ #include "allocator_state.hpp"
++#include "out_of_memory.hpp"
+ #include <limits>
+ #include <string>
+ #include <string_view>
+@@ -503,8 +504,7 @@ uint64_t BankManager::allocate_buffer(
+         }
+         if (!address.has_value()) {
+             auto mem_stats = alloc->get_statistics();
+-            TT_FATAL(
+-                false,
++            throw_out_of_memory(
+                 "Out of Memory: Not enough space to allocate {} B {} buffer across {} banks, where each bank needs to "
+                 "store {} B, but bank size is {} B (allocated: {} B, free: {} B, largest free block: {} B).{}",
+                 size,
+@@ -573,8 +573,7 @@ uint64_t BankManager::allocate_buffer(
+             placeable_bytes += (r.second - r.first);
+             largest_placeable = std::max(largest_placeable, r.second - r.first);
+         }
+-        TT_FATAL(
+-            false,
++        throw_out_of_memory(
+             "Out of Memory: Not enough space after considering dependencies to allocate {} B {} across {} banks ({} B "
+             "per bank), bank size is {} B (allocated: {} B, free: {} B, largest free block: {} B). After subtracting "
+             "{} dependency range(s) and {} additional occupied range(s), {} B remained placeable across {} window(s), "
 diff --git tt_metal/impl/allocator/out_of_memory.hpp tt_metal/impl/allocator/out_of_memory.hpp
 new file mode 100644
 --- /dev/null

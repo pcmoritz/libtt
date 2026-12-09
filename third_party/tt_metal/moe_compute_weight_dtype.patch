@@ -486,6 +486,42 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/
      static constexpr bool w2_last_iter_half = w2_last_a2a_iter_half(Ht, num_cores, tiles_per_txn);
      static constexpr uint32_t w2_blocks_per_a2a_iter = (w2_dram_tiles_h + block_tiles_h - 1) / block_tiles_h;
      static constexpr uint32_t w2_blocks_per_half_a2a_iter =
+diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/tilize_compute.cpp ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/tilize_compute.cpp
+--- ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/tilize_compute.cpp
++++ ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/tilize_compute.cpp
+@@ -77,6 +77,7 @@ void kernel_main() {
+     constexpr uint32_t tilize_input_cb_id = get_named_compile_time_arg_val("tilize_input_cb_id");
+     constexpr uint32_t tilize_output_cb_id = get_named_compile_time_arg_val("tilize_output_cb_id");
+     constexpr uint32_t total_chunks_cb_id = get_named_compile_time_arg_val("total_chunks_cb_id");
++    constexpr bool float16_output = get_named_compile_time_arg_val("float16_output") == 1;
+     constexpr uint32_t tokens_per_chunk = get_named_compile_time_arg_val("tokens_per_chunk");
+     [[maybe_unused]] constexpr uint32_t shared_cb_num_pages = get_named_compile_time_arg_val("shared_cb_num_pages");
+     // The staging CB holds chunk_halves slots of one chunk each (the same shard as the ring cores' input halves);
+@@ -98,6 +99,24 @@ void kernel_main() {
+     // Setup
+     compute_kernel_hw_startup(tilize_input_cb_id, tilize_output_cb_id);
+     fast_tilize_init(tilize_input_cb_id, tiles_per_local_chunk, tilize_output_cb_id);
++    if constexpr (float16_output) {
++        // FP8 experts' activations (moe_ring_common.h). fast_tilize leaves the packer reading DEST as the BF16 it
++        // holds and writing that: have it convert each value to FLOAT16 first, as it does a value of an FP32
++        // DEST (rounding to FLOAT16's 10 mantissa bits; BF16's 7 fit), and write FLOAT16.
++        PACK(({
++            using namespace ckernel;
++            using namespace ckernel::packer;
++            pack_config_u config;
++            config.val[2] = 0;
++            config.f.uncompress = 1;
++            config.f.out_data_format = to_underlying(DataFormat::Float16);
++            config.f.in_data_format = to_underlying(DataFormat::Float16);
++            TT_SETDMAREG(0, LOWER_HALFWORD(config.val[2]), 0, LO_16(p_gpr_pack::TMP_LO));
++            TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK | p_stall::THCON);
++            TTI_WRCFG(p_gpr_pack::TMP_LO, p_cfg::WRCFG_32b, THCON_SEC0_REG1_Row_start_section_size_ADDR32 + 2);
++            cfg_reg_rmw_tensix<PCK_DEST_RD_CTRL_Round_10b_mant_RMW>(1);
++        }));
++    }
+ 
+     // Wait for the reader to push total_chunks via CB
+     cb_total_chunks.wait_front(one_page);
 diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_compute_program_factory.cpp ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_compute_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_compute_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_compute_program_factory.cpp
@@ -1019,39 +1055,3 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/moe_compute_uti
  // Bias-aware W0/W1 packer: appends bias tiles along K, then delegates to the
  // no-bias packer. Bias inputs are PyTorch-format ``(L, E, N)``; output matches
  // the no-bias version with K_padded sized for ``K + TILE_SIZE`` rounded up.
-diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/tilize_compute.cpp ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/tilize_compute.cpp
---- ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/tilize_compute.cpp
-+++ ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/tilize_compute.cpp
-@@ -77,6 +77,7 @@ void kernel_main() {
-     constexpr uint32_t tilize_input_cb_id = get_named_compile_time_arg_val("tilize_input_cb_id");
-     constexpr uint32_t tilize_output_cb_id = get_named_compile_time_arg_val("tilize_output_cb_id");
-     constexpr uint32_t total_chunks_cb_id = get_named_compile_time_arg_val("total_chunks_cb_id");
-+    constexpr bool float16_output = get_named_compile_time_arg_val("float16_output") == 1;
-     constexpr uint32_t tokens_per_chunk = get_named_compile_time_arg_val("tokens_per_chunk");
-     [[maybe_unused]] constexpr uint32_t shared_cb_num_pages = get_named_compile_time_arg_val("shared_cb_num_pages");
-     // The staging CB holds chunk_halves slots of one chunk each (the same shard as the ring cores' input halves);
-@@ -98,6 +99,24 @@ void kernel_main() {
-     // Setup
-     compute_kernel_hw_startup(tilize_input_cb_id, tilize_output_cb_id);
-     fast_tilize_init(tilize_input_cb_id, tiles_per_local_chunk, tilize_output_cb_id);
-+    if constexpr (float16_output) {
-+        // FP8 experts' activations (moe_ring_common.h). fast_tilize leaves the packer reading DEST as the BF16 it
-+        // holds and writing that: have it convert each value to FLOAT16 first, as it does a value of an FP32
-+        // DEST (rounding to FLOAT16's 10 mantissa bits; BF16's 7 fit), and write FLOAT16.
-+        PACK(({
-+            using namespace ckernel;
-+            using namespace ckernel::packer;
-+            pack_config_u config;
-+            config.val[2] = 0;
-+            config.f.uncompress = 1;
-+            config.f.out_data_format = to_underlying(DataFormat::Float16);
-+            config.f.in_data_format = to_underlying(DataFormat::Float16);
-+            TT_SETDMAREG(0, LOWER_HALFWORD(config.val[2]), 0, LO_16(p_gpr_pack::TMP_LO));
-+            TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK | p_stall::THCON);
-+            TTI_WRCFG(p_gpr_pack::TMP_LO, p_cfg::WRCFG_32b, THCON_SEC0_REG1_Row_start_section_size_ADDR32 + 2);
-+            cfg_reg_rmw_tensix<PCK_DEST_RD_CTRL_Round_10b_mant_RMW>(1);
-+        }));
-+    }
- 
-     // Wait for the reader to push total_chunks via CB
-     cb_total_chunks.wait_front(one_page);

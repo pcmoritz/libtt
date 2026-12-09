@@ -205,10 +205,10 @@ http_archive(
 http_archive(
     name = "tracy",
     build_file = "//third_party/tracy:BUILD.overlay.bazel",
-    sha256 = "0a05879224e526524fcc2b455e2bad907de6f1e2b6171de1638ac3af1be3398b",
-    strip_prefix = "tracy-9c3ca7e5fe48cecf90aa518c82552aae706cf110",
+    sha256 = "b2ecb81f81e423f3f61b6c4db6191234879a68e848dfef0230fb59652264dbaf",
+    strip_prefix = "tracy-a8a542194048195ca9c35725d7ebede33ccb028e",
     urls = [
-        "https://github.com/tenstorrent-metal/tracy/archive/9c3ca7e5fe48cecf90aa518c82552aae706cf110.tar.gz",
+        "https://github.com/tenstorrent-metal/tracy/archive/a8a542194048195ca9c35725d7ebede33ccb028e.tar.gz",
     ],
 )
 
@@ -236,20 +236,20 @@ http_archive(
     name = "tt_umd",
     build_file = "//third_party/tt_umd:BUILD.overlay.bazel",
     patches = ["//third_party/tt_umd:remove_initial_exec_tls.patch"],
-    sha256 = "5569fcc9438c3850af733ea65c6261e4b7205445ea88c6fa35d03836c557e728",
-    strip_prefix = "tt-umd-889651ea5525379cc6bf1807e56404661b48a76d",
+    sha256 = "b0d51cb29a2d09e18f3e27a506d7316d693db6f0f60ab7b5d830677708fe86b1",
+    strip_prefix = "tt-umd-56bf00cf9adba5a9e95ef8842f680e7ab831290a",
     urls = [
-        "https://github.com/tenstorrent/tt-umd/archive/889651ea5525379cc6bf1807e56404661b48a76d.tar.gz",
+        "https://github.com/tenstorrent/tt-umd/archive/56bf00cf9adba5a9e95ef8842f680e7ab831290a.tar.gz",
     ],
 )
 
 http_archive(
     name = "sfpi",
     build_file = "//third_party/sfpi:BUILD.overlay.bazel",
-    sha256 = "de16ebb14decfa4930a6f1b75c14655330cd62653bb38d90bd108163b610b954",
+    sha256 = "f8fde04958cd67d41b05595ad5a33f9ef1a5753f0698d03aceba74acd283d82a",
     strip_prefix = "sfpi",
     urls = [
-        "https://github.com/tenstorrent/sfpi/releases/download/7.89.0/sfpi_7.89.0_x86_64_debian.txz",
+        "https://github.com/tenstorrent/sfpi/releases/download/7.92.0/sfpi_7.92.0_x86_64_debian.txz",
     ],
 )
 
@@ -269,8 +269,9 @@ http_archive(
 http_archive(
     name = "tt_metal",
     build_file = "//third_party/tt_metal:BUILD.overlay.bazel",
-    # tt-mlir selects cffd175; use 334f0f9 (2026-10-21) for the moe_compute kernels with clamped SiLU, FP32 DEST
-    # and math fidelity options (tenstorrent/tt-metal#59729) and the ProgramDescriptor ops (#59655).
+    # tt-mlir selects cffd175; libtt runs ahead of it, at c0424899 (2026-10-28). 334f0f9 brought the moe_compute
+    # kernels with clamped SiLU, FP32 DEST and math fidelity options (tenstorrent/tt-metal#59729) and the
+    # ProgramDescriptor ops (#59655).
     patches = [
         "//third_party/tt_metal:wormhole_build_empty_sources.patch",
         "//third_party/tt_metal:reduce_static_tls.patch",
@@ -412,11 +413,12 @@ http_archive(
         "//third_party/tt_metal:connected_eth_core_remote_quiet.patch",
         "//third_party/tt_metal:allocator_out_of_memory_error.patch",
         "//third_party/tt_metal:binary_pow_nan.patch",
+        "//third_party/tt_metal:matmul_mcast_tail_fp8.patch",
     ],
-    sha256 = "b39e812d10b8dd2ca594c2f8a4c80b3d9d54a352c88064956b7350d4c57d5e5d",
-    strip_prefix = "tt-metal-334f0f9bc2ccf594b3aab5f7c9083e3469b835b6",
+    sha256 = "dd19e729a3edd0245eb01525afbac68889e15caf881c4779da2b68d333f29386",
+    strip_prefix = "tt-metal-c0424899075df811eddd38d12963a6a9d6b30d43",
     urls = [
-        "https://github.com/tenstorrent/tt-metal/archive/334f0f9bc2ccf594b3aab5f7c9083e3469b835b6.tar.gz",
+        "https://github.com/tenstorrent/tt-metal/archive/c0424899075df811eddd38d12963a6a9d6b30d43.tar.gz",
     ],
 )
 
