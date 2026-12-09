@@ -29,7 +29,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/topk/device/topk_device_operation.
  // The index dtype the op runs at: index CB, generated iota and output tensor all follow it.
  // A preallocated indices output pins it; a 32-bit indices_tensor widens it. A UINT16
  // indices_tensor never narrows it -- validate rejects one narrower than the input requires.
-@@ -98,6 +112,10 @@ TopKDeviceOperation::program_factory_t TopKDeviceOperation::select_program_facto
+@@ -107,6 +121,10 @@ TopKDeviceOperation::program_factory_t TopKDeviceOperation::select_program_facto
      const operation_attributes_t& args, const tensor_args_t& tensor_args) {
      const auto& input_tensor = tensor_args.input;
  
@@ -40,7 +40,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/topk/device/topk_device_operation.
      const ttnn::Shape input_shape = input_tensor.padded_shape();
  
      // Requirements #1-#3 (shape/K structure) via the shared eligibility helper — the
-@@ -163,12 +181,14 @@ void TopKDeviceOperation::validate_on_program_cache_miss(
+@@ -173,12 +191,14 @@ void TopKDeviceOperation::validate_on_program_cache_miss(
      const auto& input_tensor = tensor_args.input;
      const auto& indices_tensor = tensor_args.indices;
      const auto& preallocated_outputs = tensor_args.preallocated_outputs;
@@ -51,12 +51,12 @@ diff --git ttnn/cpp/ttnn/operations/reduction/topk/device/topk_device_operation.
      const auto input_shape = input_tensor.padded_shape();
      TT_FATAL(input_shape.rank() == 4, "Input shape must be 4D, got {}", input_shape.rank());
      TT_FATAL(
--        input_shape[-1] >= ttnn::prim::constants::min_dim_per_core,
-+        select || input_shape[-1] >= ttnn::prim::constants::min_dim_per_core,
+-        input_shape[-1] >= ttnn::prim::constants::min_dim_per_core ||
++        select || input_shape[-1] >= ttnn::prim::constants::min_dim_per_core ||
+             (topk_reader_pad_tiles(input_tensor) > 0 && !indices_tensor.has_value()),
          "Input shape inner dim {} must be >= {}, pad with +/-infinity if necessary",
          input_shape[-1],
-         ttnn::prim::constants::min_dim_per_core);
-@@ -314,6 +334,9 @@ void TopKDeviceOperation::validate_on_program_cache_miss(
+@@ -345,6 +365,9 @@ void TopKDeviceOperation::validate_on_program_cache_miss(
          validate_reduce_op_tensor(std::get<0>(preallocated_outputs.value()), "TopK", "preallocated_values");
          validate_reduce_op_tensor(std::get<1>(preallocated_outputs.value()), "TopK", "preallocated_indices");
      }
@@ -98,7 +98,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/topk/topk.cpp ttnn/cpp/ttnn/operat
  
  #include <cstdint>
  #include <limits>
-@@ -631,6 +632,22 @@ std::vector<Tensor> topk(
+@@ -645,6 +646,22 @@ std::vector<Tensor> topk(
          return routed_final;
      }
  

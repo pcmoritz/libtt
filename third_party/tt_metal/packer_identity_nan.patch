@@ -1,7 +1,7 @@
 diff --git tt_metal/tt-llk/tt_llk_blackhole/common/inc/cpack_common.h tt_metal/tt-llk/tt_llk_blackhole/common/inc/cpack_common.h
 --- tt_metal/tt-llk/tt_llk_blackhole/common/inc/cpack_common.h
 +++ tt_metal/tt-llk/tt_llk_blackhole/common/inc/cpack_common.h
-@@ -452,7 +452,21 @@
+@@ -480,7 +480,21 @@ inline void set_packer_config(
      bool is_int8_format = pack_src_format == to_underlying(DataFormat::Int8) || pack_src_format == to_underlying(DataFormat::UInt8);
  
      dest_rd_ctrl.f.PCK_DEST_RD_CTRL_Read_32b_data = is_32b_format || is_fp32_dest_acc_en;
@@ -24,7 +24,7 @@ diff --git tt_metal/tt-llk/tt_llk_blackhole/common/inc/cpack_common.h tt_metal/t
  
      if (pack_dst_format == to_underlying(DataFormat::UInt8))
      {
-@@ -522,7 +536,21 @@
+@@ -550,7 +564,21 @@ __attribute__((noinline)) inline void reconfig_packer_data_format(
      bool is_int8_format = pack_src_format == to_underlying(DataFormat::Int8) || pack_src_format == to_underlying(DataFormat::UInt8);
  
      dest_rd_ctrl.f.PCK_DEST_RD_CTRL_Read_32b_data = is_32b_format || is_fp32_dest_acc_en;
@@ -46,30 +46,11 @@ diff --git tt_metal/tt-llk/tt_llk_blackhole/common/inc/cpack_common.h tt_metal/t
 +    dest_rd_ctrl.f.PCK_DEST_RD_CTRL_Read_int8 = !(is_fp32_dest_acc_en || is_32b_format) && (is_int8_format || is_identity_16b_float_pack);
  
      if (pack_dst_format == to_underlying(DataFormat::UInt8))
-     {
-@@ -540,10 +568,17 @@
-     static_assert(
-         PCK_DEST_RD_CTRL_Read_32b_data_ADDR32 == PCK_DEST_RD_CTRL_Round_10b_mant_ADDR32,
-         "PCK_DEST_RD_CTRL_Read_32b_data and Round_10b_mant must share ADDR32 for combined RMW");
-+    static_assert(
-+        PCK_DEST_RD_CTRL_Read_32b_data_ADDR32 == PCK_DEST_RD_CTRL_Read_int8_ADDR32,
-+        "PCK_DEST_RD_CTRL_Read_32b_data and Read_int8 must share ADDR32 for combined RMW");
-+    // Read_int8 has to be in the mask. Without it the bit keeps whatever set_packer_config left,
-+    // so a kernel that initialises with an identity pack and later reconfigures to a narrowing
-+    // output format would pack that output with Read_raw still set.
-     cfg_reg_rmw_tensix<
-         PCK_DEST_RD_CTRL_Read_32b_data_ADDR32,
-         PCK_DEST_RD_CTRL_Read_32b_data_SHAMT,
--        PCK_DEST_RD_CTRL_Read_32b_data_MASK | PCK_DEST_RD_CTRL_Read_unsigned_MASK | PCK_DEST_RD_CTRL_Round_10b_mant_MASK>(dest_rd_ctrl.val);
-+        PCK_DEST_RD_CTRL_Read_32b_data_MASK | PCK_DEST_RD_CTRL_Read_unsigned_MASK | PCK_DEST_RD_CTRL_Read_int8_MASK | PCK_DEST_RD_CTRL_Round_10b_mant_MASK>(
-+        dest_rd_ctrl.val);
- 
-     if (IS_BFP_FORMAT(pack_output_dst_format))
      {
 diff --git tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/cpack_common.h tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/cpack_common.h
 --- tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/cpack_common.h
 +++ tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/cpack_common.h
-@@ -509,7 +509,21 @@
+@@ -539,7 +539,21 @@ inline void set_packer_config(
      bool is_int8_format = pack_src_format == to_underlying(DataFormat::Int8) || pack_src_format == to_underlying(DataFormat::UInt8);
  
      dest_rd_ctrl.f.PCK_DEST_RD_CTRL_Read_32b_data = is_32b_format || is_fp32_dest_acc_en;
@@ -92,7 +73,7 @@ diff --git tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/cpack_common.h tt_metal
  
      if (pack_dst_format == to_underlying(DataFormat::UInt8))
      {
-@@ -675,7 +689,21 @@
+@@ -705,7 +719,21 @@ __attribute__((noinline)) inline void reconfig_packer_data_format(
      bool is_int8_format = pack_src_format == to_underlying(DataFormat::Int8) || pack_src_format == to_underlying(DataFormat::UInt8);
  
      dest_rd_ctrl.f.PCK_DEST_RD_CTRL_Read_32b_data = is_32b_format || is_fp32_dest_acc_en;
@@ -114,23 +95,4 @@ diff --git tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/cpack_common.h tt_metal
 +    dest_rd_ctrl.f.PCK_DEST_RD_CTRL_Read_int8 = !(is_fp32_dest_acc_en || is_32b_format) && (is_int8_format || is_identity_16b_float_pack);
  
      if (pack_dst_format == to_underlying(DataFormat::UInt8))
-     {
-@@ -686,10 +714,17 @@
-     {
-         dest_rd_ctrl.f.PCK_DEST_RD_CTRL_Round_10b_mant = 1;
-     }
-+    static_assert(
-+        PCK_DEST_RD_CTRL_Read_32b_data_ADDR32 == PCK_DEST_RD_CTRL_Read_int8_ADDR32,
-+        "PCK_DEST_RD_CTRL_Read_32b_data and Read_int8 must share ADDR32 for combined RMW");
-+    // Read_int8 has to be in the mask. Without it the bit keeps whatever set_packer_config left,
-+    // so a kernel that initialises with an identity pack and later reconfigures to a narrowing
-+    // output format would pack that output with Read_raw still set.
-     cfg_reg_rmw_tensix<
-         PCK_DEST_RD_CTRL_Read_32b_data_ADDR32,
-         PCK_DEST_RD_CTRL_Read_32b_data_SHAMT,
--        PCK_DEST_RD_CTRL_Read_32b_data_MASK | PCK_DEST_RD_CTRL_Read_unsigned_MASK | PCK_DEST_RD_CTRL_Round_10b_mant_MASK>(dest_rd_ctrl.val);
-+        PCK_DEST_RD_CTRL_Read_32b_data_MASK | PCK_DEST_RD_CTRL_Read_unsigned_MASK | PCK_DEST_RD_CTRL_Read_int8_MASK | PCK_DEST_RD_CTRL_Round_10b_mant_MASK>(
-+        dest_rd_ctrl.val);
- 
-     if (IS_BFP_FORMAT(pack_dst_format))
      {

@@ -30,6 +30,16 @@ diff --git a/runtime/lib/common/fabric_config.cpp b/runtime/lib/common/fabric_co
            meshDevice->get_fabric_node_id(backwardCoord));
        ;
  
+@@ -252,7 +252,8 @@
+     }
+     uint32_t num_connections =
+         tt::tt_fabric::append_routing_plane_connection_manager_rt_args(
+-            src_fabric_node_id, connection_directions, {i / cores_per_link},
++            *meshDevice, src_fabric_node_id, connection_directions,
++            {i / cores_per_link},
+             program, handle, {cores[i]}, rtArgsVecPerCore,
+             tt::tt_fabric::FabricApiType::Linear);
+     // update number of connections
 diff --git a/lib/OpModel/TTNN/SingletonDeviceContext.cpp b/lib/OpModel/TTNN/SingletonDeviceContext.cpp
 --- a/lib/OpModel/TTNN/SingletonDeviceContext.cpp
 +++ b/lib/OpModel/TTNN/SingletonDeviceContext.cpp

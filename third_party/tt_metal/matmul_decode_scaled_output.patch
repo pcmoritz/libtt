@@ -1,7 +1,7 @@
 diff --git ttnn/cpp/ttnn/operations/matmul/device/config/matmul_program_config.cpp ttnn/cpp/ttnn/operations/matmul/device/config/matmul_program_config.cpp
 --- ttnn/cpp/ttnn/operations/matmul/device/config/matmul_program_config.cpp
 +++ ttnn/cpp/ttnn/operations/matmul/device/config/matmul_program_config.cpp
-@@ -1230,7 +1230,7 @@ std::optional<std::string> matmul_decode_unsupported_reason(
+@@ -1333,7 +1333,7 @@ std::optional<std::string> matmul_decode_unsupported_reason(
  
      // The whole activation row stays resident on every core.
      const uint32_t cb_bytes = ttnn::prim::matmul_decode_cb_bytes(
@@ -516,7 +516,7 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/reader_matmul
 diff --git ttnn/cpp/ttnn/operations/matmul/device/matmul_device_operation.cpp ttnn/cpp/ttnn/operations/matmul/device/matmul_device_operation.cpp
 --- ttnn/cpp/ttnn/operations/matmul/device/matmul_device_operation.cpp
 +++ ttnn/cpp/ttnn/operations/matmul/device/matmul_device_operation.cpp
-@@ -200,8 +200,9 @@ void validate_matmul_optional_tensors(
+@@ -221,8 +221,9 @@ void validate_matmul_optional_tensors(
          !optional_output_tensors.empty() && optional_output_tensors.at(0).has_value();
  
      TT_FATAL(
@@ -531,10 +531,10 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/matmul_device_operation.cpp tt
 diff --git ttnn/cpp/ttnn/operations/matmul/device/matmul_device_operation_types.hpp ttnn/cpp/ttnn/operations/matmul/device/matmul_device_operation_types.hpp
 --- ttnn/cpp/ttnn/operations/matmul/device/matmul_device_operation_types.hpp
 +++ ttnn/cpp/ttnn/operations/matmul/device/matmul_device_operation_types.hpp
-@@ -39,6 +39,10 @@ struct MatmulParams {
-     // Read A's K columns from this tile-aligned column of a wider interleaved A, instead of all of A's columns.
-     // Set through ttnn::linear; only the 2D multicast program config (its Metal 2.0 spec factory) supports it.
-     std::optional<uint32_t> in0_column_offset = std::nullopt;
+@@ -44,6 +44,10 @@ struct MatmulParams {
+     // manager that lays those out is part of the program-cache key, and a program built under one manager
+     // is not reused under another that may split its boxes. Manager ids are never reused.
+     std::optional<tt::tt_metal::SubDeviceManagerId> gather_in0_sub_device_manager_id = std::nullopt;
 +    // The decode program only: the FP32 accumulation times optional_input_tensors[1] (FP32 [..., M, 1], a scale per
 +    // row), then times optional_input_tensors[2] (FP32 [1, N], [N, 1] or [1, 1]), as two FP32 multiplies before the
 +    // output type's rounding: (acc * row_scale) * col_scale, torch._scaled_mm's dequantization (ttnn::matmul_scaled).
@@ -545,7 +545,7 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/matmul_device_operation_types.
 diff --git ttnn/cpp/ttnn/operations/matmul/matmul.cpp ttnn/cpp/ttnn/operations/matmul/matmul.cpp
 --- ttnn/cpp/ttnn/operations/matmul/matmul.cpp
 +++ ttnn/cpp/ttnn/operations/matmul/matmul.cpp
-@@ -518,6 +518,98 @@ Tensor matmul_swiglu(
+@@ -528,6 +528,98 @@ Tensor matmul_swiglu(
          .at(0);
  }
  
@@ -674,7 +674,7 @@ diff --git ttnn/cpp/ttnn/operations/matmul/matmul.hpp ttnn/cpp/ttnn/operations/m
  std::vector<Tensor> matmul_batched_weights(
      const Tensor& input_tensor_a,
      const std::vector<Tensor>& input_tensors_b,
-@@ -143,6 +163,7 @@ using operations::matmul::addmm;
+@@ -144,6 +164,7 @@ using operations::matmul::addmm;
  using operations::matmul::linear;
  using operations::matmul::matmul;
  using operations::matmul::matmul_swiglu;

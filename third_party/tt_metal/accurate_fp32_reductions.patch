@@ -10,21 +10,22 @@ diff --git ttnn/cpp/ttnn/operations/reduction/prod/device/kernels/compute/prod_n
  #include "api/dataflow/dataflow_buffer.h"
  #include "experimental/kernel_args.h"
  
-@@ -21,7 +23,13 @@ void kernel_main() {
+@@ -21,7 +23,14 @@ void kernel_main() {
      DataflowBuffer dfb_in0_obj(dfb::in);
      DataflowBuffer dfb_out0_obj(dfb::out);
  
 +#ifdef PROD_FP32_SFPU
 +    // The FPU truncates Float32 operands to TF32; multiply in DEST on the SFPU instead.
 +    constexpr std::uint32_t dst1 = 1;
-+    init_sfpu(dfb::in, dfb::out);
++    compute_kernel_hw_startup(dfb::in, dfb::out);
++    copy_init(dfb::in);
 +#else
      compute_kernel_hw_startup(dfb::in, dfb::in, dfb::out);
 +#endif
      pack_reconfig_data_format(dfb::out);
  
      for (std::uint32_t i = 0; i < num_output_tiles; ++i) {
-@@ -35,12 +43,22 @@ void kernel_main() {
+@@ -35,12 +44,22 @@ void kernel_main() {
          copy_tile(dfb::in, 0, dst0);
          dfb_in0_obj.pop_front(onetile);
  

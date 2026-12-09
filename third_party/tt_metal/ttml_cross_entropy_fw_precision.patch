@@ -1,7 +1,7 @@
 diff --git tt-train/sources/ttml/metal/ops/cross_entropy_fw/device/cross_entropy_fw_device_operation.cpp tt-train/sources/ttml/metal/ops/cross_entropy_fw/device/cross_entropy_fw_device_operation.cpp
 --- tt-train/sources/ttml/metal/ops/cross_entropy_fw/device/cross_entropy_fw_device_operation.cpp
 +++ tt-train/sources/ttml/metal/ops/cross_entropy_fw/device/cross_entropy_fw_device_operation.cpp
-@@ -46,7 +46,11 @@
+@@ -44,7 +44,11 @@ void CrossEntropyForwardDeviceOperation::validate_on_program_cache_miss(
          input_nc_pages);
  
      if (preallocated_output_tensor.has_value()) {
@@ -14,7 +14,7 @@ diff --git tt-train/sources/ttml/metal/ops/cross_entropy_fw/device/cross_entropy
      }
  }
  
-@@ -57,10 +61,11 @@
+@@ -55,10 +59,11 @@ CrossEntropyForwardDeviceOperation::spec_return_value_t CrossEntropyForwardDevic
      }
      auto input_logical_shape = tensor_args.input.logical_shape();
      input_logical_shape[-1] = 1U;
@@ -30,7 +30,7 @@ diff --git tt-train/sources/ttml/metal/ops/cross_entropy_fw/device/cross_entropy
 diff --git tt-train/sources/ttml/metal/ops/cross_entropy_fw/device/cross_entropy_fw_program_factory.cpp tt-train/sources/ttml/metal/ops/cross_entropy_fw/device/cross_entropy_fw_program_factory.cpp
 --- tt-train/sources/ttml/metal/ops/cross_entropy_fw/device/cross_entropy_fw_program_factory.cpp
 +++ tt-train/sources/ttml/metal/ops/cross_entropy_fw/device/cross_entropy_fw_program_factory.cpp
-@@ -41,10 +41,7 @@
+@@ -48,10 +48,7 @@ constexpr auto kInputTileCbIndex = tt::CBIndex::c_5;
  constexpr auto kTargetLogitsCbIndex = tt::CBIndex::c_6;
  constexpr auto kMaxValueBeforeReductionCbIndex = tt::CBIndex::c_7;
  constexpr auto kMaxValueAfterReductionCbIndex = tt::CBIndex::c_8;
@@ -41,7 +41,7 @@ diff --git tt-train/sources/ttml/metal/ops/cross_entropy_fw/device/cross_entropy
  
  constexpr uint32_t kNumTargetIndexesTiles = 1U;
  constexpr uint32_t kNumMaskTiles = 1U;
-@@ -52,10 +49,7 @@
+@@ -59,10 +56,7 @@ constexpr uint32_t kNumInputTilesByIndx = 1U;
  constexpr uint32_t kMaxValueBeforeReductionTiles = 2U;
  constexpr uint32_t kNumTargetLogitsTiles = 2U;
  constexpr uint32_t kNumMaxValueAfterReductionTiles = 2U;
@@ -52,7 +52,7 @@ diff --git tt-train/sources/ttml/metal/ops/cross_entropy_fw/device/cross_entropy
  constexpr uint32_t kNumOutputTiles = 1U;
  
  constexpr uint32_t kPageElementsNumber = 32U;
-@@ -96,7 +90,9 @@
+@@ -105,7 +99,9 @@ tt::tt_metal::ProgramDescriptor CrossEntropyForwardProgramFactory::create_descri
      TT_FATAL(input_data_format == tt::DataFormat::Float16_b, "Input data format must be Float16_b");
  
      uint32_t bfloat16_single_tile_size_bytes = tt::tile_size(tt::DataFormat::Float16_b);
@@ -63,7 +63,7 @@ diff --git tt-train/sources/ttml/metal/ops/cross_entropy_fw/device/cross_entropy
  
      auto padded_tensor_shape = input.padded_shape();
      auto padded_tensor_volume = input.physical_volume();
-@@ -142,28 +138,23 @@
+@@ -153,28 +149,23 @@ tt::tt_metal::ProgramDescriptor CrossEntropyForwardProgramFactory::create_descri
          device->l1_size_per_core() - device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
  
      const uint64_t mask_scaler_maxmask_memory =
@@ -94,39 +94,36 @@ diff --git tt-train/sources/ttml/metal/ops/cross_entropy_fw/device/cross_entropy
 -    auto precise_data_format = tt::DataFormat::Float32;
      auto target_indexes_data_format = tt::DataFormat::UInt32;
  
-     [[maybe_unused]] auto cb_input = create_circular_buffer(
-@@ -203,31 +194,12 @@
+     program.cbs.push_back(
+@@ -212,28 +203,11 @@ tt::tt_metal::ProgramDescriptor CrossEntropyForwardProgramFactory::create_descri
          bfloat16_single_tile_size_bytes,
-         kNumMaxValueAfterReductionTiles);
+         kNumMaxValueAfterReductionTiles));
  
--    [[maybe_unused]] auto cb_exp_sum_before_reduction = create_circular_buffer(
--        program,
+-    program.cbs.push_back(make_cb_descriptor(
 -        all_cores,
 -        kExpSumBeforeReductionCbIndex,
 -        precise_data_format,
 -        float32_single_tile_size_bytes,
--        kNumExpSumBeforeReductionTiles);
+-        kNumExpSumBeforeReductionTiles));
 -
--    [[maybe_unused]] auto cb_exp_sum_after_reduction = create_circular_buffer(
--        program,
+-    program.cbs.push_back(make_cb_descriptor(
 -        all_cores,
 -        KExpSumAfterReductionCbIndex,
 -        precise_data_format,
 -        float32_single_tile_size_bytes,
--        kNumExpSumAfterReductionTiles);
+-        kNumExpSumAfterReductionTiles));
 -
--    [[maybe_unused]] auto cb_matmul_reduce = create_circular_buffer(
--        program, all_cores, kMatMulReduceCbIndex, data_format, bfloat16_single_tile_size_bytes, kNumMatMulReduceTiles);
+-    program.cbs.push_back(make_cb_descriptor(
+-        all_cores, kMatMulReduceCbIndex, data_format, bfloat16_single_tile_size_bytes, kNumMatMulReduceTiles));
 -
-     [[maybe_unused]] auto cb_output = create_circular_buffer(
-         program,
+     program.cbs.push_back(make_cb_descriptor(
          all_cores,
          kOutputCbIndex,
 -        data_format,
 -        bfloat16_single_tile_size_bytes,
 +        output_data_format,
 +        output_single_tile_size_bytes,
-         kNumOutputTiles);  // create twice block_size variable it looks like I need 1 tile here
+         kNumOutputTiles));  // create twice block_size variable it looks like I need 1 tile here
  
      // -------------------------------------------------------------------------
 diff --git tt-train/sources/ttml/metal/ops/cross_entropy_fw/device/kernels/compute/cross_entropy_fw_kernel.cpp tt-train/sources/ttml/metal/ops/cross_entropy_fw/device/kernels/compute/cross_entropy_fw_kernel.cpp
@@ -145,7 +142,7 @@ diff --git tt-train/sources/ttml/metal/ops/cross_entropy_fw/device/kernels/compu
  #include "api/compute/reduce.h"
  #include "api/compute/tile_move_copy.h"
  #include "tt-train/sources/ttml/metal/common/sdpa_compute_utils_common.hpp"
-@@ -41,10 +39,7 @@
+@@ -41,10 +39,7 @@ constexpr auto cb_scaler = tt::CBIndex::c_4;  // used to reduction
  constexpr auto cb_target_logits = tt::CBIndex::c_6;
  constexpr auto cb_max_value_before_reduction = tt::CBIndex::c_7;
  constexpr auto cb_max_value_after_reduction = tt::CBIndex::c_8;
@@ -156,7 +153,7 @@ diff --git tt-train/sources/ttml/metal/ops/cross_entropy_fw/device/kernels/compu
  
  constexpr uint32_t onetile = 1;
  
-@@ -187,9 +182,36 @@
+@@ -187,9 +182,36 @@ void reduce_max_value() {
      cb_pop_front(cb_max_value_before_reduction, onetile);  // pop tile before reduction
  }
  
@@ -194,7 +191,7 @@ diff --git tt-train/sources/ttml/metal/ops/cross_entropy_fw/device/kernels/compu
  void calculate_sum_exp_x() {
      cb_wait_front(cb_max_value_after_reduction, onetile);  // wait until we get max value in each row
  
-@@ -197,7 +219,6 @@
+@@ -197,7 +219,6 @@ void calculate_sum_exp_x() {
      const uint32_t accum_register = 0;
      const uint32_t tile_register = 1U;
  
@@ -202,7 +199,7 @@ diff --git tt-train/sources/ttml/metal/ops/cross_entropy_fw/device/kernels/compu
      tile_regs_acquire();
  
      const uint32_t max_value_register = 3U;
-@@ -215,11 +236,10 @@
+@@ -215,11 +236,10 @@ void calculate_sum_exp_x() {
          sub_binary_tile_init();
          sub_binary_tile(working_register, max_value_register, working_register);  // subtract max value from each tile
  
@@ -218,7 +215,7 @@ diff --git tt-train/sources/ttml/metal/ops/cross_entropy_fw/device/kernels/compu
  
          if constexpr (do_mask_w) {
              if (col + 1 == Wt) {
-@@ -239,23 +259,15 @@
+@@ -239,23 +259,15 @@ void calculate_sum_exp_x() {
              add_binary_tile(accum_register, working_register, accum_register);
          }
      }
@@ -244,7 +241,7 @@ diff --git tt-train/sources/ttml/metal/ops/cross_entropy_fw/device/kernels/compu
      // run through all tiles in row
      const uint32_t accum_register = 0;
      const uint32_t tile_register = 1U;
-@@ -281,8 +293,8 @@
+@@ -281,8 +293,8 @@ void calculate_sum_exp_x() {
              sub_binary_tile(
                  working_register, max_value_register, working_register);  // subtract max value from each tile
  
@@ -255,7 +252,7 @@ diff --git tt-train/sources/ttml/metal/ops/cross_entropy_fw/device/kernels/compu
  
              if constexpr (do_mask_w) {
                  if (col + 1 == Wt) {
-@@ -305,48 +317,11 @@
+@@ -305,48 +317,11 @@ void calculate_sum_exp_x() {
          }
          cb_pop_front(cb_input, block_size);
      }
@@ -305,7 +302,7 @@ diff --git tt-train/sources/ttml/metal/ops/cross_entropy_fw/device/kernels/compu
  void kernel_main() {
      if constexpr (do_mask_w) {
          cb_wait_front(cb_mask, onetile);
-@@ -361,42 +336,9 @@
+@@ -361,42 +336,9 @@ void kernel_main() {
          find_max_value_in_row();  // find max value in each row
          reduce_max_value();       // reduce max value to cb_max_value_after_reduction
  
@@ -352,7 +349,7 @@ diff --git tt-train/sources/ttml/metal/ops/cross_entropy_fw/device/kernels/compu
 diff --git tt-train/sources/ttml/metal/ops/cross_entropy_fw/device/kernels/dataflow/reader_cross_entropy_fw_interleaved_start_id.cpp tt-train/sources/ttml/metal/ops/cross_entropy_fw/device/kernels/dataflow/reader_cross_entropy_fw_interleaved_start_id.cpp
 --- tt-train/sources/ttml/metal/ops/cross_entropy_fw/device/kernels/dataflow/reader_cross_entropy_fw_interleaved_start_id.cpp
 +++ tt-train/sources/ttml/metal/ops/cross_entropy_fw/device/kernels/dataflow/reader_cross_entropy_fw_interleaved_start_id.cpp
-@@ -25,7 +25,6 @@
+@@ -25,7 +25,6 @@ void kernel_main() {
      constexpr uint32_t cb_scaler_idx = tt::CBIndex::c_4;  // used for reduction
      constexpr uint32_t cb_input_tile = tt::CBIndex::c_5;
      constexpr uint32_t cb_target_logits = tt::CBIndex::c_6;
@@ -360,7 +357,7 @@ diff --git tt-train/sources/ttml/metal/ops/cross_entropy_fw/device/kernels/dataf
  
      constexpr uint32_t block_size = get_compile_time_arg_val(0);
      constexpr uint32_t Wt = get_compile_time_arg_val(1);
-@@ -80,8 +79,6 @@
+@@ -80,8 +79,6 @@ void kernel_main() {
      }
      cb_push_back(cb_scaler_idx, onetile);
  

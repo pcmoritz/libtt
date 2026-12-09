@@ -126,7 +126,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/tilize_with_val_padding/device
 diff --git ttnn/cpp/ttnn/operations/data_movement/tilize_with_val_padding/device/tilize_with_val_padding_device_operation.cpp ttnn/cpp/ttnn/operations/data_movement/tilize_with_val_padding/device/tilize_with_val_padding_device_operation.cpp
 --- ttnn/cpp/ttnn/operations/data_movement/tilize_with_val_padding/device/tilize_with_val_padding_device_operation.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/tilize_with_val_padding/device/tilize_with_val_padding_device_operation.cpp
-@@ -92,9 +92,9 @@ void TilizeWithValPaddingDeviceOperation::validate_on_program_cache_miss(
+@@ -110,9 +110,9 @@ void TilizeWithValPaddingDeviceOperation::validate_on_program_cache_miss(
      TT_FATAL(
          input_tensor.dtype() == DataType::BFLOAT16 or input_tensor.dtype() == DataType::INT32 or
              input_tensor.dtype() == DataType::UINT32 or input_tensor.dtype() == DataType::FLOAT32 or
@@ -139,58 +139,3 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/tilize_with_val_padding/device
      // fp8 tile INPUT unpacks to fp32 in DEST and packs to any float TILE format. Reject non-float outputs:
      // fp8 itself is ROW_MAJOR-only, and integer outputs are meaningless for a float input.
      if (input_tensor.dtype() == DataType::FP8_E4M3) {
-diff --git ttnn/cpp/ttnn/operations/data_movement/untilize/untilize.cpp ttnn/cpp/ttnn/operations/data_movement/untilize/untilize.cpp
---- ttnn/cpp/ttnn/operations/data_movement/untilize/untilize.cpp
-+++ ttnn/cpp/ttnn/operations/data_movement/untilize/untilize.cpp
-@@ -64,6 +64,7 @@ ttnn::Tensor untilize_native(
-             input_tensor, output_tensor_end, memory_config, use_multicore, sub_core_grids);
-     }
-     bool fp32_dest_acc_en = input_tensor.dtype() == DataType::INT32 || input_tensor.dtype() == DataType::UINT32 ||
-+                            input_tensor.dtype() == DataType::UINT8 ||
-                             input_tensor.dtype() == DataType::FLOAT32;
-     // The native prim emits BFLOAT16 for a BFLOAT8_B input (UntilizeDeviceOperation::compute_output_specs),
-     // so size the output CB estimate and the pending output buffer by the output dtype: sizing them by the
-diff --git ttnn/cpp/ttnn/operations/data_movement/untilize_with_unpadding/device/factories/untilize_with_unpadding_multi_core_interleaved_program_factory.cpp ttnn/cpp/ttnn/operations/data_movement/untilize_with_unpadding/device/factories/untilize_with_unpadding_multi_core_interleaved_program_factory.cpp
---- ttnn/cpp/ttnn/operations/data_movement/untilize_with_unpadding/device/factories/untilize_with_unpadding_multi_core_interleaved_program_factory.cpp
-+++ ttnn/cpp/ttnn/operations/data_movement/untilize_with_unpadding/device/factories/untilize_with_unpadding_multi_core_interleaved_program_factory.cpp
-@@ -134,12 +134,7 @@ UntilizeWithUnpaddingMultiCoreInterleavedProgramFactory::create_program_artifact
-             .tensor_parameter_name = MCI_OUTPUT,
-             .accessor_name = "dst",
-         }},
--        .compile_time_args =
--            {{"float32_dtype",
--              (uint32_t)(input_dfb_data_format == tt::DataFormat::Float32 or
--                         input_dfb_data_format == tt::DataFormat::UInt32 or
--                         input_dfb_data_format == tt::DataFormat::Int32)},
--             {"unpadded_X_size", unpadded_row_size_bytes}},
-+        .compile_time_args = {{"num_tiles_per_row", num_tiles_per_row}, {"unpadded_X_size", unpadded_row_size_bytes}},
-         .runtime_arg_schema = {.runtime_arg_names = {"padded_X_size", "start_stick_id", "n_block_reps"}},
-         .hw_config = ttnn::create_writer_datamovement_config(),
-     };
-diff --git ttnn/cpp/ttnn/operations/data_movement/untilize_with_unpadding/device/kernels/dataflow/writer_unary_stick_layout_split_rows_multicore.cpp ttnn/cpp/ttnn/operations/data_movement/untilize_with_unpadding/device/kernels/dataflow/writer_unary_stick_layout_split_rows_multicore.cpp
---- ttnn/cpp/ttnn/operations/data_movement/untilize_with_unpadding/device/kernels/dataflow/writer_unary_stick_layout_split_rows_multicore.cpp
-+++ ttnn/cpp/ttnn/operations/data_movement/untilize_with_unpadding/device/kernels/dataflow/writer_unary_stick_layout_split_rows_multicore.cpp
-@@ -20,11 +20,9 @@ void kernel_main() {
-     const auto start_stick_id = get_arg(args::start_stick_id);
-     const auto n_block_reps = get_arg(args::n_block_reps);
- 
--    constexpr bool FLOAT32_DTYPE = get_arg(args::float32_dtype) == 1;
-+    constexpr auto num_tiles_per_row = get_arg(args::num_tiles_per_row);
-     constexpr auto unpadded_X_size = get_arg(args::unpadded_X_size);
- 
--    const uint32_t num_tiles_per_row = padded_X_size >> (FLOAT32_DTYPE ? 7 : 6);
--
-     // The destination's per-shard page size — the shard width for BLOCK/WIDTH-sharded output (a
-     // logical row spans multiple shards), the aligned page size for HEIGHT-sharded output (one row
-     // per page, padded up to the buffer alignment), the full unpadded row for interleaved — comes
-diff --git ttnn/cpp/ttnn/operations/data_movement/untilize_with_unpadding/untilize_with_unpadding.cpp ttnn/cpp/ttnn/operations/data_movement/untilize_with_unpadding/untilize_with_unpadding.cpp
---- ttnn/cpp/ttnn/operations/data_movement/untilize_with_unpadding/untilize_with_unpadding.cpp
-+++ ttnn/cpp/ttnn/operations/data_movement/untilize_with_unpadding/untilize_with_unpadding.cpp
-@@ -78,6 +78,7 @@ Tensor untilize_with_unpadding(
-     bool use_multicore,
-     const std::optional<CoreRangeSet>& sub_core_grids) {
-     bool fp32_dest_acc_en = input_tensor.dtype() == DataType::INT32 || input_tensor.dtype() == DataType::UINT32 ||
-+                            input_tensor.dtype() == DataType::UINT8 ||
-                             input_tensor.dtype() == DataType::FLOAT32;
- 
-     ttsl::SmallVector<uint32_t> output_end_vector;

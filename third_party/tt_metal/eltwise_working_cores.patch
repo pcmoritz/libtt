@@ -50,7 +50,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_f
              if (fill_noop_args) {
                  reader_runtime_args.assign(noop_reader_len, std::variant<uint32_t, Buffer*>{uint32_t{0}});
                  writer_runtime_args.assign(noop_writer_len, std::variant<uint32_t, Buffer*>{uint32_t{0}});
-@@ -909,6 +917,8 @@ void for_each_core_runtime_args(
+@@ -914,6 +922,8 @@ void for_each_core_runtime_args(
              current_block += c_num_tiles_core;
          }
      }
@@ -59,7 +59,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_f
  }
  
  }  // namespace
-@@ -989,7 +999,8 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
+@@ -994,7 +1004,8 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
      uint32_t c_single_tile_size = tt::tile_size(c_pack_data_format);
  
      // we parallelize the computation across the output tiles
@@ -72,7 +72,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_f
 diff --git ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_device_operation.cpp ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_device_operation.cpp
 --- ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_device_operation.cpp
 +++ ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_device_operation.cpp
-@@ -633,7 +633,10 @@ ttsl::hash::hash_t TernaryDeviceOperation::compute_program_hash(
+@@ -651,7 +651,10 @@ ttsl::hash::hash_t TernaryDeviceOperation::compute_program_hash(
          sharded_tensor_shape_in_pages(output_spec),
          output_spec.data_type(),
          output_spec.tensor_layout().get_alignment(),
@@ -87,7 +87,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_device_operat
 diff --git ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_program_factory.cpp ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_program_factory.cpp
-@@ -534,6 +534,9 @@ void setup_ts_reader_args_and_dims(
+@@ -533,6 +533,9 @@ void setup_ts_reader_args_and_dims(
  
  // Shared work-split so create_descriptor() (cache miss + cache-hit re-apply) partitions the same cores.
  struct TernaryCorePartition {
@@ -97,7 +97,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_program_facto
      std::vector<CoreCoord> cores;
      CoreRangeSet core_group_1;
      CoreRangeSet core_group_2;
-@@ -625,6 +628,7 @@ TernaryCorePartition compute_core_partition(
+@@ -624,6 +627,7 @@ TernaryCorePartition compute_core_partition(
              tt::tt_metal::split_work_to_cores(all_device_cores, num_output_tiles, p.row_major);
          p.cores = corerange_to_cores(all_device_cores, {}, p.row_major);
      }
@@ -105,26 +105,26 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_program_facto
      return p;
  }
  
-@@ -668,6 +672,7 @@ struct TernaryPerCoreArgs {
-         tt::tt_metal::Buffer* buffer = nullptr;
-     };
- 
-+    CoreRangeSet program_cores;         // see TernaryCorePartition; interleaved: only work cores
+@@ -656,6 +660,7 @@ constexpr size_t kNumComputeArgs = 4;
+ // k*ArgNames tables below give the named runtime arg each slot feeds.  The slots that held buffer
+ // base addresses have no name: the tensor bindings carry those addresses instead.
+ struct TernaryPerCoreArgs {
++    CoreRangeSet program_cores;     // see TernaryCorePartition; interleaved: only work cores
      std::vector<CoreCoord> cores;
-     std::vector<uint8_t> is_work_core;  // parallel to cores; noop cores are zero-filled
-     std::vector<uint32_t> reader;       // flat, kNumReaderArgs per core
-@@ -697,7 +702,9 @@ struct TernaryPerCoreArgs {
+     std::vector<uint32_t> reader;   // flat, kNumReaderArgs per core; noop cores are zero-filled
+     std::vector<uint32_t> writer;   // flat, kNumWriterArgs per core
+@@ -682,7 +687,9 @@ struct TernaryPerCoreArgs {
  // The work-core partition itself shifts with the output volume (a core can flip between work and
  // noop across hits), so the builder emits args for ALL num_cores_total cores -- noop cores get
- // zero-filled lists sized to match the work-core layout -- and the caller re-applies every slot,
--// buffer-address slots included, so nothing is left frozen however the partition moves.
-+// buffer-address slots included, so nothing is left frozen however the partition moves. An
-+// interleaved program's hash includes the output volume, so its partition is fixed and only its
-+// work cores are listed.
+ // zero-filled lists sized to match the work-core layout -- and the caller re-applies every named arg
+-// and every tensor binding, so nothing is left frozen however the partition moves.
++// and every tensor binding, so nothing is left frozen however the partition moves. An interleaved
++// program's hash includes the output volume, so its partition is fixed and only its work cores are
++// listed.
  TernaryPerCoreArgs build_per_core_runtime_args(
      const TernaryDeviceOperation::operation_attributes_t& operation_attributes,
      const TernaryDeviceOperation::tensor_args_t& tensor_args,
-@@ -727,6 +734,7 @@ TernaryPerCoreArgs build_per_core_runtime_args(
+@@ -699,6 +706,7 @@ TernaryPerCoreArgs build_per_core_runtime_args(
      const auto& core_group_2 = partition.core_group_2;
      const uint32_t num_cores_total = partition.num_cores_total;
      const bool has_sharding = partition.has_sharding;
@@ -132,7 +132,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_program_facto
      const uint32_t num_tiles_per_core_group_1 = partition.num_tiles_per_core_group_1;
      const uint32_t num_tiles_per_core_group_2 = partition.num_tiles_per_core_group_2;
  
-@@ -782,6 +790,9 @@ TernaryPerCoreArgs build_per_core_runtime_args(
+@@ -753,6 +761,9 @@ TernaryPerCoreArgs build_per_core_runtime_args(
          } else if (core_group_2.contains(core)) {
              num_tiles_per_core = num_tiles_per_core_group_2;
          } else {
@@ -140,9 +140,9 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_program_facto
 +                continue;
 +            }
              result.cores.push_back(core);
-             result.is_work_core.push_back(0);
              result.reader.resize(result.reader.size() + num_reader_args, 0u);
-@@ -1079,7 +1090,9 @@ tt::tt_metal::ProgramDescriptor TernaryDeviceOperation::TernaryProgramFactory::c
+             result.writer.resize(result.writer.size() + num_writer_args, 0u);
+@@ -1183,7 +1194,9 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
      const auto false_num_tiles_per_shard = has_sharding ? shard_volumes->false_shard_volume : std::nullopt;
      const auto output_num_tiles_per_shard = has_sharding ? shard_volumes->output_shard_volume : std::nullopt;
  
@@ -151,22 +151,39 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_program_facto
 +        operation_attributes, tensor_args, output, broadcast_type);
 +    const CoreRangeSet& all_device_cores = per_core.program_cores;
  
-     constexpr uint32_t num_tiles_per_cb = 2;
+     constexpr uint32_t num_tiles_per_dfb = 2;
  
-@@ -1500,9 +1513,6 @@ tt::tt_metal::ProgramDescriptor TernaryDeviceOperation::TernaryProgramFactory::c
-     // emplace_runtime_args() registers them as bindings and the framework keeps its O(1) address
-     // patching.  Noop cores hold no buffers, so they take the plain path.
-     {
--        auto per_core = CMAKE_UNIQUE_NAMESPACE::build_per_core_runtime_args(
--            operation_attributes, tensor_args, output, broadcast_type);
--
-         std::vector<std::variant<uint32_t, Buffer*>> slots;  // reused across cores
-         auto emplace_with_buffers =
-             [&slots](
+@@ -1706,7 +1719,6 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
+     // ---- Per-core runtime args and tensor arguments ----
+     // Built via the shared single-source-of-truth builder so create_program_artifacts() (cache miss,
+     // here) and override_runtime_arguments() (cache hit) stay byte-identical.
+-    auto per_core = build_per_core_runtime_args(operation_attributes, tensor_args, output, broadcast_type);
+     auto run_args = build_program_run_args(operation_attributes, tensor_args, output, per_core);
+ 
+     return ttnn::device_operation::ProgramArtifacts{
+@@ -1738,13 +1750,14 @@ tt::tt_metal::experimental::ProgramRunArgs TernaryDeviceOperation::TernaryProgra
+         build_per_core_runtime_args(operation_attributes, tensor_args, output, operation_attributes.broadcast_type);
+ 
+     // UpdateProgramRunArgs keeps the old value of any arg it is not given.  The cached kernels run on
+-    // every core of the worker grid, and a core can switch between work and noop across hits.  The
+-    // builder must therefore give every one of those cores a full set of args.
++    // every core of the program: the worker grid when sharded, where a core can switch between work and
++    // noop across hits, else the work cores, which the hash fixes.  The builder must therefore give
++    // every one of those cores a full set of args.
+     TT_FATAL(
+-        per_core.cores.size() == operation_attributes.worker_grid.num_cores(),
++        per_core.cores.size() == per_core.program_cores.num_cores(),
+         "ternary override: the builder produced runtime args for {} cores, but the cached kernels run on {} cores",
+         per_core.cores.size(),
+-        operation_attributes.worker_grid.num_cores());
++        per_core.program_cores.num_cores());
+ 
+     return build_program_run_args(operation_attributes, tensor_args, output, per_core);
+ }
 diff --git ttnn/cpp/ttnn/operations/eltwise/unary/device/unary_device_operation.cpp ttnn/cpp/ttnn/operations/eltwise/unary/device/unary_device_operation.cpp
 --- ttnn/cpp/ttnn/operations/eltwise/unary/device/unary_device_operation.cpp
 +++ ttnn/cpp/ttnn/operations/eltwise/unary/device/unary_device_operation.cpp
-@@ -396,6 +396,11 @@ ttsl::hash::hash_t UnaryDeviceOperation::compute_program_hash(
+@@ -412,6 +412,11 @@ ttsl::hash::hash_t UnaryDeviceOperation::compute_program_hash(
          return std::pair{distribution->shard_shape_in_pages(), distribution->cores()};
      };
  
@@ -178,7 +195,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/unary/device/unary_device_operation.
      return operation::hash_operation<UnaryDeviceOperation>(
          attributes,
          input_tensor.tensor_spec().tensor_layout(),
-@@ -411,6 +416,7 @@ ttsl::hash::hash_t UnaryDeviceOperation::compute_program_hash(
+@@ -427,6 +432,7 @@ ttsl::hash::hash_t UnaryDeviceOperation::compute_program_hash(
              output_spec, tensor_args.output_tensor.has_value() ? &*tensor_args.output_tensor : nullptr, "output"),
          src_shard_vol,
          dst_shard_vol,

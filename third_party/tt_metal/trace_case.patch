@@ -61,7 +61,7 @@ diff --git tt_metal/distributed/distributed.cpp tt_metal/distributed/distributed
 diff --git tt_metal/distributed/fd_mesh_command_queue.cpp tt_metal/distributed/fd_mesh_command_queue.cpp
 --- tt_metal/distributed/fd_mesh_command_queue.cpp
 +++ tt_metal/distributed/fd_mesh_command_queue.cpp
-@@ -64,6 +64,7 @@
+@@ -60,6 +60,7 @@
  #include <impl/dispatch/dispatch_mem_map.hpp>
  #include <distributed/mesh_device_impl.hpp>
  #include "dispatch/simple_trace_allocator.hpp"
@@ -69,7 +69,7 @@ diff --git tt_metal/distributed/fd_mesh_command_queue.cpp tt_metal/distributed/f
  #if defined(TT_UMD_BUILD_SIMULATION)
  #include "buffers/simulator_direct_write.hpp"
  #endif
-@@ -1596,6 +1597,31 @@ void FDMeshCommandQueue::record_begin(const MeshTraceId& trace_id, const std::sh
+@@ -1617,6 +1618,31 @@ void FDMeshCommandQueue::record_begin(const MeshTraceId& trace_id, const std::sh
      swap(this->dummy_prefetcher_cache_manager_, this->prefetcher_cache_manager_);
  }
  
@@ -101,7 +101,7 @@ diff --git tt_metal/distributed/fd_mesh_command_queue.cpp tt_metal/distributed/f
  void FDMeshCommandQueue::record_end() {
      MetalContext& metal_ctx = MetalContext::instance(mesh_device_->impl().get_context_id());
      const auto& hal = metal_ctx.hal();
-@@ -1648,6 +1674,11 @@ void FDMeshCommandQueue::record_end() {
+@@ -1669,6 +1695,11 @@ void FDMeshCommandQueue::record_end() {
          DispatchArray<UnusedNodeData> unused_nodes;
  
          for (auto& mesh_node : trace_nodes_) {
@@ -113,7 +113,7 @@ diff --git tt_metal/distributed/fd_mesh_command_queue.cpp tt_metal/distributed/f
              bool used = false;
              for (auto& [device_range, node] : mesh_node.trace_nodes) {
                  if (!device_range.intersects(range)) {
-@@ -1680,8 +1711,17 @@ void FDMeshCommandQueue::record_end() {
+@@ -1701,8 +1732,17 @@ void FDMeshCommandQueue::record_end() {
              }
              ringbuffer_configs.push_back({start, size});
          }
@@ -133,7 +133,7 @@ diff --git tt_metal/distributed/fd_mesh_command_queue.cpp tt_metal/distributed/f
  
          // Each device range produces an independent trace byte stream, so reset the prefetcher
          // cache manager to give each range a clean slate.
-@@ -1727,7 +1767,116 @@ void FDMeshCommandQueue::record_end() {
+@@ -1748,7 +1788,116 @@ void FDMeshCommandQueue::record_end() {
              starting_workers_completed[*sub_device_id] = trace_worker_descriptor.num_completion_worker_cores;
          }
  
@@ -250,7 +250,7 @@ diff --git tt_metal/distributed/fd_mesh_command_queue.cpp tt_metal/distributed/f
              auto& node = *trace_nodes[node_idx];
              auto sub_device_id = node.sub_device_id;
              auto& program = *node.program;
-@@ -1809,6 +1958,33 @@ void FDMeshCommandQueue::record_end() {
+@@ -1830,6 +1979,33 @@ void FDMeshCommandQueue::record_end() {
              }
              trace_worker_descriptors[sub_device_id].num_completion_worker_cores += num_workers;
          }
@@ -287,7 +287,7 @@ diff --git tt_metal/distributed/fd_mesh_command_queue.cpp tt_metal/distributed/f
 diff --git tt_metal/distributed/fd_mesh_command_queue.hpp tt_metal/distributed/fd_mesh_command_queue.hpp
 --- tt_metal/distributed/fd_mesh_command_queue.hpp
 +++ tt_metal/distributed/fd_mesh_command_queue.hpp
-@@ -132,7 +132,12 @@ private:
+@@ -137,7 +137,12 @@ private:
          std::vector<std::pair<MeshCoordinateRange, TraceNode>> trace_nodes;
          bool multicast_go_signals{false};
          SubDeviceId sub_device_id;
@@ -300,7 +300,7 @@ diff --git tt_metal/distributed/fd_mesh_command_queue.hpp tt_metal/distributed/f
  
      // The following data structures are only popiulated when the MeshCQ is being used to trace workloads
      // i.e. between record_begin() and record_end() being called
-@@ -297,6 +302,9 @@ public:
+@@ -302,6 +307,9 @@ public:
          ttsl::Span<const uint32_t> workers_per_sub_device) override;
      void record_begin(const MeshTraceId& trace_id, const std::shared_ptr<MeshTraceDescriptor>& ctx) override;
      void record_end() override;
@@ -308,12 +308,12 @@ diff --git tt_metal/distributed/fd_mesh_command_queue.hpp tt_metal/distributed/f
 +    void record_case_branch() override;
 +    void record_case_end() override;
      void enqueue_trace(const MeshTraceId& trace_id, bool blocking) override;
-     // Enqueue a command list without entering the mesh-trace lifecycle.
-     void enqueue_command_list(
+     // Enqueue a command list without entering the mesh-trace lifecycle. `before_submit`, if set, runs under the API
+     // lock after the list is accepted and before its commands are submitted, so work it queues elsewhere is ordered
 diff --git tt_metal/distributed/mesh_command_queue_base.hpp tt_metal/distributed/mesh_command_queue_base.hpp
 --- tt_metal/distributed/mesh_command_queue_base.hpp
 +++ tt_metal/distributed/mesh_command_queue_base.hpp
-@@ -138,6 +138,12 @@ public:
+@@ -135,6 +135,12 @@ public:
          const std::optional<std::unordered_set<MeshCoordinate>>& shards,
          bool blocking) override;
  
