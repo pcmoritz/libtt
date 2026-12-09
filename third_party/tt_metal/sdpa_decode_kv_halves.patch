@@ -25,7 +25,7 @@ diff --git ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/dataf
                                                    capacity_t>(virtual_k_tile_row_num, cur_head, page_table_ptr_u32);
                  for (uint32_t col = 0; col < DHt; ++col) {
                      noc.async_read(
-@@ -757,9 +758,9 @@ uint32_t read_k(
+@@ -756,9 +757,9 @@ uint32_t read_k(
              uint32_t virtual_k_tile_row_num = k_chunk_start_row_num + row;
              uint32_t physical_k_tile_id =
                  (is_page_table_sharded)
@@ -37,7 +37,7 @@ diff --git ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/dataf
                            virtual_k_tile_row_num, cur_head, page_table_ptr_u32);
              for (uint32_t col = 0; col < DHt; ++col) {
                  noc.async_read(
-@@ -793,6 +794,8 @@ template <
+@@ -792,6 +793,8 @@ template <
      bool is_page_table_sharded,
      bool reuse_k,
      uint32_t capacity_t,
@@ -46,7 +46,7 @@ diff --git ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/dataf
      typename VReaderType>
  void read_v(
      uint32_t v_chunk_tiles,
-@@ -836,13 +839,14 @@ void read_v(
+@@ -835,13 +838,14 @@ void read_v(
          barrier_count = 0;
          for (uint32_t row = 0; row < Sk_chunk_t_dynamic; ++row) {
              uint32_t virtual_v_tile_row_num = k_chunk_start_row_num + row;
@@ -85,7 +85,7 @@ diff --git ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/dataf
      constexpr auto k_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
      constexpr auto v_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
      constexpr auto mask_args = TensorAccessorArgs<v_args.next_compile_time_args_offset()>();
-@@ -324,7 +329,8 @@ void kernel_main() {
+@@ -332,7 +337,8 @@ void kernel_main() {
                      barrier_threshold,
                      is_page_table_sharded,
                      use_k_mcast,
@@ -95,7 +95,7 @@ diff --git ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/dataf
                      k_chunk_tiles,
                      cur_head,
                      Sk_chunk_t_dynamic,
-@@ -349,7 +355,9 @@ void kernel_main() {
+@@ -357,7 +363,9 @@ void kernel_main() {
                      barrier_threshold,
                      is_page_table_sharded,
                      reuse_k,
@@ -109,7 +109,7 @@ diff --git ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/dataf
 diff --git ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/sdpa_decode_device_operation.cpp ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/sdpa_decode_device_operation.cpp
 --- ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/sdpa_decode_device_operation.cpp
 +++ ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/sdpa_decode_device_operation.cpp
-@@ -449,7 +449,14 @@ void SdpaDecodeDeviceOperation::validate_on_program_cache_miss(
+@@ -478,7 +478,14 @@ void SdpaDecodeDeviceOperation::validate_on_program_cache_miss(
                  q_head_dim,
                  tt::constants::TILE_WIDTH);
          } else {
@@ -128,7 +128,7 @@ diff --git ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/sdpa_decode_d
 diff --git ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/sdpa_decode_program_factory.cpp ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/sdpa_decode_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/sdpa_decode_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/sdpa_decode_program_factory.cpp
-@@ -99,11 +99,15 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
+@@ -107,11 +107,15 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
      // use_mla is true (same asymmetry fix as chunked prefill).
      const auto& geo = operation_attributes.paged_cache_geometry;
      const bool apply_geometry_override = !use_mla && geo.active();
@@ -146,9 +146,9 @@ diff --git ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/sdpa_decode_p
      uint32_t Bkv = k_shape[0];
      const uint32_t Bmask = attn_mask.has_value() ? attn_mask->padded_shape()[0] : Bkv;
      // num_kv_heads from the cache view by default, or from the explicit override
-@@ -169,6 +173,10 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
-     const uint32_t vDHt = vDH / TILE_WIDTH;
-     const uint32_t PNHt = PNH / q_heads_parallel_factor / TILE_HEIGHT;
+@@ -180,6 +184,10 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
+     const uint32_t PNHt_q = PNH / q_heads_parallel_factor / TILE_HEIGHT;
+     const uint32_t PNHt = spec_packed ? 1u : PNHt_q;
      const uint32_t Sk_chunk_t = k_chunk_size / TILE_HEIGHT;
 +    // The reader's paged K and V row widths in tiles and V's first tile in its rows.
 +    const uint32_t k_row_t = kv_halves ? 2 * DHt : DHt;
@@ -157,7 +157,7 @@ diff --git ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/sdpa_decode_p
  
      // ========== Grid & Core Configuration ==========
      CoreCoord grid_size = program_config.has_value() ? program_config->compute_with_storage_grid_size
-@@ -818,6 +826,9 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
+@@ -833,6 +841,9 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
          Bmask,
          capacity_t,
          spec_multi_pos_tiles,

@@ -33,11 +33,11 @@ def _sfpi_cc_toolchain_config_impl(ctx):
             tool_path(name = "strip", path = "compiler/bin/riscv-tt-elf-strip"),
         ],
         cxx_builtin_include_directories = [
-            "external/+http_archive+sfpi/compiler/riscv-tt-elf/include/c++/15.1.0",
-            "external/+http_archive+sfpi/compiler/riscv-tt-elf/include/c++/15.1.0/riscv-tt-elf",
-            "external/+http_archive+sfpi/compiler/riscv-tt-elf/include/c++/15.1.0/backward",
-            "external/+http_archive+sfpi/compiler/lib/gcc/riscv-tt-elf/15.1.0/include",
-            "external/+http_archive+sfpi/compiler/lib/gcc/riscv-tt-elf/15.1.0/include-fixed",
+            "external/+http_archive+sfpi/compiler/riscv-tt-elf/include/c++/16.2.0",
+            "external/+http_archive+sfpi/compiler/riscv-tt-elf/include/c++/16.2.0/riscv-tt-elf",
+            "external/+http_archive+sfpi/compiler/riscv-tt-elf/include/c++/16.2.0/backward",
+            "external/+http_archive+sfpi/compiler/lib/gcc/riscv-tt-elf/16.2.0/include",
+            "external/+http_archive+sfpi/compiler/lib/gcc/riscv-tt-elf/16.2.0/include-fixed",
             "external/+http_archive+sfpi/compiler/riscv-tt-elf/include",
         ],
         features = [

@@ -1,7 +1,7 @@
 diff --git ttnn/cpp/ttnn/operations/data_movement/common/common.hpp ttnn/cpp/ttnn/operations/data_movement/common/common.hpp
 --- ttnn/cpp/ttnn/operations/data_movement/common/common.hpp
 +++ ttnn/cpp/ttnn/operations/data_movement/common/common.hpp
-@@ -44,6 +44,19 @@ inline bool needs_fp32_unpack_to_dest(bool fp32_dest_acc_en, tt::tt_metal::DataT
+@@ -48,6 +48,19 @@ inline bool needs_fp32_unpack_to_dest(bool fp32_dest_acc_en, tt::tt_metal::DataT
      return fp32_dest_acc_en && requires_unpack_to_dest(dtype);
  }
  
@@ -151,9 +151,9 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/transpose/device/transpose_wh_
 --- ttnn/cpp/ttnn/operations/data_movement/transpose/device/transpose_wh_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/transpose/device/transpose_wh_program_factory.cpp
 @@ -13,6 +13,7 @@
- #include <tt-metalium/host_api.hpp>
- #include <tt-metalium/work_split.hpp>
- #include <tt-metalium/math.hpp>
+ #include <tt-metalium/workload/legacy/host_api.hpp>
+ #include <tt-metalium/utils/work_split.hpp>
+ #include <tt-metalium/utils/math.hpp>
 +#include "ttnn/operations/data_movement/common/common.hpp"
  
  using namespace tt::constants;
@@ -174,8 +174,8 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/transpose/device/transpose_wh_
 --- ttnn/cpp/ttnn/operations/data_movement/transpose/device/transpose_wh_sharded_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/transpose/device/transpose_wh_sharded_program_factory.cpp
 @@ -10,6 +10,7 @@
- #include <tt-metalium/constants.hpp>
- #include <tt-metalium/host_api.hpp>
+ #include <tt-metalium/data_formats/tile_constants.hpp>
+ #include <tt-metalium/workload/legacy/host_api.hpp>
  #include <algorithm>
 +#include "ttnn/operations/data_movement/common/common.hpp"
  
@@ -219,7 +219,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/transpose/device/transpose_wh_
 diff --git ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_program_factory.cpp ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_program_factory.cpp
-@@ -1168,6 +1168,22 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
+@@ -1170,6 +1170,22 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
      }
      auto output_data_format = datatype_to_dataformat_converter(output.dtype());
  

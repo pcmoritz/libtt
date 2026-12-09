@@ -547,7 +547,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/accumulation/device/accumulation_d
 diff --git ttnn/cpp/ttnn/operations/reduction/accumulation/device/accumulation_device_operation.hpp ttnn/cpp/ttnn/operations/reduction/accumulation/device/accumulation_device_operation.hpp
 --- ttnn/cpp/ttnn/operations/reduction/accumulation/device/accumulation_device_operation.hpp
 +++ ttnn/cpp/ttnn/operations/reduction/accumulation/device/accumulation_device_operation.hpp
-@@ -54,7 +54,27 @@ struct AccumulationDeviceOperation {
+@@ -60,7 +60,27 @@ struct AccumulationDeviceOperation {
              const Shape& input_shape, const int32_t& dim, uint32_t tile_height = 32, uint32_t tile_width = 32);
      };
  
@@ -576,7 +576,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/accumulation/device/accumulation_d
  
      using invocation_result_t = std::tuple<operation_attributes_t, tensor_args_t>;
      static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
-@@ -79,6 +99,9 @@ ttnn::Tensor accumulation(
+@@ -85,6 +105,9 @@ ttnn::Tensor accumulation(
      std::optional<Tensor> optional_out,
      const std::optional<MemoryConfig>& memory_config,
      AccumulationOp op,
@@ -632,14 +632,14 @@ new file mode 100644
 +#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 +#include "ttnn/operations/reduction/reduce_op_validation.hpp"
 +
-+#include "tt-metalium/base_types.hpp"
-+#include "tt-metalium/host_api.hpp"
-+#include "tt-metalium/kernel_types.hpp"
-+#include "tt-metalium/tt_backend_api_types.hpp"
++#include "tt-metalium/workload/specification/compute_modes.hpp"
++#include "tt-metalium/workload/legacy/host_api.hpp"
++#include "tt-metalium/workload/legacy/kernel_types.hpp"
++#include "tt-metalium/data_formats/data_format.hpp"
 +#include "ttnn/tensor/types.hpp"
 +#include <tt-metalium/workload/run_args/program_run_args.hpp>
 +#include <tt-metalium/workload/specification/program_spec.hpp>
-+#include <tt-metalium/work_split.hpp>
++#include <tt-metalium/utils/work_split.hpp>
 +
 +#include <map>
 +#include <string>

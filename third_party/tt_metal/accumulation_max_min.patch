@@ -90,14 +90,14 @@ diff --git ttnn/cpp/ttnn/operations/reduction/accumulation/device/accumulation_p
 --- ttnn/cpp/ttnn/operations/reduction/accumulation/device/accumulation_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/reduction/accumulation/device/accumulation_program_factory.cpp
 @@ -17,6 +17,7 @@
- #include <tt-metalium/work_split.hpp>
+ #include <tt-metalium/utils/work_split.hpp>
  
  #include <bit>
 +#include <limits>
  #include <map>
  #include <string>
  #include <utility>
-@@ -167,7 +168,47 @@ ttnn::device_operation::ProgramArtifacts AccumulationProgramFactory::create_prog
+@@ -321,7 +322,47 @@ ttnn::device_operation::ProgramArtifacts AccumulationProgramFactory::create_prog
  
      std::map<std::string, std::string> defines_kernel_args = {};
  
@@ -146,7 +146,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/accumulation/device/accumulation_p
          defines_kernel_args["BINARY_OP_INIT"] = operation_attributes.op == AccumulationOp::CUMSUM
                                                      ? "add_int_tile_init"
                                                      : fmt::format("mul_int_tile_init<{}>", acc_dataformat_name);
-@@ -186,10 +227,9 @@ ttnn::device_operation::ProgramArtifacts AccumulationProgramFactory::create_prog
+@@ -340,10 +381,9 @@ ttnn::device_operation::ProgramArtifacts AccumulationProgramFactory::create_prog
          defines_kernel_args["COMPENSATED_SUM"] = "1";
      }
  

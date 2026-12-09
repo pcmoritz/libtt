@@ -95,7 +95,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/de
 diff --git ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/device/rotary_embedding_device_operation.cpp ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/device/rotary_embedding_device_operation.cpp
 --- ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/device/rotary_embedding_device_operation.cpp
 +++ ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/device/rotary_embedding_device_operation.cpp
-@@ -49,10 +49,20 @@ void RotaryEmbeddingDeviceOperation::validate_on_program_cache_miss(
+@@ -50,10 +50,20 @@ void RotaryEmbeddingDeviceOperation::validate_on_program_cache_miss(
      // interaction is resolved.
      TT_FATAL(cos.dtype() == sin.dtype(), "Cos and Sin dtypes must match");
      TT_FATAL(cos.padded_shape() == sin.padded_shape(), "Cos and Sin dims must match");
@@ -118,16 +118,16 @@ diff --git ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/de
          TT_FATAL(cos.padded_shape()[-2] >= args.token_idx.value(), "Cos dims must match input dims");
      } else {
          TT_FATAL(cos.padded_shape()[-2] >= seq_len, "Cos dims must match input dims");
-@@ -100,7 +110,8 @@ tt::tt_metal::TensorSpec RotaryEmbeddingDeviceOperation::compute_output_specs(
-     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
-     const auto& input_tensor = tensor_args.input;
-     auto shape = input_tensor.logical_shape();
+@@ -103,7 +113,8 @@ tt::tt_metal::TensorSpec RotaryEmbeddingDeviceOperation::compute_output_specs(
+     // The output keeps the input's logical shape; only its padded shape is tile aligned.
+     const auto& logical_shape = input_tensor.logical_shape();
+     auto padded_shape = input_tensor.padded_shape();
 -    if (!args.token_idx.has_value()) {
 +    const bool batched = !args.token_idx.has_value() && tensor_args.cos.padded_shape()[1] > 1;
 +    if (!args.token_idx.has_value() && !batched) {
-         shape[-2] = tt::round_up(args.seq_len, TILE_HEIGHT);
+         padded_shape[-2] = tt::round_up(args.seq_len, TILE_HEIGHT);
      }
- 
+     auto output_spec = [&](const tt::tt_metal::MemoryConfig& mem_config) {
 diff --git ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/device/rotary_embedding_program_factory.cpp ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/device/rotary_embedding_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/device/rotary_embedding_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/device/rotary_embedding_program_factory.cpp

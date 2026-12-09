@@ -246,10 +246,10 @@ http_archive(
 http_archive(
     name = "sfpi",
     build_file = "//third_party/sfpi:BUILD.overlay.bazel",
-    sha256 = "e66f4452a3cb50ed1477e690e5af1e2dbdc06894c2472e11dc91c8038a9d1d9e",
+    sha256 = "9f2d269db406ba2ea089a21fa3c5a8f1d999676208c4a28e00ab166a763567e5",
     strip_prefix = "sfpi",
     urls = [
-        "https://github.com/tenstorrent/sfpi/releases/download/7.96.0/sfpi_7.96.0_x86_64_debian.txz",
+        "https://github.com/tenstorrent/sfpi/releases/download/8.3.0/sfpi_8.3.0_x86_64_debian.txz",
     ],
 )
 
@@ -269,7 +269,7 @@ http_archive(
 http_archive(
     name = "tt_metal",
     build_file = "//third_party/tt_metal:BUILD.overlay.bazel",
-    # tt-mlir selects cffd175; libtt runs ahead of it, at 172b0308 (2026-11-23). 334f0f9 brought the moe_compute
+    # tt-mlir selects cffd175; libtt runs ahead of it, at eaaac823 (2026-11-25). 334f0f9 brought the moe_compute
     # kernels with clamped SiLU, FP32 DEST and math fidelity options (tenstorrent/tt-metal#59729) and the
     # ProgramDescriptor ops (#59655).
     patches = [
@@ -320,7 +320,6 @@ http_archive(
         "//third_party/tt_metal:pad_rank1_growth.patch",
         "//third_party/tt_metal:trace_allocation_state.patch",
         "//third_party/tt_metal:recurrent_attention.patch",
-        "//third_party/tt_metal:rotary_logical_heads.patch",
         "//third_party/tt_metal:inline_small_shard_writes.patch",
         "//third_party/tt_metal:uninitialized_read_buffer.patch",
         "//third_party/tt_metal:all_reduce_sfpu_reductions.patch",
@@ -410,10 +409,10 @@ http_archive(
         "//third_party/tt_metal:binary_pow_nan.patch",
         "//third_party/tt_metal:matmul_mcast_tail_fp8.patch",
     ],
-    sha256 = "f0d49902a523baf5b2a4f90b8b3b1ac6504776b31cce5a9ce0340a1709bd6eb6",
-    strip_prefix = "tt-metal-172b03088d3863f18dbfa2ab4a62ac52aa554fa7",
+    sha256 = "37ba74988bf73b013f667b7580376936a285cad4c73346e1ad5840e03ab32c93",
+    strip_prefix = "tt-metal-eaaac823501204d16ebc0149602ae53c21468600",
     urls = [
-        "https://github.com/tenstorrent/tt-metal/archive/172b03088d3863f18dbfa2ab4a62ac52aa554fa7.tar.gz",
+        "https://github.com/tenstorrent/tt-metal/archive/eaaac823501204d16ebc0149602ae53c21468600.tar.gz",
     ],
 )
 
