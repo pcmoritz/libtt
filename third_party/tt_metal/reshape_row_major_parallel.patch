@@ -32,7 +32,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/reshape_view/device/device/rm_
 diff --git ttnn/cpp/ttnn/operations/data_movement/reshape_view/device/reshape_rm_program_factory.cpp ttnn/cpp/ttnn/operations/data_movement/reshape_view/device/reshape_rm_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/data_movement/reshape_view/device/reshape_rm_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/reshape_view/device/reshape_rm_program_factory.cpp
-@@ -33,6 +33,11 @@ constexpr uint32_t noc_page_alignment_bytes = 16;
+@@ -32,6 +32,11 @@ constexpr uint32_t noc_page_alignment_bytes = 16;
  // wide destinations stop fitting in L1.
  constexpr uint32_t small_dest_write_slots = 8;
  
@@ -44,10 +44,32 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/reshape_view/device/reshape_rm
  // Kept local (not a shared header): Quasar's factory is an intentional mirror of this
  // file; a cross-op helper would only dedupe ~30 lines and add CMake/packaging coupling.
  // Non-clean dest staging uses a multi-slot L1 ring. Cap slots by per-core L1 budget so
-@@ -102,6 +107,39 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewRMProgramFactory::create_pro
+@@ -72,19 +77,59 @@ uint32_t choose_num_dest_write_slots(
+ }
  
-     uint32_t source_page_size_bytes = input_log_shape[-1] * data_size;
-     uint32_t dest_page_size_bytes = output_log_shape[-1] * data_size;
+ struct RMPagePlan {
++    // A source page is one chunk of an input row (source_chunks per row).
+     uint32_t source_page_size_bytes;
+     uint32_t dest_page_size_bytes;
+     uint32_t source_read_size_bytes;
+     uint32_t dest_slot_size_bytes;
+     bool pages_noc_aligned;
+     bool can_use_dual_kernel;
++    bool stream_rows;
++    uint32_t source_chunks;
+ };
+ 
+ RMPagePlan plan_rm_pages(const ReshapeViewParams& operation_attributes, const ReshapeViewInputs& tensor_args) {
+     const auto& input = tensor_args.input;
+     const uint32_t data_size = input.element_size();
+-    const uint32_t source_page_size_bytes = input.logical_shape()[-1] * data_size;
++    uint32_t source_page_size_bytes = input.logical_shape()[-1] * data_size;
+     const uint32_t dest_page_size_bytes = operation_attributes.logical_output_shape[-1] * data_size;
++    const auto grid = input.device()->compute_with_storage_grid_size();
++    const uint32_t num_cores_total = operation_attributes.sub_core_grid.has_value()
++                                         ? operation_attributes.sub_core_grid->num_cores()
++                                         : grid.x * grid.y;
++
 +    // Rows too wide to stage whole in L1 (a [4, 248320] FP32 tensor as one
 +    // row: 4 MB destination pages) stream instead when both page sizes are
 +    // NoC-aligned: the kernel then writes each read straight to its offset in
@@ -64,7 +86,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/reshape_view/device/reshape_rm
 +        return source_page_size_bytes % chunks == 0 && (source_page_size_bytes / chunks) % 64 == 0 &&
 +               (stream_rows || (source_page_size_bytes / chunks) % dest_page_size_bytes == 0);
 +    };
-+    uint32_t source_chunks = std::max(1u, num_cores_total / input_log_shape[-2]);
++    uint32_t source_chunks = std::max(1u, num_cores_total / input.logical_shape()[-2]);
 +    while (source_chunks > 1 && !valid_chunks(source_chunks)) {
 +        --source_chunks;
 +    }
@@ -80,11 +102,40 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/reshape_view/device/reshape_rm
 +        }
 +    }
 +    source_page_size_bytes /= source_chunks;
+ 
+     const bool pages_noc_aligned = (source_page_size_bytes % noc_page_alignment_bytes == 0) &&
+                                    (dest_page_size_bytes % noc_page_alignment_bytes == 0);
+@@ -95,15 +140,18 @@ RMPagePlan plan_rm_pages(const ReshapeViewParams& operation_attributes, const Re
+     // Only dest alignment matters: source alignment selects the clean-vs-staging read path
+     // but doesn't affect the size of writes hitting DRAM.
+     const bool can_use_dual_kernel =
+-        pages_divisible && (dest_noc_aligned || !operation_attributes.output_mem_config.is_dram());
++        !stream_rows && pages_divisible && (dest_noc_aligned || !operation_attributes.output_mem_config.is_dram());
+ 
+     return RMPagePlan{
+         .source_page_size_bytes = source_page_size_bytes,
+         .dest_page_size_bytes = dest_page_size_bytes,
+         .source_read_size_bytes = static_cast<uint32_t>(((source_page_size_bytes - 1) & MASK_64) + 128),
+-        .dest_slot_size_bytes = static_cast<uint32_t>(((dest_page_size_bytes - 1) & MASK_64) + 80),
++        // Streamed rows never use the destination staging.
++        .dest_slot_size_bytes = stream_rows ? 64u : static_cast<uint32_t>(((dest_page_size_bytes - 1) & MASK_64) + 80),
+         .pages_noc_aligned = pages_noc_aligned,
+         .can_use_dual_kernel = can_use_dual_kernel,
++        .stream_rows = stream_rows,
++        .source_chunks = source_chunks,
+     };
+ }
+ 
+@@ -153,14 +201,17 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewRMProgramFactory::create_pro
+     const uint32_t source_page_size_bytes = page_plan.source_page_size_bytes;
+     const uint32_t dest_page_size_bytes = page_plan.dest_page_size_bytes;
+     const uint32_t source_read_size_bytes = page_plan.source_read_size_bytes;
++    const bool stream_rows = page_plan.stream_rows;
++    const uint32_t source_chunks = page_plan.source_chunks;
 +    const uint32_t input_pages = input_log_shape[-2] * source_chunks;
-     uint32_t source_read_size_bytes = ((source_page_size_bytes - 1) & MASK_64) + 128;
      uint32_t read_start_page = 0;
      uint32_t write_start_page = 0;
-@@ -109,12 +147,13 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewRMProgramFactory::create_pro
+     Buffer* dst_buffer = output.buffer();
      TT_ASSERT(dst_buffer != nullptr, "Output buffer should be allocated on device!");
      // Find how many input pages each core is responsible for so that we always start at the beginning of a read and
      // write page Since the logical volumes match, we are guaranteed that the very last page is aligned
@@ -95,22 +146,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/reshape_view/device/reshape_rm
          responsibility++;
      }
      const uint32_t scratch_size0 = source_read_size_bytes;
--    const uint32_t dest_slot_size_bytes = ((dest_page_size_bytes - 1) & MASK_64) + 80;
-+    // Streamed rows never use the destination staging.
-+    const uint32_t dest_slot_size_bytes = stream_rows ? 64 : ((dest_page_size_bytes - 1) & MASK_64) + 80;
- 
-     const bool pages_noc_aligned = (source_page_size_bytes % noc_page_alignment_bytes == 0) &&
-                                    (dest_page_size_bytes % noc_page_alignment_bytes == 0);
-@@ -124,7 +163,7 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewRMProgramFactory::create_pro
-     // Avoid dual-kernel when dest writes are too small for DRAM (Blackhole SYS-1419 / #50191).
-     // Only dest alignment matters: source alignment selects the clean-vs-staging read path
-     // but doesn't affect the size of writes hitting DRAM.
--    const bool can_use_dual_kernel = pages_divisible && (dest_noc_aligned || !dst_buffer->is_dram());
-+    const bool can_use_dual_kernel = !stream_rows && pages_divisible && (dest_noc_aligned || !dst_buffer->is_dram());
- 
-     const uint32_t num_dest_write_slots = choose_num_dest_write_slots(
-         *device, pages_noc_aligned, can_use_dual_kernel, scratch_size0, dest_slot_size_bytes);
-@@ -160,6 +199,7 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewRMProgramFactory::create_pro
+@@ -201,6 +252,7 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewRMProgramFactory::create_pro
          {"num_dest_write_slots", num_dest_write_slots},
          {"dest_slot_size_bytes", dest_slot_size_bytes},
          {"dest_write_size_bytes", dest_write_size_bytes},
@@ -118,7 +154,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/reshape_view/device/reshape_rm
      };
  
      const KernelSpec::RuntimeArgSchema rta_schema = {
-@@ -258,7 +298,7 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewRMProgramFactory::create_pro
+@@ -299,7 +351,7 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewRMProgramFactory::create_pro
          } else {
              const uint32_t start_of_read = read_start_page;
              uint32_t end_of_read = read_start_page + responsibility;
@@ -127,7 +163,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/reshape_view/device/reshape_rm
              uint32_t pages_for_this_core = end_of_read - start_of_read;
              uint32_t write_jump = (pages_for_this_core * source_page_size_bytes) / dest_page_size_bytes;
  
-@@ -297,6 +337,18 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewRMProgramFactory::create_pro
+@@ -338,6 +390,18 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewRMProgramFactory::create_pro
                       {"write_start_page", second_write_pos},
                       {"write_start_offset", 0u},
                       {"nop", 0u}});
@@ -146,7 +182,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/reshape_view/device/reshape_rm
              } else {
                  // Original single kernel approach
                  AddRuntimeArgsForNode(
-@@ -311,7 +363,7 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewRMProgramFactory::create_pro
+@@ -352,7 +416,7 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewRMProgramFactory::create_pro
              }
              write_start_page += write_jump;
              read_start_page = end_of_read;

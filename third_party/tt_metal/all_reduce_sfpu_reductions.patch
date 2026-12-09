@@ -20,18 +20,19 @@ diff --git ttnn/cpp/ttnn/operations/ccl/all_reduce/all_reduce.cpp ttnn/cpp/ttnn/
              }
              return tensor;
          }
-@@ -56,9 +57,8 @@ ttnn::Tensor all_reduce(
+@@ -56,9 +57,9 @@ ttnn::Tensor all_reduce(
          const auto links = num_links.value_or(ttnn::operations::ccl::common::get_num_links(*mesh_device, cluster_axis));
          return ttnn::prim::all_reduce_async(
              input_tensor, std::nullopt, *cluster_axis, *mesh_device, topology_, std::nullopt,
 -            input_tensor.dtype(), DRAM_MEMORY_CONFIG, links, subdevice_id, false, false, true);
-+            input_tensor.dtype(), DRAM_MEMORY_CONFIG, links, subdevice_id, false, false, true, reduce_type);
++            input_tensor.dtype(), DRAM_MEMORY_CONFIG, links, subdevice_id, false, false, true, std::nullopt, false,
++            reduce_type);
      }
 -    // Call the experimental all_reduce_async with Sum operation
      return ::ttnn::experimental::all_reduce_async(
          input_tensor,
          cluster_axis,
-@@ -66,7 +66,7 @@ ttnn::Tensor all_reduce(
+@@ -66,7 +67,7 @@ ttnn::Tensor all_reduce(
          std::nullopt,                       // barrier_semaphores
          std::nullopt,                       // rs_global_semaphores
          std::nullopt,                       // ag_global_semaphores
@@ -63,7 +64,7 @@ diff --git ttnn/cpp/ttnn/operations/ccl/all_reduce/all_reduce.hpp ttnn/cpp/ttnn/
 diff --git ttnn/cpp/ttnn/operations/ccl/reduce_scatter/device/reduce_scatter_device_operation.cpp ttnn/cpp/ttnn/operations/ccl/reduce_scatter/device/reduce_scatter_device_operation.cpp
 --- ttnn/cpp/ttnn/operations/ccl/reduce_scatter/device/reduce_scatter_device_operation.cpp
 +++ ttnn/cpp/ttnn/operations/ccl/reduce_scatter/device/reduce_scatter_device_operation.cpp
-@@ -301,7 +301,8 @@ ttnn::operations::ccl::ReduceScatterDeviceOperation::tensor_return_value_t reduc
+@@ -303,7 +303,8 @@ ttnn::operations::ccl::ReduceScatterDeviceOperation::tensor_return_value_t reduc
      std::optional<uint32_t> num_workers_per_link,
      std::optional<uint32_t> num_buffers_per_channel,
      const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
@@ -73,7 +74,7 @@ diff --git ttnn/cpp/ttnn/operations/ccl/reduce_scatter/device/reduce_scatter_dev
      using OperationType = ttnn::operations::ccl::ReduceScatterDeviceOperation;
      return ttnn::device_operation::launch<OperationType>(
          OperationType::operation_attributes_t{
-@@ -316,7 +317,8 @@ ttnn::operations::ccl::ReduceScatterDeviceOperation::tensor_return_value_t reduc
+@@ -318,7 +319,8 @@ ttnn::operations::ccl::ReduceScatterDeviceOperation::tensor_return_value_t reduc
              .num_workers_per_link = num_workers_per_link,
              .num_buffers_per_channel = num_buffers_per_channel,
              .compute_kernel_config = compute_kernel_config,
@@ -290,35 +291,45 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/all_reduce
 diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all_reduce_async_device_operation.cpp ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all_reduce_async_device_operation.cpp
 --- ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all_reduce_async_device_operation.cpp
 +++ ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all_reduce_async_device_operation.cpp
-@@ -322,7 +322,8 @@ ttnn::experimental::prim::AllReduceAsyncDeviceOperation::tensor_return_value_t a
-     std::optional<tt::tt_metal::SubDeviceId> subdevice_id,
-     bool use_noc1_only,
+@@ -173,6 +173,9 @@ void AllReduceAsyncDeviceOperation::validate_on_program_cache_miss(
+             input_tensor.padded_shape()[-1]);
+     }
+ 
++    TT_FATAL(
++        args.math_op == reduction_common::ReduceType::Sum || (!args.one_shot && !tensor_args.residual_tensor.has_value()),
++        "all_reduce_async max and min take no fused residual and have no one-shot mode");
+     if (tensor_args.residual_tensor.has_value()) {
+         const auto& residual = tensor_args.residual_tensor.value();
+         TT_FATAL(residual.storage_type() == StorageType::DEVICE, "Fused residual of all_reduce needs to be on device!");
+@@ -406,7 +409,8 @@ ttnn::experimental::prim::AllReduceAsyncDeviceOperation::tensor_return_value_t a
      bool use_optimal_ccl_for_llama,
--    bool fp32_dest_acc) {
-+    bool fp32_dest_acc,
+     bool fp32_dest_acc,
+     const std::optional<Tensor>& residual_tensor,
+-    bool one_shot) {
++    bool one_shot,
 +    reduction_common::ReduceType math_op) {
      using OperationType = ttnn::experimental::prim::AllReduceAsyncDeviceOperation;
      const auto& mesh_view = mesh_device.get_view();
      TT_FATAL(
-@@ -341,7 +342,8 @@ ttnn::experimental::prim::AllReduceAsyncDeviceOperation::tensor_return_value_t a
-         use_optimal_ccl_for_llama,
+@@ -426,7 +430,8 @@ ttnn::experimental::prim::AllReduceAsyncDeviceOperation::tensor_return_value_t a
          cluster_axis,
          &mesh_device,
--        fp32_dest_acc);
-+        fp32_dest_acc,
+         fp32_dest_acc,
+-        one_shot);
++        one_shot,
 +        math_op);
-     auto tensor_args = OperationType::tensor_args_t{.input_tensor = input_tensor, .buffer_tensor = buffer_tensor};
+     auto tensor_args = OperationType::tensor_args_t{
+         .input_tensor = input_tensor, .buffer_tensor = buffer_tensor, .residual_tensor = residual_tensor};
  
-     return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);
 diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all_reduce_async_device_operation.hpp ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all_reduce_async_device_operation.hpp
 --- ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all_reduce_async_device_operation.hpp
 +++ ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all_reduce_async_device_operation.hpp
-@@ -54,6 +54,7 @@ ttnn::experimental::prim::AllReduceAsyncDeviceOperation::tensor_return_value_t a
-     std::optional<tt::tt_metal::SubDeviceId> subdevice_id,
-     bool use_noc1_only,
+@@ -56,6 +56,7 @@ ttnn::experimental::prim::AllReduceAsyncDeviceOperation::tensor_return_value_t a
      bool use_optimal_ccl_for_llama,
--    bool fp32_dest_acc = false);
-+    bool fp32_dest_acc = false,
+     bool fp32_dest_acc = false,
+     const std::optional<Tensor>& residual_tensor = std::nullopt,
+-    bool one_shot = false);
++    bool one_shot = false,
 +    reduction_common::ReduceType math_op = reduction_common::ReduceType::Sum);
  
  }  // namespace ttnn::prim
@@ -333,58 +344,58 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all
  
  namespace ttnn::experimental::prim {
  
-@@ -35,6 +36,7 @@ struct AllReduceAsyncParams {
-     // preserves existing bf16 behavior; opted into per-call (e.g. the Llama LM-head all_reduce, whose
-     // ring-order-dependent bf16 sum caused per-row logit non-determinism).
-     bool fp32_dest_acc = false;
+@@ -41,6 +42,7 @@ struct AllReduceAsyncParams {
+     // so the sum is bit-identical to the default mode), and each owner line-multicasts its reduced slice into every
+     // peer's output shards. Each directed link carries about 2.5x fewer packets than the broadcast default.
+     bool one_shot = false;
 +    reduction_common::ReduceType math_op = reduction_common::ReduceType::Sum;
  
      AllReduceAsyncParams(
          uint32_t num_links,
-@@ -48,7 +50,8 @@ struct AllReduceAsyncParams {
-         bool use_optimal_ccl_for_llama,
+@@ -55,7 +57,8 @@ struct AllReduceAsyncParams {
          uint32_t cluster_axis,
          distributed::MeshDevice* mesh_device,
--        bool fp32_dest_acc = false) :
-+        bool fp32_dest_acc = false,
+         bool fp32_dest_acc = false,
+-        bool one_shot = false) :
++        bool one_shot = false,
 +        reduction_common::ReduceType math_op = reduction_common::ReduceType::Sum) :
          num_links(num_links),
          ring_size(ring_size),
          dtype(dtype),
-@@ -60,7 +63,8 @@ struct AllReduceAsyncParams {
-         use_optimal_ccl_for_llama(use_optimal_ccl_for_llama),
+@@ -68,7 +71,8 @@ struct AllReduceAsyncParams {
          cluster_axis(cluster_axis),
          mesh_device(mesh_device),
--        fp32_dest_acc(fp32_dest_acc) {}
-+        fp32_dest_acc(fp32_dest_acc),
+         fp32_dest_acc(fp32_dest_acc),
+-        one_shot(one_shot) {}
++        one_shot(one_shot),
 +        math_op(math_op) {}
  
      // Add attributes method for reflection
      auto attributes() const {
-@@ -79,6 +83,7 @@ struct AllReduceAsyncParams {
-         attrs.emplace_back("use_optimal_ccl_for_llama", use_optimal_ccl_for_llama);
+@@ -88,6 +92,7 @@ struct AllReduceAsyncParams {
          attrs.emplace_back("cluster_axis", cluster_axis);
          attrs.emplace_back("fp32_dest_acc", fp32_dest_acc);
+         attrs.emplace_back("one_shot", one_shot);
 +        attrs.emplace_back("math_op", math_op);
          return attrs;
      }
  
-@@ -96,7 +101,8 @@ struct AllReduceAsyncParams {
-         "use_optimal_ccl_for_llama",
+@@ -106,7 +111,8 @@ struct AllReduceAsyncParams {
          "cluster_axis",
          "sub_device_id",
--        "fp32_dest_acc");
-+        "fp32_dest_acc",
+         "fp32_dest_acc",
+-        "one_shot");
++        "one_shot",
 +        "math_op");
      auto attribute_values() const {
          return std::make_tuple(
              num_links,
-@@ -108,7 +114,8 @@ struct AllReduceAsyncParams {
-             use_optimal_ccl_for_llama,
+@@ -119,7 +125,8 @@ struct AllReduceAsyncParams {
              cluster_axis,
              sub_device_id,
--            fp32_dest_acc);
-+            fp32_dest_acc,
+             fp32_dest_acc,
+-            one_shot);
++            one_shot,
 +            math_op);
      }
  };
@@ -400,7 +411,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all
  #include "ttnn/operations/math.hpp"
  #include <tt-metalium/work_split.hpp>
  #include <tt-metalium/constants.hpp>
-@@ -528,8 +529,10 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
+@@ -1043,8 +1044,10 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
          reduction_compute_config.fp32_dest_acc_en = true;
          reduction_compute_config.dst_full_sync_en = true;
      }
@@ -423,7 +434,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/ker
  
  void kernel_main() {
      constexpr uint32_t cb_in0 = get_compile_time_arg_val(0);
-@@ -21,7 +22,12 @@ void kernel_main() {
+@@ -27,7 +28,12 @@ void kernel_main() {
      const uint32_t block_num_tiles = get_arg_val<uint32_t>(rt_args_idx++);
      const uint32_t copy_first_block = num_blocks % 2 != 0;
  
@@ -436,9 +447,9 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/ker
  
      CircularBuffer cb_in(cb_in0);
      CircularBuffer cb_out(cb_out0);
-@@ -45,6 +51,14 @@ void kernel_main() {
-     for (uint32_t p = 0; p < num_pack_iters; ++p) {
-         uint32_t num_tiles_to_pack = std::min(max_dst_tiles, reduce_tiles - block_num_tiles_cnt);
+@@ -60,6 +66,14 @@ void kernel_main() {
+             }
+         }
          tile_regs_acquire();
 +#ifdef REDUCE_OP
 +        const uint32_t first_tile = p * max_dst_tiles;
@@ -451,14 +462,14 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/ker
          for (uint32_t block = 0; block < num_blocks; block += 2) {
              if (copy_first_block && block == 0) {
                  // TODO: Future support
-@@ -59,6 +73,7 @@ void kernel_main() {
+@@ -74,6 +88,7 @@ void kernel_main() {
                  }
              }
          }
 +#endif
-         tile_regs_commit();
- 
-         // Pack output tiles
+         if constexpr (fuse_residual) {
+             // DEST_TO_SRCB: sum (DST) -> SrcB, residual (CB) -> SrcA, i.e. residual + sum, the same
+             // operand order as the unfused ttnn.add(residual, all_reduce_out).
 diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_common/kernels/reduce_tiles.hpp ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_common/kernels/reduce_tiles.hpp
 new file mode 100644
 --- /dev/null
@@ -830,7 +841,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_asyn
      /**
       * Line Reduce Scatter
       *
-@@ -1376,7 +1386,9 @@ ReduceScatterDescriptorArtifacts build_line_reduce_scatter_minimal_async_program
+@@ -1377,7 +1387,9 @@ ReduceScatterDescriptorArtifacts build_line_reduce_scatter_minimal_async_program
      CoreRangeSet mux_core_range_set = CoreRangeSet(mux_core_ranges);
  
      // Extract compute kernel config parameters
@@ -841,7 +852,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_asyn
      const tt::tt_metal::MathFidelity math_fidelity = compute_kernel_config.has_value()
                                                           ? ttnn::get_math_fidelity(compute_kernel_config)
                                                           : tt::tt_metal::MathFidelity::HiFi4;
-@@ -1390,6 +1402,10 @@ ReduceScatterDescriptorArtifacts build_line_reduce_scatter_minimal_async_program
+@@ -1391,6 +1403,10 @@ ReduceScatterDescriptorArtifacts build_line_reduce_scatter_minimal_async_program
      uint32_t max_scatter_write_pages = 2;
      uint32_t tiles_to_write_per_packet = std::min(num_pages_per_packet, max_scatter_write_pages);
      uint32_t tile_granularity = std::min(4 * num_pages_per_packet, max_dst_size);
@@ -852,7 +863,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_asyn
      uint32_t cb_num_pages = 3 * tile_granularity;  // triple buffering
      tt::DataFormat df = tt::tt_metal::datatype_to_dataformat_converter(input_tensor.dtype());
  
-@@ -1665,6 +1681,8 @@ ReduceScatterDescriptorArtifacts build_line_reduce_scatter_minimal_async_program
+@@ -1666,6 +1682,8 @@ ReduceScatterDescriptorArtifacts build_line_reduce_scatter_minimal_async_program
              slice_Wt,
              runtime_rows)};
  
@@ -861,7 +872,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_asyn
      std::string sender_reduce_kernel_path =
          normalized_dim == 0 ? "ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/"
                                "device/kernels/dim_zero_line_reduction.cpp"
-@@ -1889,7 +1907,8 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
+@@ -1890,7 +1908,8 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
      std::optional<uint32_t> num_workers_per_direction_opt,
      std::optional<uint32_t> num_buffers_per_channel,
      CoreCoord core_grid_offset,
@@ -871,7 +882,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_asyn
      return ::ttnn::build_ring_reduce_scatter_minimal_async_program_descriptor(
          desc,
          input_tensor,
-@@ -1913,7 +1932,8 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
+@@ -1914,7 +1933,8 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
          num_workers_per_direction_opt,
          num_buffers_per_channel,
          core_grid_offset,
@@ -881,7 +892,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_asyn
  }
  
  void apply_ring_reduce_scatter_semaphore_args(
-@@ -1947,7 +1967,8 @@ ReduceScatterDescriptorArtifacts build_line_reduce_scatter_minimal_async_program
+@@ -1948,7 +1968,8 @@ ReduceScatterDescriptorArtifacts build_line_reduce_scatter_minimal_async_program
      std::optional<uint32_t> num_workers_per_direction_opt,
      std::optional<uint32_t> num_buffers_per_channel,
      CoreCoord core_grid_offset,
@@ -891,7 +902,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_asyn
      return ::ttnn::build_line_reduce_scatter_minimal_async_program_descriptor(
          desc,
          input_tensor,
-@@ -1971,7 +1992,8 @@ ReduceScatterDescriptorArtifacts build_line_reduce_scatter_minimal_async_program
+@@ -1972,7 +1993,8 @@ ReduceScatterDescriptorArtifacts build_line_reduce_scatter_minimal_async_program
          num_workers_per_direction_opt,
          num_buffers_per_channel,
          core_grid_offset,
@@ -901,7 +912,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_asyn
  }
  
  namespace {
-@@ -2061,7 +2083,8 @@ tt::tt_metal::WorkloadDescriptor build_workload_descriptor(
+@@ -2062,7 +2084,8 @@ tt::tt_metal::WorkloadDescriptor build_workload_descriptor(
              operation_attributes.num_workers_per_link,
              operation_attributes.num_buffers_per_channel,
              CoreCoord(0, 0),

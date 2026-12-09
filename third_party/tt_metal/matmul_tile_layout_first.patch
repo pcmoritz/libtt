@@ -1,7 +1,7 @@
 diff --git ttnn/cpp/ttnn/operations/matmul/matmul.cpp ttnn/cpp/ttnn/operations/matmul/matmul.cpp
 --- ttnn/cpp/ttnn/operations/matmul/matmul.cpp
 +++ ttnn/cpp/ttnn/operations/matmul/matmul.cpp
-@@ -247,6 +247,12 @@
+@@ -325,6 +325,12 @@ static ttnn::Tensor bound_matmul(
              bias);
      }
  
@@ -11,6 +11,6 @@ diff --git ttnn/cpp/ttnn/operations/matmul/matmul.cpp ttnn/cpp/ttnn/operations/m
 +        input_tensor_a.layout() == Layout::TILE && input_tensor_b.layout() == Layout::TILE,
 +        "Inputs to matmul must be tilized");
 +
-     //----------------------------------------------------------------------------------------------
-     // The following code is replicated from matmul_op.cpp and helps determine the program config
-     auto matmul_struct =
+     if (auto aligned = detail::align_batch_ranks(input_tensor_a, input_tensor_b)) {
+         return bound_matmul(aligned->first, aligned->second, bias, parameters, optional_output_tensor);
+     }

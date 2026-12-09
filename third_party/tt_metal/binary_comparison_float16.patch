@@ -1,7 +1,7 @@
 diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_binary_comp.h tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_binary_comp.h
 --- tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_binary_comp.h
 +++ tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_binary_comp.h
-@@ -181,6 +181,65 @@ inline void calculate_binary_comp_fp32(const uint dst_index_in0, const uint dst_
+@@ -182,6 +182,65 @@ inline void calculate_binary_comp_fp32(const uint dst_index_in0, const uint dst_
      }
  }
  
@@ -70,7 +70,7 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_bi
 diff --git tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_binary_comp.h tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_binary_comp.h
 --- tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_binary_comp.h
 +++ tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_binary_comp.h
-@@ -185,6 +185,65 @@ inline void calculate_binary_comp_fp32(const uint dst_index_in0, const uint dst_
+@@ -186,6 +186,65 @@ inline void calculate_binary_comp_fp32(const uint dst_index_in0, const uint dst_
      }
  }
  
@@ -139,11 +139,12 @@ diff --git tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_
 diff --git tt_metal/hw/inc/api/compute/eltwise_binary_sfpu.h tt_metal/hw/inc/api/compute/eltwise_binary_sfpu.h
 --- tt_metal/hw/inc/api/compute/eltwise_binary_sfpu.h
 +++ tt_metal/hw/inc/api/compute/eltwise_binary_sfpu.h
-@@ -256,6 +256,78 @@ ALWI void ge_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
-         odst,
+@@ -288,6 +288,81 @@ ALWI void ge_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
          VectorMode::RC)));
  }
-+
+ 
++// FLOAT16 comparisons (Wormhole and Blackhole only).
++#ifndef ARCH_QUASAR
 +ALWI void eq_binary_tile_float16(uint32_t idst0, uint32_t idst1, uint32_t odst) {
 +    MATH((SFPU_BINARY_CALL(
 +        DST_SYNC_MODE,
@@ -215,14 +216,16 @@ diff --git tt_metal/hw/inc/api/compute/eltwise_binary_sfpu.h tt_metal/hw/inc/api
 +        odst,
 +        VectorMode::RC)));
 +}
- #endif
- 
++#endif  // !ARCH_QUASAR
++
  /**
+  * Please refer to documentation for any_init.
+  */
 diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_device_operation.cpp ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_device_operation.cpp
 --- ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_device_operation.cpp
 +++ ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_device_operation.cpp
-@@ -48,7 +48,8 @@ void validate_fast_and_approximate_mode(
-         "Use ttnn.subtract with swapped operands, or leave fast_and_approximate_mode unset (or pass true).");
+@@ -43,7 +43,8 @@ void validate_fast_and_approximate_mode(
+         output_dtype);
  }
  
 -bool is_binary_sfpu_op(BinaryOpType val, DataType a, DataType b, bool fast_and_approximate_mode = false) {
@@ -231,7 +234,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_device_op
      using enum BinaryOpType;
      using enum DataType;
      switch (val) {
-@@ -79,7 +80,10 @@ bool is_binary_sfpu_op(BinaryOpType val, DataType a, DataType b, bool fast_and_a
+@@ -76,7 +77,10 @@ bool is_binary_sfpu_op(BinaryOpType val, DataType a, DataType b, bool fast_and_a
          case GT:
          case LT:
          case GE:
@@ -243,10 +246,10 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_device_op
          case LCM:
          case GCD: return (a == INT32 && b == INT32);
          case LEFT_SHIFT:
-@@ -671,8 +675,9 @@ ttnn::operations::binary_ng::BinaryNgDeviceOperation::tensor_return_value_t bina
+@@ -721,8 +725,9 @@ ttnn::operations::binary_ng::BinaryNgDeviceOperation::tensor_return_value_t bina
+         binary_op_type,
          fast_and_approximate_mode,
-         output_tensor ? output_tensor->dtype() : output_dtype.value_or(dtype_a),
-         input_tensor_a.device()->arch());
+         output_tensor ? output_tensor->dtype() : output_dtype.value_or(dtype_a));
 +    DataType dtype_c = output_tensor.has_value() ? output_tensor->dtype() : output_dtype.value_or(dtype_a);
      bool is_sfpu_op = (ttnn::operations::binary_ng::utils::is_binary_sfpu_op(
 -        binary_op_type, dtype_a, dtype_b, fast_and_approximate_mode.value_or(false)));
@@ -254,10 +257,10 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_device_op
      bool is_quant_op = ttnn::operations::binary::utils::is_quant_op(binary_op_type);
      bool is_where_op =
          (binary_op_type == ttnn::operations::binary_ng::BinaryOpType::WHERE_TTS ||
-@@ -848,8 +853,9 @@ ttnn::operations::binary_ng::BinaryNgDeviceOperation::tensor_return_value_t bina
+@@ -902,8 +907,9 @@ ttnn::operations::binary_ng::BinaryNgDeviceOperation::tensor_return_value_t bina
+         binary_op_type,
          fast_and_approximate_mode,
-         output_tensor ? output_tensor->dtype() : output_dtype.value_or(dtype_a),
-         input_tensor_a.device()->arch());
+         output_tensor ? output_tensor->dtype() : output_dtype.value_or(dtype_a));
 +    DataType dtype_c = output_tensor.has_value() ? output_tensor->dtype() : output_dtype.value_or(dtype_a);
      bool is_sfpu_op = (ttnn::operations::binary_ng::utils::is_binary_sfpu_op(
 -        binary_op_type, dtype_a, dtype_a, fast_and_approximate_mode.value_or(false)));
@@ -268,7 +271,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_device_op
 diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_factory.cpp ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_factory.cpp
-@@ -953,6 +953,14 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
+@@ -979,6 +979,14 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
                              !is_block_float(a_dtype))                ? a_dtype
                                                                      : DataType::BFLOAT16;
      const auto c_dtype = c.dtype();
@@ -282,8 +285,8 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_f
 +         operation_attributes.binary_op_type == BinaryOpType::GE);
      // Int8 input (dequant/requant operand A) is read through the UInt8 unpacker.
      const auto a_data_format = cb_dataformat_for(a_dtype);
-     const auto b_data_format = datatype_to_dataformat_converter(b_dtype);
-@@ -1125,8 +1133,9 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
+     const auto b_data_format = cb_dataformat_for(b_dtype);
+@@ -1182,8 +1190,9 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
      // tiles a compute batch may hold in DST (below), not only the compute kernel config.
      const bool fp32_dest_acc_en =
          c_data_format == tt::DataFormat::UInt32 || c_data_format == tt::DataFormat::Int32 ||
@@ -295,7 +298,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_f
          c_data_format == tt::DataFormat::Float32 || a_data_format == tt::DataFormat::Float32 ||
          b_data_format == tt::DataFormat::Float32 ||
          (a_data_format == tt::DataFormat::Int32 && b_data_format == tt::DataFormat::Int32) ||
-@@ -1361,7 +1370,7 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
+@@ -1418,7 +1427,7 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
      std::vector<tt::tt_metal::UnpackToDestMode> unpack_to_dest_mode(
          NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
  
@@ -307,7 +310,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_f
 diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_utils.cpp ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_utils.cpp
 --- ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_utils.cpp
 +++ ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_utils.cpp
-@@ -550,6 +550,9 @@ std::pair<std::string, std::string> get_sfpu_init_fn(OpConfig::SfpuBinaryOp sfpu
+@@ -565,6 +565,9 @@ std::pair<std::string, std::string> get_sfpu_init_fn(OpConfig::SfpuBinaryOp sfpu
                      fmt::format("lt_int_tile_init<DataFormat::{}>();", *int_data_format),
                      fmt::format("lt_int_tile<DataFormat::{}>", *int_data_format)};
              }
@@ -317,7 +320,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_utils.cpp
              return {"lt_binary_tile_init();", "lt_binary_tile"};
          case GT:
              if (int_data_format) {
-@@ -557,6 +560,9 @@ std::pair<std::string, std::string> get_sfpu_init_fn(OpConfig::SfpuBinaryOp sfpu
+@@ -572,6 +575,9 @@ std::pair<std::string, std::string> get_sfpu_init_fn(OpConfig::SfpuBinaryOp sfpu
                      fmt::format("gt_int_tile_init<DataFormat::{}>();", *int_data_format),
                      fmt::format("gt_int_tile<DataFormat::{}>", *int_data_format)};
              }
@@ -327,7 +330,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_utils.cpp
              return {"gt_binary_tile_init();", "gt_binary_tile"};
          case GE:
              if (int_data_format) {
-@@ -564,6 +570,9 @@ std::pair<std::string, std::string> get_sfpu_init_fn(OpConfig::SfpuBinaryOp sfpu
+@@ -579,6 +585,9 @@ std::pair<std::string, std::string> get_sfpu_init_fn(OpConfig::SfpuBinaryOp sfpu
                      fmt::format("ge_int_tile_init<DataFormat::{}>();", *int_data_format),
                      fmt::format("ge_int_tile<DataFormat::{}>", *int_data_format)};
              }
@@ -337,7 +340,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_utils.cpp
              return {"ge_binary_tile_init();", "ge_binary_tile"};
          case LE:
              if (int_data_format) {
-@@ -571,6 +580,9 @@ std::pair<std::string, std::string> get_sfpu_init_fn(OpConfig::SfpuBinaryOp sfpu
+@@ -586,6 +595,9 @@ std::pair<std::string, std::string> get_sfpu_init_fn(OpConfig::SfpuBinaryOp sfpu
                      fmt::format("le_int_tile_init<DataFormat::{}>();", *int_data_format),
                      fmt::format("le_int_tile<DataFormat::{}>", *int_data_format)};
              }
@@ -347,7 +350,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_utils.cpp
              return {"le_binary_tile_init();", "le_binary_tile"};
          case EQ:
              if (int_data_format) {
-@@ -578,6 +590,9 @@ std::pair<std::string, std::string> get_sfpu_init_fn(OpConfig::SfpuBinaryOp sfpu
+@@ -593,6 +605,9 @@ std::pair<std::string, std::string> get_sfpu_init_fn(OpConfig::SfpuBinaryOp sfpu
                      fmt::format("eq_int_tile_init<DataFormat::{}>();", *int_data_format),
                      fmt::format("eq_int_tile<DataFormat::{}>", *int_data_format)};
              }
@@ -357,7 +360,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_utils.cpp
              return {"eq_binary_tile_init();", "eq_binary_tile"};
          case NE:
              if (int_data_format) {
-@@ -585,6 +600,9 @@ std::pair<std::string, std::string> get_sfpu_init_fn(OpConfig::SfpuBinaryOp sfpu
+@@ -600,6 +615,9 @@ std::pair<std::string, std::string> get_sfpu_init_fn(OpConfig::SfpuBinaryOp sfpu
                      fmt::format("ne_int_tile_init<DataFormat::{}>();", *int_data_format),
                      fmt::format("ne_int_tile<DataFormat::{}>", *int_data_format)};
              }

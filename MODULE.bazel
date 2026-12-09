@@ -236,20 +236,20 @@ http_archive(
     name = "tt_umd",
     build_file = "//third_party/tt_umd:BUILD.overlay.bazel",
     patches = ["//third_party/tt_umd:remove_initial_exec_tls.patch"],
-    sha256 = "6e84b955ca2b00285911f059827b0764d673b324c409f91cb3bdb3078fdecfe4",
-    strip_prefix = "tt-umd-5da9fe5a5f5652a204ce1c54672d6c15beb92a5c",
+    sha256 = "0361541f37e6c54e57ba0aea9ec699750239aa793541ab06039e56183700e4d5",
+    strip_prefix = "tt-umd-8ed0e4d832f400536cb2e9616162b0284faf1d19",
     urls = [
-        "https://github.com/tenstorrent/tt-umd/archive/5da9fe5a5f5652a204ce1c54672d6c15beb92a5c.tar.gz",
+        "https://github.com/tenstorrent/tt-umd/archive/8ed0e4d832f400536cb2e9616162b0284faf1d19.tar.gz",
     ],
 )
 
 http_archive(
     name = "sfpi",
     build_file = "//third_party/sfpi:BUILD.overlay.bazel",
-    sha256 = "f74bb1f4a5525f679cc92c2d0a3b86f32b3efa08f9279623123dd598f59bf6ad",
+    sha256 = "e66f4452a3cb50ed1477e690e5af1e2dbdc06894c2472e11dc91c8038a9d1d9e",
     strip_prefix = "sfpi",
     urls = [
-        "https://github.com/tenstorrent/sfpi/releases/download/7.95.0/sfpi_7.95.0_x86_64_debian.txz",
+        "https://github.com/tenstorrent/sfpi/releases/download/7.96.0/sfpi_7.96.0_x86_64_debian.txz",
     ],
 )
 
@@ -269,7 +269,7 @@ http_archive(
 http_archive(
     name = "tt_metal",
     build_file = "//third_party/tt_metal:BUILD.overlay.bazel",
-    # tt-mlir selects cffd175; libtt runs ahead of it, at 4cb76108 (2026-11-18). 334f0f9 brought the moe_compute
+    # tt-mlir selects cffd175; libtt runs ahead of it, at 172b0308 (2026-11-23). 334f0f9 brought the moe_compute
     # kernels with clamped SiLU, FP32 DEST and math fidelity options (tenstorrent/tt-metal#59729) and the
     # ProgramDescriptor ops (#59655).
     patches = [
@@ -410,10 +410,10 @@ http_archive(
         "//third_party/tt_metal:binary_pow_nan.patch",
         "//third_party/tt_metal:matmul_mcast_tail_fp8.patch",
     ],
-    sha256 = "ab502b05c1097bf34de7795dc833d7ba12e8f2f00ec65788c3b95411bafbb37a",
-    strip_prefix = "tt-metal-4cb7610841d673a17e346f8c8c85a0546573b6f7",
+    sha256 = "f0d49902a523baf5b2a4f90b8b3b1ac6504776b31cce5a9ce0340a1709bd6eb6",
+    strip_prefix = "tt-metal-172b03088d3863f18dbfa2ab4a62ac52aa554fa7",
     urls = [
-        "https://github.com/tenstorrent/tt-metal/archive/4cb7610841d673a17e346f8c8c85a0546573b6f7.tar.gz",
+        "https://github.com/tenstorrent/tt-metal/archive/172b03088d3863f18dbfa2ab4a62ac52aa554fa7.tar.gz",
     ],
 )
 

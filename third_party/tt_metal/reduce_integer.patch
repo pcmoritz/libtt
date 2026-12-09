@@ -213,7 +213,7 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_re
 diff --git tt_metal/hw/inc/api/compute/compute_kernel_api.h tt_metal/hw/inc/api/compute/compute_kernel_api.h
 --- tt_metal/hw/inc/api/compute/compute_kernel_api.h
 +++ tt_metal/hw/inc/api/compute/compute_kernel_api.h
-@@ -797,16 +797,24 @@ ALWI void sfpu_reduce(uint32_t idst, uint32_t ct_dim = 1, uint32_t rt_dim = 1) {
+@@ -818,16 +818,24 @@ ALWI void sfpu_reduce(uint32_t idst, uint32_t ct_dim = 1, uint32_t rt_dim = 1) {
      static_assert(
          reduce_dim == ReduceDim::REDUCE_COL ||
              (reduce_dim == ReduceDim::REDUCE_ROW &&
@@ -242,7 +242,7 @@ diff --git tt_metal/hw/inc/api/compute/compute_kernel_api.h tt_metal/hw/inc/api/
  
      // This kernel is optimized for 32x32 tiles and uses RC_custom vector mode for custom reduction
  #ifdef ARCH_QUASAR
-@@ -846,8 +854,12 @@ template <PoolType pool_type, DataFormat format, bool is_fp32_dest_acc_en = DST_
+@@ -867,8 +875,12 @@ template <PoolType pool_type, DataFormat format, bool is_fp32_dest_acc_en = DST_
  ALWI void sfpu_reduce_init() {
      static_assert(
          pool_type == PoolType::SUM || pool_type == PoolType::AVG || pool_type == PoolType::MAX ||
@@ -288,7 +288,7 @@ diff --git tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_defs.h tt_metal/tt-llk
 diff --git ttnn/cpp/ttnn/kernel_lib/reduce_helpers_common.hpp ttnn/cpp/ttnn/kernel_lib/reduce_helpers_common.hpp
 --- ttnn/cpp/ttnn/kernel_lib/reduce_helpers_common.hpp
 +++ ttnn/cpp/ttnn/kernel_lib/reduce_helpers_common.hpp
-@@ -51,12 +51,23 @@ constexpr bool is_sfpu_reduce_path() {
+@@ -57,6 +57,15 @@ constexpr bool is_sfpu_reduce_path() {
      return (reduce_dim == ckernel::ReduceDim::REDUCE_ROW || reduce_dim == ckernel::ReduceDim::REDUCE_COL) &&
             data_format == DataFormat::Float16_b && pool_type == ckernel::PoolType::MIN;
  #else
@@ -304,15 +304,6 @@ diff --git ttnn/cpp/ttnn/kernel_lib/reduce_helpers_common.hpp ttnn/cpp/ttnn/kern
      if constexpr (
          pool_type != ckernel::PoolType::MAX && pool_type != ckernel::PoolType::SUM &&
          pool_type != ckernel::PoolType::MIN) {
-         return false;
-     }
--    if constexpr (data_format != DataFormat::Int32) {
-+    // UInt32 MAX/MIN use the Int32 kernels, which order UInt32 as unsigned by flipping bit 31.
-+    constexpr bool uint32_max_min = data_format == DataFormat::UInt32 && pool_type != ckernel::PoolType::SUM;
-+    if constexpr (data_format != DataFormat::Int32 && !uint32_max_min) {
-         // pool_type is already narrowed to MAX/SUM/MIN above and all three have an SFPU fold.
-         if constexpr (data_format == DataFormat::Float16_b) {
-             if constexpr (pool_type != ckernel::PoolType::MIN) {
 diff --git ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.inl ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.inl
 --- ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.inl
 +++ ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.inl
@@ -324,56 +315,12 @@ diff --git ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.inl ttnn/cpp/ttnn/ker
  #include "api/compute/eltwise_binary_sfpu.h"
  #include "api/compute/binary_max_min.h"
  #include "api/compute/compute_kernel_api.h"
-@@ -30,6 +31,10 @@ template <DataFormat format>
- ALWI void sfpu_reduce_max_fold_init() {
-     if constexpr (format == DataFormat::Int32) {
-         binary_max_int32_tile_init();
-+#ifndef ARCH_QUASAR  // Quasar's DataFormat has no UInt32
-+    } else if constexpr (format == DataFormat::UInt32) {
-+        binary_max_uint32_tile_init();
-+#endif
-     } else {
-         binary_max_tile_init();
-     }
-@@ -39,6 +44,10 @@ template <DataFormat format>
- ALWI void sfpu_reduce_max_fold_tile(uint32_t a, uint32_t b, uint32_t out) {
-     if constexpr (format == DataFormat::Int32) {
-         binary_max_int32_tile(a, b, out);
-+#ifndef ARCH_QUASAR  // Quasar's DataFormat has no UInt32
-+    } else if constexpr (format == DataFormat::UInt32) {
-+        binary_max_uint32_tile(a, b, out);
-+#endif
-     } else {
-         binary_max_tile(a, b, out);
-     }
-@@ -49,6 +58,10 @@ template <DataFormat format>
- ALWI void sfpu_reduce_min_fold_init() {
-     if constexpr (format == DataFormat::Int32) {
-         binary_min_int32_tile_init();
-+#ifndef ARCH_QUASAR  // Quasar's DataFormat has no UInt32
-+    } else if constexpr (format == DataFormat::UInt32) {
-+        binary_min_uint32_tile_init();
-+#endif
-     } else {
-         binary_min_tile_init();
-     }
-@@ -58,6 +71,10 @@ template <DataFormat format>
- ALWI void sfpu_reduce_min_fold_tile(uint32_t a, uint32_t b, uint32_t out) {
-     if constexpr (format == DataFormat::Int32) {
-         binary_min_int32_tile(a, b, out);
-+#ifndef ARCH_QUASAR  // Quasar's DataFormat has no UInt32
-+    } else if constexpr (format == DataFormat::UInt32) {
-+        binary_min_uint32_tile(a, b, out);
-+#endif
-     } else {
-         binary_min_tile(a, b, out);
-     }
-@@ -92,14 +109,20 @@ ALWI void sfpu_reduce_sum_fold_tile(uint32_t a, uint32_t b, uint32_t out) {
+@@ -118,14 +119,20 @@ ALWI void sfpu_reduce_sum_fold_tile(uint32_t a, uint32_t b, uint32_t out) {
      }
  }
  
 -// Pool-type dispatched cross-tile fold init (MAX -> binary_max, MIN -> binary_min, SUM -> add).
--// Used by compute_kernel_lib::reduce() for the Int32 SFPU path and for accurate fp32 reduces.
+-// Used by compute_kernel_lib::reduce() for the integer SFPU path and for accurate fp32 reduces.
 +// Pool-type dispatched cross-tile fold init (MAX -> binary_max, MIN -> binary_min, SUM -> add,
 +// AND/OR/XOR -> the bitwise op). Used by compute_kernel_lib::reduce() for the integer SFPU path and
 +// for accurate fp32 reduces.
@@ -391,7 +338,7 @@ diff --git ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.inl ttnn/cpp/ttnn/ker
      } else {
          sfpu_reduce_max_fold_init<format>();
      }
-@@ -118,6 +141,14 @@ ALWI void sfpu_copy_and_fold(
+@@ -144,6 +151,14 @@ ALWI void sfpu_copy_and_fold(
              sfpu_reduce_sum_fold_tile<format>(dst_idx, work_dst, dst_idx);
          } else if constexpr (pool_type == PoolType::MIN) {
              sfpu_reduce_min_fold_tile<format>(dst_idx, work_dst, dst_idx);
@@ -423,25 +370,16 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/common.hpp ttnn/cpp
  
  enum class ReduceOpDim { H, W, HW };
  
-@@ -72,12 +77,18 @@ inline uint32_t dense_rm_padding_identity_bits(tt::DataFormat df, tt::tt_metal::
+@@ -78,6 +83,9 @@ inline bool is_int_reduce_dtype(tt::tt_metal::DataType dtype) {
  inline bool use_sfpu_reduce_path(
      tt::tt_metal::DataType dtype, tt::tt_metal::ReduceOpMath math_op, bool use_sfpu_reduce = false) {
      using tt::tt_metal::ReduceOpMath;
 +    if (tt::tt_metal::is_bitwise_reduce_math(math_op)) {
 +        return dtype == tt::tt_metal::DataType::INT32 || dtype == tt::tt_metal::DataType::UINT32;
 +    }
-     if (dtype == tt::tt_metal::DataType::INT32) {
+     if (is_int_reduce_dtype(dtype)) {
          return math_op == ReduceOpMath::MAX || math_op == ReduceOpMath::SUM || math_op == ReduceOpMath::MIN;
      }
-     if (dtype == tt::tt_metal::DataType::BFLOAT16) {
-         return math_op == ReduceOpMath::MIN;
-     }
-+    if (dtype == tt::tt_metal::DataType::UINT32) {
-+        return math_op == ReduceOpMath::MAX || math_op == ReduceOpMath::MIN;
-+    }
-     return use_sfpu_reduce && dtype == tt::tt_metal::DataType::FLOAT32 &&
-            (math_op == ReduceOpMath::SUM || math_op == ReduceOpMath::MAX || math_op == ReduceOpMath::MIN);
- }
 diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op.cpp ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op.cpp
 --- ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op.cpp
 +++ ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op.cpp
@@ -455,7 +393,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op.cpp ttnn/
          default: defines["REDUCE_OP"] = "ckernel::PoolType::SUM"; break;
      }
      defines["REDUCE_DIM"] = reduce_dim_str;
-@@ -73,13 +76,19 @@ std::map<std::string, std::string> get_defines(
+@@ -73,9 +76,12 @@ std::map<std::string, std::string> get_defines(
  
  // Padding identity for the pre-reduce tilize, mirroring get_pad_value() in generic_reductions.cpp.
  static ttnn::PadValue get_tilize_pad_value(tt::tt_metal::ReduceOpMath reduce_math, tt::tt_metal::DataType dtype) {
@@ -469,56 +407,19 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op.cpp ttnn/
              case tt::tt_metal::ReduceOpMath::MIN: return ttnn::PadValue{uint32_t{0x7FFFFFFF}};  // INT32_MAX
              default: return ttnn::PadValue{uint32_t{0}};
          }
-     }
-+    if (dtype == tt::tt_metal::DataType::UINT32) {
-+        return ttnn::PadValue{reduce_math == tt::tt_metal::ReduceOpMath::MIN ? uint32_t{0xFFFFFFFF} : uint32_t{0}};
-+    }
-     return ttnn::PadValue{ttnn::prim::get_reduce_pad_value(reduce_math)};
- }
- 
-@@ -290,7 +299,7 @@ Tensor reduce(
-     // bfloat8_b and fast-mode fp32. Accurate fp32 MIN and bf16 MIN drive the LLK MIN
-     // reduce directly (like Int32 MIN) and must skip that lowering.
-     if (reduce_math == tt::tt_metal::ReduceOpMath::MIN && input_tensor.dtype() != tt::tt_metal::DataType::INT32 &&
--        !use_sfpu_fp32_min && !use_sfpu_bf16_min) {
-+        input_tensor.dtype() != tt::tt_metal::DataType::UINT32 && !use_sfpu_fp32_min && !use_sfpu_bf16_min) {
-         TT_FATAL(
-             !is_mx(input_tensor.dtype()),
-             "ttnn.min is not supported for MX inputs: the -MAX(-x) lowering copies tiles back out of a bf16 scratch "
-@@ -327,7 +336,9 @@ Tensor reduce(
-         ((prepared_input.dtype() == tt::tt_metal::DataType::INT32 &&
+@@ -333,7 +339,7 @@ Tensor reduce(
+         ((ttnn::prim::is_int_reduce_dtype(prepared_input.dtype()) &&
            (reduce_math == tt::tt_metal::ReduceOpMath::MAX || reduce_math == tt::tt_metal::ReduceOpMath::SUM ||
             reduce_math == tt::tt_metal::ReduceOpMath::MIN)) ||
 -         use_sfpu_reduce);
-+         (prepared_input.dtype() == tt::tt_metal::DataType::UINT32 &&
-+          (reduce_math == tt::tt_metal::ReduceOpMath::MAX || reduce_math == tt::tt_metal::ReduceOpMath::MIN)) ||
 +         tt::tt_metal::is_bitwise_reduce_math(reduce_math) || use_sfpu_reduce);
      const bool decomposes_hw = is_multicore_hw || use_two_step_hw_sfpu_reduce;
  
      // A decomposed HW reduce applies the scalar on its H half, so derive the mode for H.
-diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_device_operation.cpp ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_device_operation.cpp
---- ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_device_operation.cpp
-+++ ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_device_operation.cpp
-@@ -133,9 +133,13 @@ void ReduceDeviceOperation::validate_on_program_cache_miss(
-         }
-         // INT32 MIN/MAX/SUM is supported via the SFPU reduce path (format deduced from the input CB
-         // in compute_kernel_lib::reduce). See common.hpp.
--        const bool is_int32_sfpu_reduce = tensor_args.dtype() == DataType::INT32 &&
-+        // Bitwise AND, OR and XOR take UINT32 too, on the same SFPU integer path.
-+        const bool is_bitwise_uint32 = tensor_args.dtype() == DataType::UINT32 &&
-+                                       tt::tt_metal::is_bitwise_reduce_math(operation_attributes.math_op);
-+        const bool is_int32_sfpu_reduce = (tensor_args.dtype() == DataType::INT32 || is_bitwise_uint32) &&
-                                           use_sfpu_reduce_path(tensor_args.dtype(), operation_attributes.math_op);
--        // UINT32 is not accepted here. ttnn.sum/max/min convert UINT32 to INT32 before reaching this op.
-+        // Other UINT32 reductions are not accepted here. ttnn.sum/max/min convert UINT32 to INT32 before reaching
-+        // this op.
-         // MX (Quasar): the unpacker expands MX tiles to Float16_b, the FPU reduces them like bf16, and the packer
-         // converts back for an MX output; the scaler ring stays Float16_b.
-         TT_FATAL(
 diff --git ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp
 --- ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp
 +++ ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp
-@@ -96,26 +96,46 @@ std::pair<ttsl::SmallVector<int>, ttsl::SmallVector<int>> split_height_width_dim
+@@ -96,20 +96,36 @@ std::pair<ttsl::SmallVector<int>, ttsl::SmallVector<int>> split_height_width_dim
      return {non_height_width_dims, height_width_dims};
  }
  
@@ -558,45 +459,22 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp ttn
          }
          if (reduce_type == reduction_common::ReduceType::Min) {
              return std::bit_cast<float>(static_cast<uint32_t>(0x7FFFFFFFu));  // INT32_MAX
-         }
-         return 0.0f;
-     }
-+    // UINT32 max/min: likewise carried as bit patterns.
-+    if (dtype == tt::tt_metal::DataType::UINT32) {
-+        return std::bit_cast<float>(reduce_type == reduction_common::ReduceType::Min ? 0xFFFFFFFFu : 0u);
-+    }
- 
-     return reduce_type == reduction_common::ReduceType::Max
-                ? -std::numeric_limits<float>::infinity()
-@@ -210,8 +230,17 @@ static Tensor reduce_impl(
- 
-                     bool transpose = i_dim < rank - 2;
-                     int reduce_dim = i_dim;
-+                    // Transposes convert a UINT32 pad value numerically, so it gets 0 (UINT32_MAX's bit
-+                    // pattern is NaN as a float) and the typed identity is refilled below.
-+                    const bool is_uint32 = output_tensor.dtype() == tt::tt_metal::DataType::UINT32;
-+                    const float transpose_pad = is_uint32 ? 0.0f : pad_value;
+@@ -226,10 +242,12 @@ static Tensor reduce_impl(
                      if (transpose) {
--                        output_tensor = ttnn::transpose(output_tensor, i_dim, -2, memory_config, pad_value);
-+                        output_tensor = ttnn::transpose(output_tensor, i_dim, -2, memory_config, transpose_pad);
-+                        if (is_bitwise_reduce_type(reduce_type) || is_uint32) {
-+                            // Transposes pad UINT32 numerically, which cannot express all ones.
-+                            output_tensor = ttnn::fill_implicit_tile_padding(
-+                                output_tensor, ttnn::PadValue{std::bit_cast<uint32_t>(pad_value)});
-+                        }
+                         output_tensor = ttnn::transpose(output_tensor, i_dim, -2, memory_config, transpose_pad_value);
                          reduce_dim = rank - 2;
-                     }
-                     // Only the smallest-axis sub-step ends the chain; earlier sub-steps stay in fp32.
-@@ -244,7 +273,7 @@ static Tensor reduce_impl(
-                             /*fast_and_approximate_mode=*/fast_and_approximate_mode);
-                     }
-                     if (transpose) {
--                        output_tensor = ttnn::transpose(output_tensor, i_dim, -2, memory_config, pad_value);
-+                        output_tensor = ttnn::transpose(output_tensor, i_dim, -2, memory_config, transpose_pad);
-                     }
-                 }
-             }
-@@ -252,7 +281,8 @@ static Tensor reduce_impl(
+-                        if (reduce_type == reduction_common::ReduceType::Min && is_uint32_input &&
++                        if (((reduce_type == reduction_common::ReduceType::Min && is_uint32_input) ||
++                             is_bitwise_reduce_type(reduce_type)) &&
+                             output_tensor.layout() == Layout::TILE &&
+                             output_tensor.logical_shape()[-2] % tt::constants::TILE_HEIGHT != 0) {
+-                            // The transpose padded the reduced rows with 0. Refill them with the Min identity.
++                            // The transpose padded the reduced rows with 0, or a UINT32 pad numerically (which
++                            // cannot express all ones). Refill them with the Min or bitwise identity.
+                             // A ROW_MAJOR tensor has no tile padding yet. The reduce tilizes it with UINT32_MAX.
+                             output_tensor = ttnn::fill_implicit_tile_padding(
+                                 output_tensor, ttnn::PadValue{std::bit_cast<uint32_t>(pad_value)});
+@@ -273,7 +291,8 @@ static Tensor reduce_impl(
          };
          constexpr bool linear_type = reduce_type == reduction_common::ReduceType::Sum ||
                                       reduce_type == reduction_common::ReduceType::Max ||
@@ -606,7 +484,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp ttn
          if (dim.size() == 1 || linear_type) {
              output_tensor = reduce_nd_loop(/*use_reduce_type=*/true, scalar);
          } else if constexpr (reduce_type == reduction_common::ReduceType::Mean) {
-@@ -343,6 +373,16 @@ static Tensor reduce_impl(
+@@ -364,6 +383,16 @@ static Tensor reduce_impl(
                  sub_core_grids,
                  /*negate=*/false,
                  /*fast_and_approximate_mode=*/fast_and_approximate_mode);
@@ -623,18 +501,17 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp ttn
          } else {
              TT_THROW("Unsupported reduction operation");
          }
-@@ -666,7 +706,9 @@ Tensor reduce(
+@@ -675,7 +704,8 @@ Tensor reduce(
      bool is_tiled = input_tensor_arg.layout() == TILE_LAYOUT;
-     // For INT32 the pad sentinel is carried as a raw bit pattern (see get_pad_value); pass it through
+     // For INT32/UINT32 the pad sentinel is carried as a raw bit pattern (see get_pad_value); pass it through
      // PadValue's integer arm so fill_pad reinterprets the bits rather than decoding numerically.
--    const ttnn::PadValue fill_pad_value = input_tensor_arg.dtype() == tt::tt_metal::DataType::INT32
-+    const ttnn::PadValue fill_pad_value = input_tensor_arg.dtype() == tt::tt_metal::DataType::INT32 ||
-+                                                  input_tensor_arg.dtype() == tt::tt_metal::DataType::UINT32 ||
+-    const ttnn::PadValue fill_pad_value = ttnn::prim::is_int_reduce_dtype(input_tensor_arg.dtype())
++    const ttnn::PadValue fill_pad_value = ttnn::prim::is_int_reduce_dtype(input_tensor_arg.dtype()) ||
 +                                                  is_bitwise_reduce_type(reduce_type)
                                                ? ttnn::PadValue{std::bit_cast<uint32_t>(pad_value)}
                                                : ttnn::PadValue{pad_value};
      auto input_tensor = input_tensor_arg;
-@@ -934,6 +976,36 @@ Tensor min(
+@@ -943,6 +973,36 @@ Tensor min(
          fast_and_approximate_mode);
  }
  

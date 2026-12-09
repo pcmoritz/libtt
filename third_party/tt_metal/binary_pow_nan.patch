@@ -31,22 +31,7 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_bi
  }
  
  /**
-@@ -284,8 +298,12 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_f32_(sfpi::vFloat base, sfpi::vFloat
-     // |z_hi| >= |pow| > |z_lo|.
-     sfpi::vFloat s = z_hi + z_lo;
-     sfpi::vFloat e = z_lo - (s - z_hi);
--    // vConstFloatPrgm1 holds -127 (matches the original clamp); use it directly to avoid a copy.
--    v_if(s < sfpi::vConstFloatPrgm1) {
-+    // vConstFloatPrgm1 holds -127. Everything below -126 is clamped to it, which comes out as +0
-+    // below (y = 1, out_exp = 0): those results are subnormal, and the device flushes them to 0.
-+    // Clamping only below -127 let s = -127 round to k = -127 with a negative remainder, so
-+    // out_exp was -1, which setexp wraps to 255: pow(x, 2) was NaN for x within a few ulps of
-+    // 2**-63.5.
-+    v_if(s < -126.0f) {
-         s = sfpi::vConstFloatPrgm1;
-         e = 0.0f;
-     }
-@@ -362,7 +380,7 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_f32_(sfpi::vFloat base, sfpi::vFloat
+@@ -261,7 +275,7 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_f32_(sfpi::vFloat base, sfpi::vFloat
      }
      v_endif;
  

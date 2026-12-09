@@ -130,7 +130,7 @@ diff --git ttnn/api/ttnn/tensor/tensor_ops.hpp ttnn/api/ttnn/tensor/tensor_ops.h
 diff --git ttnn/core/tensor/tensor_ops.cpp ttnn/core/tensor/tensor_ops.cpp
 --- ttnn/core/tensor/tensor_ops.cpp
 +++ ttnn/core/tensor/tensor_ops.cpp
-@@ -619,6 +619,35 @@ Tensor unchecked_reinterpret_layout(const Tensor& input_tensor, Layout target_la
+@@ -620,6 +620,35 @@ Tensor unchecked_reinterpret_layout(const Tensor& input_tensor, Layout target_la
      return Tensor(std::move(reinterpreted_storage));
  }
  
@@ -243,7 +243,7 @@ diff --git ttnn/cpp/ttnn/operations/core/to_layout/to_layout_op.cpp ttnn/cpp/ttn
 diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_device_operation.cpp ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_device_operation.cpp
 --- ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_device_operation.cpp
 +++ ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_device_operation.cpp
-@@ -66,7 +66,9 @@ bool is_binary_sfpu_op(
+@@ -60,7 +60,9 @@ bool is_binary_sfpu_op(
          case SQUARED_DIFFERENCE: return a == b && (a == FLOAT32 || a == INT32 || a == UINT32 || a == UINT16);
          case MUL:
              return !fast_and_approximate_mode || (a == b && (a == FLOAT32 || a == INT32 || a == UINT32 || a == UINT16));
@@ -257,7 +257,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_device_op
 diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_factory.cpp ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_factory.cpp
-@@ -967,12 +967,28 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
+@@ -987,12 +987,28 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
           operation_attributes.binary_op_type == BinaryOpType::GT ||
           operation_attributes.binary_op_type == BinaryOpType::LE ||
           operation_attributes.binary_op_type == BinaryOpType::GE);
@@ -271,14 +271,14 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_f
 +        (promote_narrow_float || !is_sfpu_op);
      // Int8 input (dequant/requant operand A) is read through the UInt8 unpacker.
 -    const auto a_data_format = cb_dataformat_for(a_dtype);
--    const auto b_data_format = datatype_to_dataformat_converter(b_dtype);
+-    const auto b_data_format = cb_dataformat_for(b_dtype);
 -    const auto c_data_format = datatype_to_dataformat_converter(c_dtype);
 -    // Int8 output is packed through the UInt8 packer path.
 -    const auto c_pack_data_format = cb_dataformat_for(c_dtype);
 +    const auto a_data_format =
 +        promote_narrow_float_inputs ? unary::utils::raw_16bit_sfpu_format : cb_dataformat_for(a_dtype);
 +    const auto b_data_format =
-+        promote_narrow_float_inputs ? unary::utils::raw_16bit_sfpu_format : datatype_to_dataformat_converter(b_dtype);
++        promote_narrow_float_inputs ? unary::utils::raw_16bit_sfpu_format : cb_dataformat_for(b_dtype);
 +    // Promoted SFPU and FPU operations can leave infinity in FP32 DST,
 +    // which the native FP16 packer does not preserve reliably.
 +    const auto c_data_format = promote_narrow_float || exact_fp16_binary_output
@@ -291,7 +291,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_f
  
      uint32_t a_single_tile_size = tt::tile_size(a_data_format);
      uint32_t b_single_tile_size = tt::tile_size(b_data_format);
-@@ -994,7 +1010,7 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
+@@ -1014,7 +1030,7 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
                                 ? OpConfig(op_type, std::in_place_type<OpConfig::SfpuBinaryOp>, a_dtype, op_params)
                                 : OpConfig(op_type, std::in_place_type<OpConfig::FpuBinaryOp>, a_dtype, op_params);
  
@@ -300,7 +300,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_f
  
      // Quant/requant round to nearest even for every output dtype. The init picks the clamp range:
      // [0, 255] for uint8 and [-128, 127] otherwise. The packer narrows the int32 SFPU result to uint8.
-@@ -1050,6 +1066,12 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
+@@ -1070,6 +1086,12 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
          ttsl::SmallVector<unary::EltwiseUnaryWithParam> rhs_activations = operation_attributes.rhs_activations;
          ttsl::SmallVector<unary::EltwiseUnaryWithParam> post_activations = operation_attributes.post_activations;
  
@@ -313,7 +313,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_f
          // Under a left-hand scalar the kernel evaluates op(c_1, c_0), so the mathematical
          // operands are swapped relative to the physical CBs. The caller's per-operand
          // activation lists and the op-derived preprocess steps are both stated against the
-@@ -1098,6 +1120,9 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
+@@ -1118,6 +1140,9 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
          if (op_config.postprocess.has_value()) {
              post_activations.insert(post_activations.begin(), *op_config.postprocess);
          }
@@ -321,21 +321,21 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_f
 +            post_activations.push_back(unary::utils::make_typecast(DataType::FLOAT32, c_dtype));
 +        }
  
-         bool is_integer_division =
-             (operation_attributes.binary_op_type == BinaryOpType::DIV && a_dtype == DataType::INT32 &&
-@@ -1154,9 +1179,8 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
+         // Subtract runs in an int32 lane and a negative result is not packed as its low byte. The UInt8
+         // packer returns 255 for every lane below -1. Since Torch wraps modulo 256 instead, we mask
+@@ -1197,9 +1222,8 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
          b_data_format == tt::DataFormat::Float32 ||
          (a_data_format == tt::DataFormat::Int32 && b_data_format == tt::DataFormat::Int32) ||
          (a_data_format == tt::DataFormat::UInt32 && b_data_format == tt::DataFormat::UInt32) ||
 -        // Quant SFPU kernels compute on the fp32 input in DST; keep fp32 dest
 -        // accumulation regardless of the (possibly narrow, e.g. uint8) output format.
--        operation_attributes.is_quant_op;
+-        operation_attributes.is_quant_op || int8_sub;
 +        // Quant and promoted narrow-float SFPU kernels compute on fp32 values in DST.
-+        operation_attributes.is_quant_op || promote_narrow_float_inputs;
++        operation_attributes.is_quant_op || int8_sub || promote_narrow_float_inputs;
  
      // Determine max tiles per cycle based on sharding and output data type
      // Multi-tile processing only enabled when all tensors are sharded
-@@ -1208,9 +1232,10 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
+@@ -1251,9 +1275,10 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
      }
  
      if (not compute_kernel_defines["PROCESS_LHS_ACTIVATIONS(i)"].empty()) {
@@ -349,7 +349,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_f
          uint32_t a_intermediate_single_tile_size = tt::tile_size(a_intermediate_format);
          desc.cbs.push_back(CBDescriptor{
              .total_size = a_intermediate_single_tile_size * num_tiles_per_cycle,
-@@ -1239,9 +1264,10 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
+@@ -1282,9 +1307,10 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
      }
  
      if (not compute_kernel_defines["PROCESS_RHS_ACTIVATIONS(i)"].empty()) {
@@ -363,7 +363,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_f
          uint32_t b_intermediate_single_tile_size = tt::tile_size(b_intermediate_format);
          desc.cbs.push_back(CBDescriptor{
              .total_size = b_intermediate_single_tile_size * num_tiles_per_cycle,
-@@ -1384,14 +1410,16 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
+@@ -1427,14 +1453,16 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
      std::vector<tt::tt_metal::UnpackToDestMode> unpack_to_dest_mode(
          NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
  
@@ -385,7 +385,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_f
          } else {
              unpack_to_dest_mode[src0_cb_index] = (a_dtype == DataType::FLOAT32)
                                                       ? tt::tt_metal::UnpackToDestMode::UnpackToDestFp32
-@@ -1446,7 +1474,7 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
+@@ -1489,7 +1517,7 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
      // Fall back to software broadcast for this combination - non-broadcast u16
      // relational ops and broadcasted arithmetic u16 ops (no postprocess) are
      // unaffected.
@@ -473,19 +473,20 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/unary/device/unary_program_factory.c
      if (bf16_kernel_defines) {
          unary_defines = *bf16_kernel_defines;
      }
-@@ -761,9 +787,9 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
-     // legacy's silent UnpackToSrc instead of a TT_FATAL.
+@@ -764,10 +790,9 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
      ComputeHardwareConfig::ComputeUnpackModes unpack_modes;
      auto set_unpack_mode = [&](const DFBSpecName& dfb, DataFormat df) {
--        if (operation_attributes.preserve_fp32_precision && operation_attributes.fp32_dest_acc_en) {
-+        if (operation_attributes.preserve_fp32_precision && fp32_dest_acc_en) {
+         const bool bitcast_to_float32 = ops_chain[0].type() == unary::UnaryOpType::BITCAST && df == DataFormat::Float32;
+-        if (operation_attributes.fp32_dest_acc_en &&
+-            (operation_attributes.preserve_fp32_precision || bitcast_to_float32)) {
++        if (fp32_dest_acc_en && (operation_attributes.preserve_fp32_precision || bitcast_to_float32)) {
              unpack_modes.emplace(dfb, UnpackMode::UnpackToDest);
 -        } else if (operation_attributes.fp32_dest_acc_en && df == DataFormat::Float32) {
 +        } else if (fp32_dest_acc_en && df == DataFormat::Float32) {
              unpack_modes.emplace(dfb, UnpackMode::UnpackToSrc);
          }
      };
-@@ -781,7 +807,7 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
+@@ -785,7 +810,7 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
      ComputeHardwareConfig compute_hw_config{
          .fpu_math_fidelity = tt::tt_metal::MathFidelity::HiFi4,
          .sfpu_precision_mode = math_approx_mode ? Precision::Approximate : Precision::Precise,
