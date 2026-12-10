@@ -16,7 +16,7 @@ diff --git ttnn/cpp/ttnn/kernel_lib/index_tile_dataflow.hpp ttnn/cpp/ttnn/kernel
 + * to SRAM.
   *
   * T selects the index width, which must match the top-k LLK's dest mode: uint16_t for a 16-bit
-  * index tile (UInt16 with LO16 dest on WH/BH; Int16 with UINT16 dest on Quasar, where tt-metal does
+  * index tile (UInt16 with UINT16 dest on WH/BH; Int16 with UINT16 dest on Quasar, where tt-metal does
 - * not yet support UInt16 dataflow buffers), uint32_t for a 32-bit index tile (INT32 dest).
 + * not yet support UInt16 dataflow buffers), uint32_t for a 32-bit index tile (FP32 values or UInt32
 + * indices on WH/BH, INT32 dest).

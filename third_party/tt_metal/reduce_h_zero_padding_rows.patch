@@ -103,7 +103,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/kernels/dataflow/re
 diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_multi_core_h_program_factory.cpp ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_multi_core_h_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_multi_core_h_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_multi_core_h_program_factory.cpp
-@@ -515,6 +515,13 @@ ReduceDeviceOperation::ReduceMultiCoreHProgramFactory::create_program_artifacts(
+@@ -514,6 +514,13 @@ ReduceDeviceOperation::ReduceMultiCoreHProgramFactory::create_program_artifacts(
              // {1, Ht} is the un-split reduce.
              {"num_h_slices", tile_h_split ? num_h_slices : 1u},
              {"slice_Ht", tile_h_split ? slice_Ht : Ht},
@@ -120,7 +120,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_multi_cor
 diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/welford_reduce_program_factory.cpp ttnn/cpp/ttnn/operations/reduction/generic/device/welford_reduce_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/reduction/generic/device/welford_reduce_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/reduction/generic/device/welford_reduce_program_factory.cpp
-@@ -360,6 +360,8 @@ WelfordReduceDeviceOperation::WelfordReduceProgramFactory::create_program_artifa
+@@ -359,6 +359,8 @@ WelfordReduceDeviceOperation::WelfordReduceProgramFactory::create_program_artifa
              // Two-pass never splits the H axis; {1, Ht} selects the reader's un-split path.
              {"num_h_slices", 1u},
              {"slice_Ht", Ht},
@@ -132,7 +132,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/welford_reduce_prog
 diff --git ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp
 --- ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp
 +++ ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp
-@@ -659,8 +659,20 @@ Tensor reduce(
+@@ -711,6 +711,18 @@ Tensor reduce(
                                                    is_bitwise_reduce_type(reduce_type)
                                                ? ttnn::PadValue{std::bit_cast<uint32_t>(pad_value)}
                                                : ttnn::PadValue{pad_value};
@@ -149,8 +149,15 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp ttn
 +        dim.size() == 1 && dim[0] == in_rank - 1 &&
 +        input_tensor_arg.logical_shape()[-1] % input_tensor_arg.tensor_spec().tile().get_width() == 0;
      auto input_tensor = input_tensor_arg;
--    if (is_tiled &&
+     // MX (Quasar) inputs run the tiled H / W reduce kernels like bf16 (the unpacker expands MX to Float16_b).
+     // What is not wired for MX tiles is rejected here: fill_implicit_tile_padding (the fill kernel does not know
+@@ -732,7 +744,8 @@ Tensor reduce(
+     // Tile padding only reaches valid outputs when H or W is reduced, or through a block-float shared exponent.
+     const bool reduces_h_or_w =
+         dim.empty() || std::any_of(dim.begin(), dim.end(), [&](int d) { return d >= rank - 2; });
+-    if (is_tiled && (reduces_h_or_w || tt::tt_metal::is_block_float(input_tensor.dtype())) &&
 +    if (is_tiled && !reader_zeroes_padding && !whole_tile_columns &&
++        (reduces_h_or_w || tt::tt_metal::is_block_float(input_tensor.dtype())) &&
          (input_tensor.logical_shape()[-2] % tt::constants::TILE_HEIGHT != 0 ||
           input_tensor.logical_shape()[-1] % tt::constants::TILE_WIDTH != 0)) {
          // fill_pad writes in place. A reduction must not rewrite its caller's tensor.

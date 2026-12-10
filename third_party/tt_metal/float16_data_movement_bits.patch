@@ -32,7 +32,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/fill_pad/device/fill_pad_progr
  #include <algorithm>
  #include <bit>
  #include <map>
-@@ -35,9 +36,10 @@ namespace CMAKE_UNIQUE_NAMESPACE {
+@@ -34,9 +35,10 @@ namespace CMAKE_UNIQUE_NAMESPACE {
  KernelSpec::CompilerOptions::Defines build_kernel_defines(
      const Tensor& input_tensor,
      tt::DataFormat cb_data_format,
@@ -46,7 +46,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/fill_pad/device/fill_pad_progr
      KernelSpec::CompilerOptions::Defines d;
      d.insert(
          {"MASK_ELEM_UINT",
-@@ -72,7 +74,7 @@ ttnn::device_operation::ProgramArtifacts FillPadProgramFactory::create_program_a
+@@ -71,7 +73,7 @@ ttnn::device_operation::ProgramArtifacts FillPadProgramFactory::create_program_a
      const ttnn::PadValue& fill_value = operation_attributes.fill_value;
      tt::tt_metal::distributed::MeshDevice* device = input_tensor.device();
  
@@ -55,7 +55,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/fill_pad/device/fill_pad_progr
      TT_FATAL(input_tensor.is_allocated(), "Input buffer should be allocated on device!");
  
      const std::uint32_t input_element_size_bytes = detail::data_type_to_size.at(input_tensor.dtype());
-@@ -92,8 +94,6 @@ ttnn::device_operation::ProgramArtifacts FillPadProgramFactory::create_program_a
+@@ -91,8 +93,6 @@ ttnn::device_operation::ProgramArtifacts FillPadProgramFactory::create_program_a
      const bool has_right_pad = W_mod32 != 0;
      const bool has_bottom_pad = H_mod32 != 0;
  
@@ -64,7 +64,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/fill_pad/device/fill_pad_progr
      const bool is_fp32 = (input_tensor.dtype() == DataType::FLOAT32);
      const bool is_uint32 = (input_tensor.dtype() == DataType::UINT32);
      const bool is_int32 = (input_tensor.dtype() == DataType::INT32);
-@@ -167,7 +167,7 @@ ttnn::device_operation::ProgramArtifacts FillPadProgramFactory::create_program_a
+@@ -168,7 +168,7 @@ ttnn::device_operation::ProgramArtifacts FillPadProgramFactory::create_program_a
  
      // ---- Defines ----
      const auto fill_defines = CMAKE_UNIQUE_NAMESPACE::build_kernel_defines(
@@ -73,7 +73,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/fill_pad/device/fill_pad_progr
      // has_right_pad / has_bottom_pad are promoted to preprocessor defines on the writer and
      // compute kernels (they gate the conditionally-bound right / bottom mask DFBs).
      auto mask_defines = fill_defines;
-@@ -364,7 +364,7 @@ ttnn::device_operation::ProgramArtifacts FillPadL1ShardedProgramFactory::create_
+@@ -373,7 +373,7 @@ ttnn::device_operation::ProgramArtifacts FillPadL1ShardedProgramFactory::create_
  
      const ttnn::PadValue& fill_value = operation_attributes.fill_value;
  
@@ -82,7 +82,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/fill_pad/device/fill_pad_progr
      tt::tt_metal::Buffer* tens_buffer = input_tensor.buffer();
      TT_FATAL(tens_buffer != nullptr, "Input buffer should be allocated on device!");
  
-@@ -493,8 +493,6 @@ ttnn::device_operation::ProgramArtifacts FillPadL1ShardedProgramFactory::create_
+@@ -502,8 +502,6 @@ ttnn::device_operation::ProgramArtifacts FillPadL1ShardedProgramFactory::create_
          group_ranges[key_of(ci)].emplace_back(ci.coord, ci.coord);
      }
  
@@ -91,7 +91,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/fill_pad/device/fill_pad_progr
      const bool is_fp32 = (input_tensor.dtype() == DataType::FLOAT32);
      const bool is_uint32 = (input_tensor.dtype() == DataType::UINT32);
      const bool is_int32 = (input_tensor.dtype() == DataType::INT32);
-@@ -536,7 +534,7 @@ ttnn::device_operation::ProgramArtifacts FillPadL1ShardedProgramFactory::create_
+@@ -545,7 +543,7 @@ ttnn::device_operation::ProgramArtifacts FillPadL1ShardedProgramFactory::create_
          "ttnn/cpp/ttnn/operations/data_movement/fill_pad/device/kernels/compute/fill_pad_compute.cpp";
  
      const auto fill_defines = CMAKE_UNIQUE_NAMESPACE::build_kernel_defines(
@@ -103,7 +103,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/fill_pad/device/fill_pad_progr
 diff --git ttnn/cpp/ttnn/operations/data_movement/permute/device/permute_rm_program_factory.cpp ttnn/cpp/ttnn/operations/data_movement/permute/device/permute_rm_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/data_movement/permute/device/permute_rm_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/permute/device/permute_rm_program_factory.cpp
-@@ -176,11 +176,11 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreBlocke
+@@ -174,11 +174,11 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreBlocke
      const auto& input_mesh_tensor = input_tensor.mesh_tensor();
      const auto& output_mesh_tensor = output_tensor.mesh_tensor();
  
@@ -120,7 +120,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/permute/device/permute_rm_prog
 diff --git ttnn/cpp/ttnn/operations/data_movement/permute/device/permute_tiled_program_factory.cpp ttnn/cpp/ttnn/operations/data_movement/permute/device/permute_tiled_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/data_movement/permute/device/permute_tiled_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/permute/device/permute_tiled_program_factory.cpp
-@@ -102,7 +102,7 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTileIn
+@@ -101,7 +101,7 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTileIn
      const auto& input_mesh_tensor = input_tensor.mesh_tensor();
      const auto& output_mesh_tensor = output_tensor.mesh_tensor();
  
@@ -129,7 +129,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/permute/device/permute_tiled_p
      uint32_t input_page_size = detail::tile_size(input_tensor);
      uint32_t num_tiles = detail::num_tiles(tensor_return_value);
      uint32_t num_input_pages_to_read = 2;
-@@ -303,7 +303,7 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTileRo
+@@ -301,7 +301,7 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTileRo
      const auto& input_mesh_tensor = input_tensor.mesh_tensor();
      const auto& output_mesh_tensor = output_tensor.mesh_tensor();
  
@@ -138,19 +138,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/permute/device/permute_tiled_p
      uint32_t input_page_size = detail::tile_size(input_tensor);
  
      uint32_t num_tiles = detail::num_tiles(input_tensor);
-@@ -344,6 +344,11 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTileRo
-             case DataType::BFLOAT16:
-                 padding_val_packed = pack_two_bfloat16_into_uint32({bfloat16(pad_value), bfloat16(pad_value)});
-                 break;
-+            case DataType::FLOAT16: {
-+                auto value = tt::tt_metal::float16(pad_value).bits;
-+                padding_val_packed = pack_two_uint16_into_uint32({value, value});
-+                break;
-+            }
-             case DataType::UINT16:
-                 padding_val_packed =
-                     pack_two_uint16_into_uint32({float_to_uint16(pad_value), float_to_uint16(pad_value)});
-@@ -742,7 +747,7 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTiledG
+@@ -705,7 +705,7 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTiledG
  
      all_cores = num_cores > padded_num_cores ? all_cores : padded_all_cores;
  
@@ -159,21 +147,6 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/permute/device/permute_tiled_p
      // Each cb_in entry has misalignment spare bytes for the reader to bounce a misaligned source line into place.
      // Quasar's unpacker steps through a DFB one whole tile per entry, so there the reader bounces through a scratchpad.
      const bool bounce_in_scratchpad = (misalignment > 0) && (input_tensor.device()->arch() == tt::ARCH::QUASAR);
-diff --git ttnn/cpp/ttnn/operations/data_movement/transpose/device/transpose_hc_tiled_interleaved_program_factory.cpp ttnn/cpp/ttnn/operations/data_movement/transpose/device/transpose_hc_tiled_interleaved_program_factory.cpp
---- ttnn/cpp/ttnn/operations/data_movement/transpose/device/transpose_hc_tiled_interleaved_program_factory.cpp
-+++ ttnn/cpp/ttnn/operations/data_movement/transpose/device/transpose_hc_tiled_interleaved_program_factory.cpp
-@@ -169,6 +169,11 @@ ttnn::device_operation::ProgramArtifacts TransposeHCTiledInterleavedProgramFacto
-             case DataType::BFLOAT16:
-                 padding_val_packed = pack_two_bfloat16_into_uint32({bfloat16(pad_value), bfloat16(pad_value)});
-                 break;
-+            case DataType::FLOAT16: {
-+                auto value = tt::tt_metal::float16(pad_value).bits;
-+                padding_val_packed = pack_two_uint16_into_uint32({value, value});
-+                break;
-+            }
-             case DataType::UINT16:
-                 padding_val_packed =
-                     pack_two_uint16_into_uint32({float_to_uint16(pad_value), float_to_uint16(pad_value)});
 diff --git ttnn/cpp/ttnn/operations/data_movement/transpose/device/transpose_wh_program_factory.cpp ttnn/cpp/ttnn/operations/data_movement/transpose/device/transpose_wh_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/data_movement/transpose/device/transpose_wh_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/transpose/device/transpose_wh_program_factory.cpp
@@ -185,7 +158,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/transpose/device/transpose_wh_
  
  using namespace tt::constants;
  using namespace tt::tt_metal;
-@@ -47,9 +48,9 @@ ttnn::device_operation::ProgramArtifacts TransposeWHProgramFactory::create_progr
+@@ -46,9 +47,9 @@ ttnn::device_operation::ProgramArtifacts TransposeWHProgramFactory::create_progr
      uint32_t ht = (H + TILE_HEIGHT - 1) / TILE_HEIGHT;
      uint32_t wt = (W + TILE_WIDTH - 1) / TILE_WIDTH;
  
@@ -208,7 +181,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/transpose/device/transpose_wh_
  
  using namespace tt::constants;
  using namespace tt::tt_metal;
-@@ -36,9 +37,9 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedProgramFactory::creat
+@@ -35,9 +36,9 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedProgramFactory::creat
      TT_ASSERT(input_tensor.storage_type() == StorageType::DEVICE, "Operand to transpose_wh needs to be on device!");
      TT_ASSERT(input_tensor.is_allocated(), "Operand to transpose_wh needs to be allocated in a buffer on device!");
  
@@ -246,7 +219,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/transpose/device/transpose_wh_
 diff --git ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_program_factory.cpp ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_program_factory.cpp
-@@ -1142,6 +1142,22 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
+@@ -1168,6 +1168,22 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
      }
      auto output_data_format = datatype_to_dataformat_converter(output.dtype());
  

@@ -128,7 +128,7 @@ diff --git tt_metal/hw/inc/api/compute/eltwise_unary/typecast.h tt_metal/hw/inc/
          MATH(SFPU_UNARY_CALL(
              DST_SYNC_MODE,
              is_fp32_dest_acc_en,
-@@ -488,7 +506,8 @@ ALWI void typecast_tile_init() {
+@@ -486,7 +504,8 @@ ALWI void typecast_tile_init() {
          MATH(SFPU_UNARY_INIT_FN(typecast, sfpu::init_typecast_int32_to_uint16, (APPROX)));
      } else if constexpr (in_format == DataFormat::UInt32 && out_format == DataFormat::Float32) {
          MATH(SFPU_UNARY_INIT_FN(typecast, sfpu::init_typecast_uint32_to_fp32, (APPROX)));
@@ -314,6 +314,26 @@ diff --git tt_metal/impl/data_format/tilize_utils.cpp tt_metal/impl/data_format/
  template std::vector<uint8_t> convert_layout<uint8_t>(ttsl::Span<const uint8_t>, const PhysicalSize&, TensorLayoutType, TensorLayoutType, std::optional<PhysicalSize>, std::optional<PhysicalSize>, const bool, const bool);
  template std::vector<uint16_t> convert_layout<uint16_t>(ttsl::Span<const uint16_t>, const PhysicalSize&, TensorLayoutType, TensorLayoutType, std::optional<PhysicalSize>, std::optional<PhysicalSize>, const bool, const bool);
  template std::vector<uint32_t> convert_layout<uint32_t>(ttsl::Span<const uint32_t>, const PhysicalSize&, TensorLayoutType, TensorLayoutType, std::optional<PhysicalSize>, std::optional<PhysicalSize>, const bool, const bool);
+diff --git tt_metal/impl/tensor/distributed_tensor_apis.cpp tt_metal/impl/tensor/distributed_tensor_apis.cpp
+--- tt_metal/impl/tensor/distributed_tensor_apis.cpp
++++ tt_metal/impl/tensor/distributed_tensor_apis.cpp
+@@ -399,6 +399,8 @@ void validate_datatype(DataType dtype) {
+         TT_FATAL(dtype == DataType::INT8, "Incorrect data type {}", dtype);
+     } else if constexpr (std::is_same_v<BaseType, float>) {
+         TT_FATAL(dtype == DataType::FLOAT32, "Incorrect data type {}", dtype);
++    } else if constexpr (std::is_same_v<BaseType, float16>) {
++        TT_FATAL(dtype == DataType::FLOAT16, "Incorrect data type {}", dtype);
+     } else if constexpr (std::is_same_v<BaseType, bfloat16>) {
+         TT_FATAL(dtype == DataType::BFLOAT16, "Incorrect data type {}", dtype);
+     } else if constexpr (std::is_same_v<BaseType, uint16_t>) {
+@@ -447,6 +449,7 @@ ttsl::Span<T> get_as(HostTensor& tensor) {
+ INSTANTIATE_HOST_BUFFER_FUNCTIONS(uint32_t)
+ INSTANTIATE_HOST_BUFFER_FUNCTIONS(int32_t)
+ INSTANTIATE_HOST_BUFFER_FUNCTIONS(float)
++INSTANTIATE_HOST_BUFFER_FUNCTIONS(float16)
+ INSTANTIATE_HOST_BUFFER_FUNCTIONS(bfloat16)
+ INSTANTIATE_HOST_BUFFER_FUNCTIONS(uint16_t)
+ INSTANTIATE_HOST_BUFFER_FUNCTIONS(uint8_t)
 diff --git tt_metal/impl/tensor/host_tensor.cpp tt_metal/impl/tensor/host_tensor.cpp
 --- tt_metal/impl/tensor/host_tensor.cpp
 +++ tt_metal/impl/tensor/host_tensor.cpp
@@ -328,7 +348,7 @@ diff --git tt_metal/impl/tensor/host_tensor.cpp tt_metal/impl/tensor/host_tensor
 diff --git tt_metal/impl/tensor/host_tensor_factory.cpp tt_metal/impl/tensor/host_tensor_factory.cpp
 --- tt_metal/impl/tensor/host_tensor_factory.cpp
 +++ tt_metal/impl/tensor/host_tensor_factory.cpp
-@@ -289,6 +289,7 @@ std::vector<T> HostTensor::to_vector() const {
+@@ -293,6 +293,7 @@ std::vector<T> HostTensor::to_vector() const {
  
  template HostTensor host_tensor_from_span_with_pad_value<bfloat16>(ttsl::Span<const bfloat16>, TensorSpec, bfloat16);
  template HostTensor host_tensor_from_span_with_pad_value<float>(ttsl::Span<const float>, TensorSpec, float);
@@ -336,7 +356,7 @@ diff --git tt_metal/impl/tensor/host_tensor_factory.cpp tt_metal/impl/tensor/hos
  template HostTensor host_tensor_from_span_with_pad_value<int32_t>(ttsl::Span<const int32_t>, TensorSpec, int32_t);
  template HostTensor host_tensor_from_span_with_pad_value<uint32_t>(ttsl::Span<const uint32_t>, TensorSpec, uint32_t);
  template HostTensor host_tensor_from_span_with_pad_value<uint16_t>(ttsl::Span<const uint16_t>, TensorSpec, uint16_t);
-@@ -297,6 +298,7 @@ template HostTensor host_tensor_from_span_with_pad_value<int8_t>(ttsl::Span<cons
+@@ -301,6 +302,7 @@ template HostTensor host_tensor_from_span_with_pad_value<int8_t>(ttsl::Span<cons
  
  template HostTensor HostTensor::from_span<bfloat16>(ttsl::Span<const bfloat16>, TensorSpec);
  template HostTensor HostTensor::from_span<float>(ttsl::Span<const float>, TensorSpec);
@@ -344,7 +364,7 @@ diff --git tt_metal/impl/tensor/host_tensor_factory.cpp tt_metal/impl/tensor/hos
  template HostTensor HostTensor::from_span<int32_t>(ttsl::Span<const int32_t>, TensorSpec);
  template HostTensor HostTensor::from_span<uint32_t>(ttsl::Span<const uint32_t>, TensorSpec);
  template HostTensor HostTensor::from_span<uint16_t>(ttsl::Span<const uint16_t>, TensorSpec);
-@@ -305,6 +307,7 @@ template HostTensor HostTensor::from_span<int8_t>(ttsl::Span<const int8_t>, Tens
+@@ -309,6 +311,7 @@ template HostTensor HostTensor::from_span<int8_t>(ttsl::Span<const int8_t>, Tens
  
  template HostTensor HostTensor::from_borrowed_data<bfloat16>(ttsl::Span<bfloat16>, const Shape&, MemoryPin);
  template HostTensor HostTensor::from_borrowed_data<float>(ttsl::Span<float>, const Shape&, MemoryPin);
@@ -352,7 +372,7 @@ diff --git tt_metal/impl/tensor/host_tensor_factory.cpp tt_metal/impl/tensor/hos
  template HostTensor HostTensor::from_borrowed_data<int32_t>(ttsl::Span<int32_t>, const Shape&, MemoryPin);
  template HostTensor HostTensor::from_borrowed_data<uint32_t>(ttsl::Span<uint32_t>, const Shape&, MemoryPin);
  template HostTensor HostTensor::from_borrowed_data<uint16_t>(ttsl::Span<uint16_t>, const Shape&, MemoryPin);
-@@ -314,6 +317,7 @@ template HostTensor HostTensor::from_borrowed_data<int8_t>(ttsl::Span<int8_t>, c
+@@ -318,6 +321,7 @@ template HostTensor HostTensor::from_borrowed_data<int8_t>(ttsl::Span<int8_t>, c
  template HostTensor host_tensor_from_vector_with_pad_value<bfloat16>(
      const std::vector<bfloat16>&, TensorSpec, bfloat16);
  template HostTensor host_tensor_from_vector_with_pad_value<float>(const std::vector<float>&, TensorSpec, float);
@@ -360,7 +380,7 @@ diff --git tt_metal/impl/tensor/host_tensor_factory.cpp tt_metal/impl/tensor/hos
  template HostTensor host_tensor_from_vector_with_pad_value<int32_t>(const std::vector<int32_t>&, TensorSpec, int32_t);
  template HostTensor host_tensor_from_vector_with_pad_value<uint32_t>(
      const std::vector<uint32_t>&, TensorSpec, uint32_t);
-@@ -324,6 +328,7 @@ template HostTensor host_tensor_from_vector_with_pad_value<int8_t>(const std::ve
+@@ -328,6 +332,7 @@ template HostTensor host_tensor_from_vector_with_pad_value<int8_t>(const std::ve
  
  template HostTensor host_tensor_from_vector_with_pad_value<bfloat16>(std::vector<bfloat16>&&, TensorSpec, bfloat16);
  template HostTensor host_tensor_from_vector_with_pad_value<float>(std::vector<float>&&, TensorSpec, float);
@@ -368,7 +388,7 @@ diff --git tt_metal/impl/tensor/host_tensor_factory.cpp tt_metal/impl/tensor/hos
  template HostTensor host_tensor_from_vector_with_pad_value<int32_t>(std::vector<int32_t>&&, TensorSpec, int32_t);
  template HostTensor host_tensor_from_vector_with_pad_value<uint32_t>(std::vector<uint32_t>&&, TensorSpec, uint32_t);
  template HostTensor host_tensor_from_vector_with_pad_value<uint16_t>(std::vector<uint16_t>&&, TensorSpec, uint16_t);
-@@ -332,6 +337,7 @@ template HostTensor host_tensor_from_vector_with_pad_value<int8_t>(std::vector<i
+@@ -336,6 +341,7 @@ template HostTensor host_tensor_from_vector_with_pad_value<int8_t>(std::vector<i
  
  template HostTensor HostTensor::from_vector<bfloat16>(const std::vector<bfloat16>&, TensorSpec);
  template HostTensor HostTensor::from_vector<float>(const std::vector<float>&, TensorSpec);
@@ -376,7 +396,7 @@ diff --git tt_metal/impl/tensor/host_tensor_factory.cpp tt_metal/impl/tensor/hos
  template HostTensor HostTensor::from_vector<int32_t>(const std::vector<int32_t>&, TensorSpec);
  template HostTensor HostTensor::from_vector<uint32_t>(const std::vector<uint32_t>&, TensorSpec);
  template HostTensor HostTensor::from_vector<uint16_t>(const std::vector<uint16_t>&, TensorSpec);
-@@ -340,6 +346,7 @@ template HostTensor HostTensor::from_vector<int8_t>(const std::vector<int8_t>&,
+@@ -344,6 +350,7 @@ template HostTensor HostTensor::from_vector<int8_t>(const std::vector<int8_t>&,
  
  template HostTensor HostTensor::from_vector<bfloat16>(std::vector<bfloat16>&&, TensorSpec);
  template HostTensor HostTensor::from_vector<float>(std::vector<float>&&, TensorSpec);
@@ -384,7 +404,7 @@ diff --git tt_metal/impl/tensor/host_tensor_factory.cpp tt_metal/impl/tensor/hos
  template HostTensor HostTensor::from_vector<int32_t>(std::vector<int32_t>&&, TensorSpec);
  template HostTensor HostTensor::from_vector<uint32_t>(std::vector<uint32_t>&&, TensorSpec);
  template HostTensor HostTensor::from_vector<uint16_t>(std::vector<uint16_t>&&, TensorSpec);
-@@ -347,6 +354,7 @@ template HostTensor HostTensor::from_vector<uint8_t>(std::vector<uint8_t>&&, Ten
+@@ -351,6 +358,7 @@ template HostTensor HostTensor::from_vector<uint8_t>(std::vector<uint8_t>&&, Ten
  template HostTensor HostTensor::from_vector<int8_t>(std::vector<int8_t>&&, TensorSpec);
  
  template std::vector<float> HostTensor::to_vector() const;
@@ -417,7 +437,7 @@ diff --git tt_metal/impl/tensor/spec/layout/page_config.cpp tt_metal/impl/tensor
 diff --git tt_metal/impl/tensor/spec/tensor_spec.cpp tt_metal/impl/tensor/spec/tensor_spec.cpp
 --- tt_metal/impl/tensor/spec/tensor_spec.cpp
 +++ tt_metal/impl/tensor/spec/tensor_spec.cpp
-@@ -115,10 +115,9 @@ void validate_dtype_and_layout(DataType dtype, Layout layout) {
+@@ -127,10 +127,9 @@ void validate_dtype_and_layout(DataType dtype, Layout layout) {
          TT_FATAL(
              (dtype == DataType::UINT32 || dtype == DataType::INT32 || dtype == DataType::FLOAT32 ||
               dtype == DataType::UINT8 || dtype == DataType::INT8 || dtype == DataType::UINT16 ||
@@ -431,7 +451,7 @@ diff --git tt_metal/impl/tensor/spec/tensor_spec.cpp tt_metal/impl/tensor/spec/t
      };
      auto supported_layout = [&dtype, &layout]() {
          switch (dtype) {
-@@ -128,6 +127,7 @@ void validate_dtype_and_layout(DataType dtype, Layout layout) {
+@@ -140,6 +139,7 @@ void validate_dtype_and_layout(DataType dtype, Layout layout) {
              case DataType::UINT8:
              case DataType::INT8:
              case DataType::UINT16:
@@ -442,7 +462,7 @@ diff --git tt_metal/impl/tensor/spec/tensor_spec.cpp tt_metal/impl/tensor/spec/t
 diff --git tt_metal/impl/tensor/tensor_apis.cpp tt_metal/impl/tensor/tensor_apis.cpp
 --- tt_metal/impl/tensor/tensor_apis.cpp
 +++ tt_metal/impl/tensor/tensor_apis.cpp
-@@ -501,7 +501,11 @@ tt::tt_metal::DistributedHostBuffer transform_buffers(
+@@ -502,7 +502,11 @@ tt::tt_metal::DistributedHostBuffer transform_buffers(
              auto data = buffer.view_as<const SrcType>();
              std::vector<DstType> output_vector(data.size());
              std::transform(data.begin(), data.end(), output_vector.begin(), [](SrcType value) {
@@ -455,7 +475,7 @@ diff --git tt_metal/impl/tensor/tensor_apis.cpp tt_metal/impl/tensor/tensor_apis
              });
              return tt::tt_metal::HostBuffer(std::move(output_vector));
          };
-@@ -569,6 +573,7 @@ HostTensor to_dtype(const HostTensor& input_tensor, DataType dtype) {
+@@ -570,6 +574,7 @@ HostTensor to_dtype(const HostTensor& input_tensor, DataType dtype) {
                  case DataType::BFLOAT8_B:
                      return with_src_and_dst.operator()<SrcType, CMAKE_UNIQUE_NAMESPACE::bfloat8_tag>();
                  case DataType::FLOAT32: return with_src_and_dst.operator()<SrcType, float>();
@@ -463,7 +483,7 @@ diff --git tt_metal/impl/tensor/tensor_apis.cpp tt_metal/impl/tensor/tensor_apis
                  case DataType::BFLOAT16: return with_src_and_dst.operator()<SrcType, bfloat16>();
                  case DataType::UINT8: return with_src_and_dst.operator()<SrcType, uint8_t>();
                  case DataType::UINT16: return with_src_and_dst.operator()<SrcType, uint16_t>();
-@@ -602,6 +607,7 @@ HostTensor to_dtype(const HostTensor& input_tensor, DataType dtype) {
+@@ -603,6 +608,7 @@ HostTensor to_dtype(const HostTensor& input_tensor, DataType dtype) {
              case DataType::MXINT4:
              case DataType::MXINT2:
              case DataType::FLOAT32: return with_src.operator()<float>();
@@ -471,16 +491,7 @@ diff --git tt_metal/impl/tensor/tensor_apis.cpp tt_metal/impl/tensor/tensor_apis
              case DataType::BFLOAT16: return with_src.operator()<bfloat16>();
              case DataType::UINT8: return with_src.operator()<uint8_t>();
              case DataType::UINT16: return with_src.operator()<uint16_t>();
-@@ -654,6 +660,8 @@ void validate_datatype(DataType dtype) {
-         TT_FATAL(dtype == DataType::INT8, "Incorrect data type {}", dtype);
-     } else if constexpr (std::is_same_v<BaseType, float>) {
-         TT_FATAL(dtype == DataType::FLOAT32, "Incorrect data type {}", dtype);
-+    } else if constexpr (std::is_same_v<BaseType, float16>) {
-+        TT_FATAL(dtype == DataType::FLOAT16, "Incorrect data type {}", dtype);
-     } else if constexpr (std::is_same_v<BaseType, bfloat16>) {
-         TT_FATAL(dtype == DataType::BFLOAT16, "Incorrect data type {}", dtype);
-     } else if constexpr (std::is_same_v<BaseType, uint16_t>) {
-@@ -716,6 +724,7 @@ ttsl::Span<T> get_as(HostTensor& tensor) {
+@@ -658,6 +664,7 @@ ttsl::Span<T> get_as(HostBuffer& buffer) {
  INSTANTIATE_HOST_BUFFER_FUNCTIONS(uint32_t)
  INSTANTIATE_HOST_BUFFER_FUNCTIONS(int32_t)
  INSTANTIATE_HOST_BUFFER_FUNCTIONS(float)
@@ -604,10 +615,10 @@ diff --git tt_metal/jit_build/data_format.cpp tt_metal/jit_build/data_format.cpp
 +            continue;
 +        }
 +        const auto format = data_format[index];
-         // Special case where Float32 can pair with any exponent precision, skip checking
-         if ((format == DataFormat::Float32) || (format == DataFormat::RawUInt32) || (format == DataFormat::UInt32) ||
-             (format == DataFormat::RawUInt16) || (format == DataFormat::RawUInt8) || (format == DataFormat::UInt16) ||
-@@ -279,7 +286,7 @@ DataFormat get_single_pack_src_format(
+         // Float32 and the integer formats carry no exponent constraint, so they pair with either
+         // precision
+         if (format == DataFormat::Float32 || tt::is_integer_format(format)) {
+@@ -278,7 +285,7 @@ DataFormat get_single_pack_src_format(
          } else if (is_exp_b_format(data_format) || (data_format == DataFormat::Float32)) {
              pack_src_format = data_format;
          } else if (data_format == DataFormat::Float16) {
@@ -734,7 +745,7 @@ diff --git ttnn/core/tensor/host_buffer/functions.cpp ttnn/core/tensor/host_buff
 diff --git ttnn/core/tensor/tensor.cpp ttnn/core/tensor/tensor.cpp
 --- ttnn/core/tensor/tensor.cpp
 +++ ttnn/core/tensor/tensor.cpp
-@@ -56,6 +56,7 @@ using tt::tt_metal::ShardSpec;
+@@ -57,6 +57,7 @@ using tt::tt_metal::ShardSpec;
  using tt::tt_metal::TensorSpec;
  using tt::tt_metal::TensorTopology;
  using tt::tt_metal::Tile;
@@ -742,7 +753,7 @@ diff --git ttnn/core/tensor/tensor.cpp ttnn/core/tensor/tensor.cpp
  
  namespace {
  std::atomic<std::uint64_t> tensor_id_counter{0};
-@@ -225,6 +226,12 @@ template Tensor Tensor::from_span<float>(
+@@ -226,6 +227,12 @@ template Tensor Tensor::from_span<float>(
      tt::tt_metal::distributed::MeshDevice* device,
      std::optional<QueueId> cq_id,
      float pad_value);
@@ -755,7 +766,7 @@ diff --git ttnn/core/tensor/tensor.cpp ttnn/core/tensor/tensor.cpp
  template Tensor Tensor::from_span<int32_t>(
      ttsl::Span<const int32_t> buffer,
      const TensorSpec& spec,
-@@ -265,6 +272,11 @@ template Tensor Tensor::from_borrowed_data<bfloat16>(
+@@ -266,6 +273,11 @@ template Tensor Tensor::from_borrowed_data<bfloat16>(
      const tt::tt_metal::Shape& shape,
      tt::tt_metal::MemoryPin buffer_pin,
      const std::optional<Tile>& tile);
@@ -767,7 +778,7 @@ diff --git ttnn/core/tensor/tensor.cpp ttnn/core/tensor/tensor.cpp
  template Tensor Tensor::from_borrowed_data<int32_t>(
      ttsl::Span<int32_t> buffer,
      const tt::tt_metal::Shape& shape,
-@@ -302,6 +314,12 @@ template Tensor Tensor::from_vector<float>(
+@@ -303,6 +315,12 @@ template Tensor Tensor::from_vector<float>(
      tt::tt_metal::distributed::MeshDevice* device,
      std::optional<QueueId> cq_id,
      float pad_value);
@@ -780,7 +791,7 @@ diff --git ttnn/core/tensor/tensor.cpp ttnn/core/tensor/tensor.cpp
  template Tensor Tensor::from_vector<int32_t>(
      std::vector<int32_t>&& buffer,
      const TensorSpec& spec,
-@@ -334,6 +352,7 @@ template Tensor Tensor::from_vector<uint32_t>(
+@@ -335,6 +353,7 @@ template Tensor Tensor::from_vector<uint32_t>(
      uint32_t pad_value);
  
  template std::vector<float> Tensor::to_vector<float>(std::optional<QueueId> cq_id) const;
@@ -788,7 +799,7 @@ diff --git ttnn/core/tensor/tensor.cpp ttnn/core/tensor/tensor.cpp
  template std::vector<bfloat16> Tensor::to_vector<bfloat16>(std::optional<QueueId> cq_id) const;
  template std::vector<int32_t> Tensor::to_vector<int32_t>(std::optional<QueueId> cq_id) const;
  template std::vector<uint8_t> Tensor::to_vector<uint8_t>(std::optional<QueueId> cq_id) const;
-@@ -387,6 +406,7 @@ uint32_t Tensor::element_size() const {
+@@ -395,6 +414,7 @@ uint32_t Tensor::element_size() const {
      switch (this->dtype()) {
          case DataType::BFLOAT16: return sizeof(bfloat16);
          case DataType::FLOAT32: return sizeof(float);
@@ -856,7 +867,7 @@ diff --git ttnn/cpp/ttnn/operations/conv/conv2d/conv2d_op_program_factory_common
 diff --git ttnn/cpp/ttnn/operations/conv/conv2d/conv2d_utils.cpp ttnn/cpp/ttnn/operations/conv/conv2d/conv2d_utils.cpp
 --- ttnn/cpp/ttnn/operations/conv/conv2d/conv2d_utils.cpp
 +++ ttnn/cpp/ttnn/operations/conv/conv2d/conv2d_utils.cpp
-@@ -1064,10 +1064,7 @@ core_count_and_size calculate_L1_usage_for_conv_op(
+@@ -1065,10 +1065,7 @@ core_count_and_size calculate_L1_usage_for_conv_op(
      ShardOrientation shard_orientation =
          conv_config.transpose_shards ? ShardOrientation::COL_MAJOR : ShardOrientation::ROW_MAJOR;
  
@@ -871,7 +882,7 @@ diff --git ttnn/cpp/ttnn/operations/conv/conv2d/conv2d_utils.cpp ttnn/cpp/ttnn/o
 diff --git ttnn/cpp/ttnn/operations/conv/conv2d/device/conv2d_device_operation.cpp ttnn/cpp/ttnn/operations/conv/conv2d/device/conv2d_device_operation.cpp
 --- ttnn/cpp/ttnn/operations/conv/conv2d/device/conv2d_device_operation.cpp
 +++ ttnn/cpp/ttnn/operations/conv/conv2d/device/conv2d_device_operation.cpp
-@@ -100,8 +100,9 @@ void Conv2dDeviceOperation::validate_on_program_cache_miss(
+@@ -101,8 +101,9 @@ void Conv2dDeviceOperation::validate_on_program_cache_miss(
      TT_FATAL(!input_tensor_b.memory_config().is_sharded(), "Weights tensor should not be sharded.");
      if (args.untilize_out) {
          TT_FATAL(
@@ -1005,7 +1016,7 @@ diff --git ttnn/cpp/ttnn/operations/conv/conv_transpose2d/prepare_conv_transpose
 diff --git ttnn/cpp/ttnn/operations/copy/typecast/device/typecast_program_factory.cpp ttnn/cpp/ttnn/operations/copy/typecast/device/typecast_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/copy/typecast/device/typecast_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/copy/typecast/device/typecast_program_factory.cpp
-@@ -86,9 +86,9 @@ ttnn::device_operation::ProgramArtifacts TypecastProgramFactory::create_program_
+@@ -87,9 +87,9 @@ ttnn::device_operation::ProgramArtifacts TypecastProgramFactory::create_program_
      const Tensor& input = tensor_args.input;
      const bool is_row_major = input.layout() == Layout::ROW_MAJOR;
  
@@ -1017,7 +1028,7 @@ diff --git ttnn/cpp/ttnn/operations/copy/typecast/device/typecast_program_factor
      const uint32_t single_tile_size_output = tt::tile_size(cb_data_format_output);
  
      const auto* device = input.device();
-@@ -266,9 +266,9 @@ ttnn::device_operation::ProgramArtifacts TypecastSubgridProgramFactory::create_p
+@@ -267,9 +267,9 @@ ttnn::device_operation::ProgramArtifacts TypecastSubgridProgramFactory::create_p
  
      TT_FATAL(sub_core_grids.has_value(), "sub_core_grids cannot be null");
  
@@ -1032,7 +1043,7 @@ diff --git ttnn/cpp/ttnn/operations/copy/typecast/device/typecast_program_factor
 diff --git ttnn/cpp/ttnn/operations/copy/typecast/device/typecast_rm_chunked_program_factory.cpp ttnn/cpp/ttnn/operations/copy/typecast/device/typecast_rm_chunked_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/copy/typecast/device/typecast_rm_chunked_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/copy/typecast/device/typecast_rm_chunked_program_factory.cpp
-@@ -73,9 +73,9 @@ ttnn::device_operation::ProgramArtifacts TypecastRowMajorChunkedProgramFactory::
+@@ -74,9 +74,9 @@ ttnn::device_operation::ProgramArtifacts TypecastRowMajorChunkedProgramFactory::
      const Tensor& input = tensor_args.input;
      TT_FATAL(input.layout() == Layout::ROW_MAJOR, "This factory is only for ROW_MAJOR layout");
  
@@ -1087,7 +1098,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/fill_pad/device/fill_pad_progr
 diff --git ttnn/cpp/ttnn/operations/data_movement/pad/device/pad_device_operation.cpp ttnn/cpp/ttnn/operations/data_movement/pad/device/pad_device_operation.cpp
 --- ttnn/cpp/ttnn/operations/data_movement/pad/device/pad_device_operation.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/pad/device/pad_device_operation.cpp
-@@ -157,13 +157,14 @@ void PadDeviceOperation::validate_on_program_cache_miss(
+@@ -158,13 +158,14 @@ void PadDeviceOperation::validate_on_program_cache_miss(
          TT_FATAL(
              input_tensor.dtype() == DataType::FLOAT32 || input_tensor.dtype() == DataType::BFLOAT16 ||
                  input_tensor.dtype() == DataType::INT32 || input_tensor.dtype() == DataType::UINT32 ||
@@ -1125,7 +1136,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/repeat/device/repeat_program_f
 +#include <numeric>
  
  #include <tt-metalium/host_api.hpp>
- #include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
+ #include <tt-metalium/workload/specification/program_spec.hpp>
 @@ -52,11 +53,7 @@ ttnn::device_operation::ProgramArtifacts RepeatProgramFactoryLastDim::create_pro
      // Per-core page count so read/write start on page boundaries.
      const uint32_t number_of_pages = input_log_shape[-2];
@@ -1138,11 +1149,11 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/repeat/device/repeat_program_f
 +    const uint32_t cb_size_bytes = READ_ALIGNMENT * 2 + std::lcm(source_page_size_bytes, READ_ALIGNMENT);
  
      // RM sharded -> rm_sharded; RM interleaved -> rm_interleaved (TILE uses higher-dim factory).
-     const bool src_sharded = src_buffer->buffer_distribution_spec().has_value();
+     const bool src_sharded = src_buffer->device_local_config().sharding_args.buffer_distribution_spec().has_value();
 diff --git ttnn/cpp/ttnn/operations/data_movement/reshape_view/device/reshape_device_operation.cpp ttnn/cpp/ttnn/operations/data_movement/reshape_view/device/reshape_device_operation.cpp
 --- ttnn/cpp/ttnn/operations/data_movement/reshape_view/device/reshape_device_operation.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/reshape_view/device/reshape_device_operation.cpp
-@@ -24,8 +24,9 @@ void ReshapeViewDeviceOperation::validate_on_program_cache_miss(
+@@ -25,8 +25,9 @@ void ReshapeViewDeviceOperation::validate_on_program_cache_miss(
      TT_FATAL(input_tensor_a.is_allocated(), "Operands need to be allocated in buffers on device!");
      TT_FATAL(
          input_tensor_a.dtype() == DataType::BFLOAT16 or input_tensor_a.dtype() == DataType::UINT32 or
@@ -1172,7 +1183,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/sort/device/sort_device_operat
 diff --git ttnn/cpp/ttnn/operations/data_movement/sort/device/sort_program_factory.cpp ttnn/cpp/ttnn/operations/data_movement/sort/device/sort_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/data_movement/sort/device/sort_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/sort/device/sort_program_factory.cpp
-@@ -858,7 +858,9 @@ ttnn::device_operation::ProgramArtifacts SortProgramFactoryCrossCoreDataExchange
+@@ -857,7 +857,9 @@ ttnn::device_operation::ProgramArtifacts SortProgramFactoryCrossCoreDataExchange
          tt::tt_metal::datatype_to_dataformat_converter(output_tensors.at(0).dtype());
      const tt::DataFormat index_tensor_cb_data_format =
          tt::tt_metal::datatype_to_dataformat_converter(output_tensors.at(1).dtype());
@@ -1186,7 +1197,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/sort/device/sort_program_facto
 diff --git ttnn/cpp/ttnn/operations/data_movement/tilize/device/tilize_device_operation.cpp ttnn/cpp/ttnn/operations/data_movement/tilize/device/tilize_device_operation.cpp
 --- ttnn/cpp/ttnn/operations/data_movement/tilize/device/tilize_device_operation.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/tilize/device/tilize_device_operation.cpp
-@@ -198,8 +198,9 @@ void TilizeDeviceOperation::validate_on_program_cache_miss(
+@@ -199,8 +199,9 @@ void TilizeDeviceOperation::validate_on_program_cache_miss(
          input_tensor_a.dtype() == DataType::BFLOAT16 or input_tensor_a.dtype() == DataType::FLOAT32 or
              input_tensor_a.dtype() == DataType::UINT32 or input_tensor_a.dtype() == DataType::INT32 or
              input_tensor_a.dtype() == DataType::UINT16 or input_tensor_a.dtype() == DataType::UINT8 or
@@ -1227,7 +1238,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/tilize_with_val_padding/device
 diff --git ttnn/cpp/ttnn/operations/data_movement/tilize_with_val_padding/device/tilize_with_val_padding_device_operation.cpp ttnn/cpp/ttnn/operations/data_movement/tilize_with_val_padding/device/tilize_with_val_padding_device_operation.cpp
 --- ttnn/cpp/ttnn/operations/data_movement/tilize_with_val_padding/device/tilize_with_val_padding_device_operation.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/tilize_with_val_padding/device/tilize_with_val_padding_device_operation.cpp
-@@ -110,7 +110,8 @@ void TilizeWithValPaddingDeviceOperation::validate_on_program_cache_miss(
+@@ -111,7 +111,8 @@ void TilizeWithValPaddingDeviceOperation::validate_on_program_cache_miss(
      TT_FATAL(
          input_tensor.dtype() == DataType::BFLOAT16 or input_tensor.dtype() == DataType::INT32 or
              input_tensor.dtype() == DataType::UINT32 or input_tensor.dtype() == DataType::FLOAT32 or
@@ -1286,12 +1297,12 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary/common/binary_op_dtype_policy
 -inline constexpr std::array mixed_float{DT::BFLOAT16, DT::FLOAT32, DT::BFLOAT8_B, DT::BFLOAT4_B};
 +inline constexpr std::array mixed_float{DT::BFLOAT16, DT::FLOAT16, DT::FLOAT32, DT::BFLOAT8_B, DT::BFLOAT4_B};
  
- // Enum values that are not dispatched to binary_ng (e.g. ADDALPHA -> ADD).
- inline constexpr std::array<DT, 0> unsupported{};
+ // A fused binary activation runs its own SFPU kernel on BF16 data in DEST: BFLOAT16 operands, and
+ // BFLOAT8_B ones, which unpack to BF16. Every other dtype keeps the path it had.
 diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_factory.cpp ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_factory.cpp
-@@ -954,7 +954,8 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
+@@ -955,7 +955,8 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
      // BFLOAT4_B), so the CB format must be BFLOAT16 to match — not the block-float a_dtype.
      const auto b_dtype = b.has_value()                              ? b->dtype()
                           : is_quant_op                              ? DataType::FLOAT32
@@ -1301,7 +1312,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_f
                                                                      : DataType::BFLOAT16;
      const auto c_dtype = c.dtype();
      // Int8 input (dequant/requant operand A) is read through the UInt8 unpacker.
-@@ -1137,6 +1138,8 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
+@@ -1138,6 +1139,8 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
      // tiles a compute batch may hold in DST (below), not only the compute kernel config.
      const bool fp32_dest_acc_en =
          c_data_format == tt::DataFormat::UInt32 || c_data_format == tt::DataFormat::Int32 ||
@@ -1313,7 +1324,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_f
 diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_utils.cpp ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_utils.cpp
 --- ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_utils.cpp
 +++ ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_utils.cpp
-@@ -591,9 +591,11 @@ std::pair<std::string, std::string> get_sfpu_init_fn(OpConfig::SfpuBinaryOp sfpu
+@@ -599,9 +599,11 @@ std::pair<std::string, std::string> get_sfpu_init_fn(OpConfig::SfpuBinaryOp sfpu
              return {"ne_binary_tile_init();", "ne_binary_tile"};
          case WHERE: {
              const char* data_format = (dtype == DataType::INT32)     ? "Int32"
@@ -1328,9 +1339,9 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_utils.cpp
              return {"where_tile_init();", fmt::format("where_tile<DataFormat::{}>", data_format)};
          }
          case ISCLOSE: return {"isclose_binary_tile_init();", "isclose_binary_tile<(bool)ISCLOSE_EQUAL_NAN>"};
-@@ -755,6 +757,10 @@ uint32_t pack_scalar_runtime_arg(const unary::ScalarVariant scalar, const DataTy
-                 auto val = static_cast<uint16_t>(static_cast<float>(v));
-                 return (static_cast<uint32_t>(val) << 16) | val;
+@@ -770,6 +772,10 @@ std::uint32_t pack_scalar_runtime_arg(const unary::ScalarVariant scalar, const D
+                 auto val = static_cast<std::uint16_t>(static_cast<float>(v));
+                 return (static_cast<std::uint32_t>(val) << 16) | val;
              }
 +            if (dtype == DataType::FLOAT16) {
 +                const auto val = tt::tt_metal::float16(static_cast<float>(v)).bits;
@@ -1342,7 +1353,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_utils.cpp
 diff --git ttnn/cpp/ttnn/operations/eltwise/unary/device/unary_device_operation.cpp ttnn/cpp/ttnn/operations/eltwise/unary/device/unary_device_operation.cpp
 --- ttnn/cpp/ttnn/operations/eltwise/unary/device/unary_device_operation.cpp
 +++ ttnn/cpp/ttnn/operations/eltwise/unary/device/unary_device_operation.cpp
-@@ -303,6 +303,7 @@ tt::tt_metal::TensorSpec UnaryDeviceOperation::compute_output_specs(
+@@ -346,6 +346,7 @@ tt::tt_metal::TensorSpec UnaryDeviceOperation::compute_output_specs(
                          case DataType::FLOAT32: return sizeof(float);
                          case DataType::INT32: return sizeof(int32_t);
                          case DataType::UINT32: return sizeof(uint32_t);
@@ -1353,7 +1364,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/unary/device/unary_device_operation.
 diff --git ttnn/cpp/ttnn/operations/eltwise/unary/unary.cpp ttnn/cpp/ttnn/operations/eltwise/unary/unary.cpp
 --- ttnn/cpp/ttnn/operations/eltwise/unary/unary.cpp
 +++ ttnn/cpp/ttnn/operations/eltwise/unary/unary.cpp
-@@ -53,7 +53,8 @@ Tensor unary_impl(
+@@ -61,7 +61,8 @@ Tensor unary_impl(
              output_dtype,
              input_dtype);
      }
@@ -1405,7 +1416,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/prod/device/prod_op_all.cpp ttnn/c
 diff --git ttnn/cpp/ttnn/operations/sliding_window/halo/device/halo_device_operation.cpp ttnn/cpp/ttnn/operations/sliding_window/halo/device/halo_device_operation.cpp
 --- ttnn/cpp/ttnn/operations/sliding_window/halo/device/halo_device_operation.cpp
 +++ ttnn/cpp/ttnn/operations/sliding_window/halo/device/halo_device_operation.cpp
-@@ -71,6 +71,7 @@ HaloDeviceOperation::spec_return_value_t HaloDeviceOperation::compute_output_spe
+@@ -72,6 +72,7 @@ HaloDeviceOperation::spec_return_value_t HaloDeviceOperation::compute_output_spe
      tt::tt_metal::DataType output_dtype;
      switch (input_tensor.dtype()) {
          case tt::tt_metal::DataType::FLOAT32: output_dtype = tt::tt_metal::DataType::FLOAT32; break;

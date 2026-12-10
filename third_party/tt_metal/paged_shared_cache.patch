@@ -221,9 +221,9 @@ diff --git ttnn/cpp/ttnn/operations/experimental/paged_cache/device/update_cache
  #include <tt-metalium/host_api.hpp>
 +#include <tt-metalium/tt_align.hpp>
  #include <tt-metalium/work_split.hpp>
- #include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
- #include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
-@@ -211,6 +212,22 @@ ttnn::device_operation::ProgramArtifacts build_paged_update_cache_artifacts(
+ #include <tt-metalium/workload/run_args/program_run_args.hpp>
+ #include <tt-metalium/workload/specification/program_spec.hpp>
+@@ -210,6 +211,22 @@ ttnn::device_operation::ProgramArtifacts build_paged_update_cache_artifacts(
      const std::optional<ShardSpec>& shard_spec = input_tensor.shard_spec();
      CoreRangeSet all_cores = shard_spec.value().grid;
      uint32_t num_cores = all_cores.num_cores();
@@ -246,7 +246,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/paged_cache/device/update_cache
      uint32_t num_input_tiles = shard_spec.value().shape[0] * shard_spec.value().shape[1] / TILE_HW;
  
      uint32_t num_cache_tiles = 2 * Wt;   // double buffered
-@@ -280,9 +297,10 @@ ttnn::device_operation::ProgramArtifacts build_paged_update_cache_artifacts(
+@@ -279,9 +296,10 @@ ttnn::device_operation::ProgramArtifacts build_paged_update_cache_artifacts(
          });
      }
      if (is_paged_cache) {
@@ -258,7 +258,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/paged_cache/device/update_cache
              .num_entries = 1,
              .data_format_metadata = page_table_data_format,
          });
-@@ -374,8 +392,11 @@ ttnn::device_operation::ProgramArtifacts build_paged_update_cache_artifacts(
+@@ -373,8 +391,11 @@ ttnn::device_operation::ProgramArtifacts build_paged_update_cache_artifacts(
                  {"max_blocks_per_seq", max_blocks_per_seq},
                  {"log2_page_table_stick_size", log2_page_table_stick_size},
                  {"page_table_stick_size", page_table_stick_size},
@@ -270,7 +270,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/paged_cache/device/update_cache
              },
          .runtime_arg_schema = {.runtime_arg_names = {"cache_start_id", "my_batch_idx", "wait_to_start"}},
          .hw_config = create_reader_datamovement_config(),
-@@ -455,6 +476,9 @@ ttnn::device_operation::ProgramArtifacts build_paged_update_cache_artifacts(
+@@ -454,6 +475,9 @@ ttnn::device_operation::ProgramArtifacts build_paged_update_cache_artifacts(
                  {"max_blocks_per_seq", max_blocks_per_seq},
                  {"St", St},
                  {"cache_position_modulo", cache_position_modulo},
@@ -280,7 +280,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/paged_cache/device/update_cache
              },
          .runtime_arg_schema =
              {.runtime_arg_names =
-@@ -465,6 +489,8 @@ ttnn::device_operation::ProgramArtifacts build_paged_update_cache_artifacts(
+@@ -464,6 +488,8 @@ ttnn::device_operation::ProgramArtifacts build_paged_update_cache_artifacts(
                    "send_core_x",
                    "send_core_y"}},
          .hw_config = create_writer_datamovement_config(),
@@ -289,7 +289,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/paged_cache/device/update_cache
      };
  
      // ---------------- Compute ----------------
-@@ -597,7 +623,7 @@ ttnn::device_operation::ProgramArtifacts build_paged_update_cache_artifacts(
+@@ -596,7 +622,7 @@ ttnn::device_operation::ProgramArtifacts build_paged_update_cache_artifacts(
  
          bool wait_to_start, send_signal;
          uint32_t send_core_x, send_core_y;
@@ -298,7 +298,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/paged_cache/device/update_cache
              // Share cache
              wait_to_start = i != 0;
              send_signal = i != num_cores - 1;
-@@ -634,6 +660,14 @@ ttnn::device_operation::ProgramArtifacts build_paged_update_cache_artifacts(
+@@ -633,6 +659,14 @@ ttnn::device_operation::ProgramArtifacts build_paged_update_cache_artifacts(
              });
      }
  

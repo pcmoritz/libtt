@@ -121,7 +121,7 @@ diff --git ttnn/cpp/ttnn/operations/ccl/reduce_scatter/device/reduce_scatter_pro
 +                operation_attributes.compute_kernel_config,
 +                operation_attributes.math_op);
          } else {
-             ttnn::experimental::prim::build_line_reduce_scatter_minimal_async_program_artifacts(
+             ttnn::experimental::prim::build_line_reduce_scatter_minimal_async_program_descriptor(
                  program,
 @@ -136,7 +137,8 @@ tt::tt_metal::WorkloadDescriptor ReduceScatterDeviceOperation::ReduceScatterProg
                  operation_attributes.num_workers_per_link,
@@ -290,7 +290,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/all_reduce
 diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all_reduce_async_device_operation.cpp ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all_reduce_async_device_operation.cpp
 --- ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all_reduce_async_device_operation.cpp
 +++ ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all_reduce_async_device_operation.cpp
-@@ -321,7 +321,8 @@ ttnn::experimental::prim::AllReduceAsyncDeviceOperation::tensor_return_value_t a
+@@ -322,7 +322,8 @@ ttnn::experimental::prim::AllReduceAsyncDeviceOperation::tensor_return_value_t a
      std::optional<tt::tt_metal::SubDeviceId> subdevice_id,
      bool use_noc1_only,
      bool use_optimal_ccl_for_llama,
@@ -300,7 +300,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all
      using OperationType = ttnn::experimental::prim::AllReduceAsyncDeviceOperation;
      const auto& mesh_view = mesh_device.get_view();
      TT_FATAL(
-@@ -340,7 +341,8 @@ ttnn::experimental::prim::AllReduceAsyncDeviceOperation::tensor_return_value_t a
+@@ -341,7 +342,8 @@ ttnn::experimental::prim::AllReduceAsyncDeviceOperation::tensor_return_value_t a
          use_optimal_ccl_for_llama,
          cluster_axis,
          &mesh_device,
@@ -517,8 +517,8 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_common/reduc
  
  #include <enchantum/enchantum.hpp>
  
-@@ -500,4 +501,78 @@ void append_fabric_mux_connection_rt_args(
-     worker_rt_args.push_back(static_cast<uint32_t>(termination_master_virtual_core.y));
+@@ -512,4 +513,78 @@ bool reduce_scatter_line_runtime_rows(
+            tiled_interleaved && chunks_per_sync.has_value() && num_workers_per_link.has_value();
  }
  
 +bool reduce_op_reads_dst(reduction_common::ReduceType math_op, tt::tt_metal::DataType dtype) {
@@ -617,9 +617,9 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_common/reduc
  #include "ttnn/tensor/tensor.hpp"
  
  namespace ttnn::experimental::ccl {
-@@ -253,4 +256,25 @@ void append_fabric_mux_connection_rt_args(
-     tt::tt_metal::ProgramDescriptor& desc,
-     tt::tt_metal::KernelDescriptor::RTArgList& worker_rt_args);
+@@ -265,4 +268,25 @@ bool reduce_scatter_line_runtime_rows(
+     std::optional<uint32_t> chunks_per_sync,
+     std::optional<uint32_t> num_workers_per_link);
  
 +// Whether the reduction reads both operands from DST (max, min and 32-bit
 +// sums), so it can only use half of DST.
@@ -696,15 +696,15 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_asyn
 diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/kernels/line_reduction.cpp ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/kernels/line_reduction.cpp
 --- ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/kernels/line_reduction.cpp
 +++ ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/kernels/line_reduction.cpp
-@@ -5,6 +5,7 @@
- #include <cstdint>
- #include "api/compute/eltwise_binary.h"
+@@ -7,6 +7,7 @@
  #include "api/dataflow/circular_buffer.h"
+ #include "ttnn/operations/ccl/shared_with_host/ccl_runtime_args.hpp"
+ #include "ttnn/operations/common/shared_with_host/runtime_length.hpp"
 +#include "cpp/ttnn/operations/experimental/ccl/reduce_scatter_common/kernels/reduce_tiles.hpp"
  
  void kernel_main() {
      // Define all compile-time arguments at the beginning
-@@ -41,9 +42,13 @@ void kernel_main() {
+@@ -56,9 +57,13 @@ void kernel_main() {
                      cb_intermediate.wait_front(tile_granularity);
  
                      tile_regs_acquire();
@@ -754,7 +754,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_asyn
 diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/reduce_scatter_line_program_factory.hpp ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/reduce_scatter_line_program_factory.hpp
 --- ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/reduce_scatter_line_program_factory.hpp
 +++ ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/reduce_scatter_line_program_factory.hpp
-@@ -7,6 +7,7 @@
+@@ -9,6 +9,7 @@
  #include "reduce_scatter_minimal_async_op_device_operation_types.hpp"
  #include "ttnn/device_operation.hpp"
  #include "ttnn/operations/ccl/ccl_op_fusion.hpp"
@@ -762,17 +762,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_asyn
  
  #include <tt-metalium/core_coord.hpp>
  #include <tt-metalium/host_api.hpp>
-@@ -67,7 +68,8 @@ ReduceScatterProgramArtifacts build_line_reduce_scatter_minimal_async_program_ar
-     std::optional<uint32_t> num_workers_per_direction_opt,
-     std::optional<uint32_t> num_buffers_per_channel,
-     CoreCoord core_grid_offset,
--    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config);
-+    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
-+    reduction_common::ReduceType math_op = reduction_common::ReduceType::Sum);
- 
- void build_line_reduce_scatter_minimal_async_program_artifacts(
-     tt::tt_metal::ProgramDescriptor& program,
-@@ -92,6 +94,7 @@ void build_line_reduce_scatter_minimal_async_program_artifacts(
+@@ -64,6 +65,7 @@ ReduceScatterDescriptorArtifacts build_line_reduce_scatter_minimal_async_program
      std::optional<uint32_t> num_workers_per_direction_opt,
      std::optional<uint32_t> num_buffers_per_channel,
      CoreCoord core_grid_offset,
@@ -784,17 +774,17 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_asyn
 diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/reduce_scatter_minimal_async_program.cpp ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/reduce_scatter_minimal_async_program.cpp
 --- ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/reduce_scatter_minimal_async_program.cpp
 +++ ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/reduce_scatter_minimal_async_program.cpp
-@@ -533,7 +533,8 @@ auto build_ring_reduce_scatter_program_impl(
+@@ -577,7 +577,8 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
      std::optional<uint32_t> num_workers_per_direction_opt,
      std::optional<uint32_t> num_buffers_per_channel,
      const CoreCoord core_grid_offset,
 -    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config) {
 +    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
-+    reduction_common::ReduceType math_op = reduction_common::ReduceType::Sum) {
++    reduction_common::ReduceType math_op) {
      auto* mesh_device = input_tensor.device();
      [[maybe_unused]] bool is_first_chip = ring_index == 0;
      [[maybe_unused]] bool is_last_chip = ring_index == ring_size - 1;
-@@ -676,7 +677,9 @@ auto build_ring_reduce_scatter_program_impl(
+@@ -720,7 +721,9 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
      const uint32_t output_channel_num_pages = output_batch_num_pages / slice_C;
  
      // Extract compute kernel config parameters
@@ -805,7 +795,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_asyn
      const tt::tt_metal::MathFidelity math_fidelity = compute_kernel_config.has_value()
                                                           ? ttnn::get_math_fidelity(compute_kernel_config)
                                                           : tt::tt_metal::MathFidelity::HiFi4;
-@@ -692,6 +695,10 @@ auto build_ring_reduce_scatter_program_impl(
+@@ -736,6 +739,10 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
      uint32_t num_pages_per_packet = packet_size_bytes / l1_scratch_cb_page_size_bytes;
      uint32_t num_tiles_to_write_per_packet = std::min(max_target_noc_addresses_per_packet, num_pages_per_packet);
      uint32_t tile_granularity = std::min(4 * num_tiles_to_write_per_packet, max_dst_size);
@@ -816,65 +806,31 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_asyn
      uint32_t cb_num_pages = 2 * tile_granularity;  // double buffering
      tt::DataFormat df = tt::tt_metal::datatype_to_dataformat_converter(input_tensor.dtype());
  
-@@ -954,6 +961,7 @@ auto build_ring_reduce_scatter_program_impl(
-                                           : "ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/"
-                                             "device/kernels/ring_reduction.cpp";
+@@ -997,10 +1004,12 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
+         compute.kernel_source = compute_kernel_path;
+         compute.core_ranges = sender_worker_core_range_set;
+         compute.named_compile_time_args = sorted_named_args(compute_named_compile_args);
+-        compute.config = tt::tt_metal::ComputeConfigDescriptor{
++        tt::tt_metal::ComputeConfigDescriptor compute_config{
+             .math_fidelity = math_fidelity,
+             .fp32_dest_acc_en = fp32_dest_acc_en,
+         };
++        ::ttnn::experimental::ccl::configure_reduce_op(compute, compute_config, math_op, input_tensor.dtype());
++        compute.config = compute_config;
+         desc.kernels.push_back(std::move(compute));
+     }
  
-+    ::ttnn::experimental::ccl::configure_reduce_op(compute_kernel_config_, math_op, input_tensor.dtype());
-     auto compute_kernel_id =
-         add_kernel(program, compute_kernel_path, sender_worker_core_range_set, compute_kernel_config_);
- 
-@@ -1914,7 +1922,8 @@ ReduceScatterProgramArtifacts build_ring_reduce_scatter_minimal_async_program_ar
+@@ -1248,7 +1257,8 @@ ReduceScatterDescriptorArtifacts build_line_reduce_scatter_minimal_async_program
      std::optional<uint32_t> num_workers_per_direction_opt,
      std::optional<uint32_t> num_buffers_per_channel,
      const CoreCoord core_grid_offset,
 -    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config) {
 +    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
-+    reduction_common::ReduceType math_op = reduction_common::ReduceType::Sum) {
-     return build_ring_reduce_scatter_program_impl(
-         program,
-         input_tensor,
-@@ -1938,7 +1947,8 @@ ReduceScatterProgramArtifacts build_ring_reduce_scatter_minimal_async_program_ar
-         num_workers_per_direction_opt,
-         num_buffers_per_channel,
-         core_grid_offset,
--        compute_kernel_config);
-+        compute_kernel_config,
-+        math_op);
- }
- 
- void build_ring_reduce_scatter_minimal_async_program_artifacts(
-@@ -1964,7 +1974,8 @@ void build_ring_reduce_scatter_minimal_async_program_artifacts(
-     std::optional<uint32_t> num_workers_per_direction_opt,
-     std::optional<uint32_t> num_buffers_per_channel,
-     const CoreCoord core_grid_offset,
--    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config) {
-+    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
-+    reduction_common::ReduceType math_op = reduction_common::ReduceType::Sum) {
-     build_ring_reduce_scatter_program_impl(
-         program,
-         input_tensor,
-@@ -1988,7 +1999,8 @@ void build_ring_reduce_scatter_minimal_async_program_artifacts(
-         num_workers_per_direction_opt,
-         num_buffers_per_channel,
-         core_grid_offset,
--        compute_kernel_config);
-+        compute_kernel_config,
-+        math_op);
- }
- 
- template <typename ProgramOrDesc>
-@@ -2017,7 +2029,8 @@ auto build_line_reduce_scatter_program_impl(
-     std::optional<uint32_t> num_workers_per_direction_opt,
-     std::optional<uint32_t> num_buffers_per_channel,
-     const CoreCoord core_grid_offset,
--    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config) {
-+    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
-+    reduction_common::ReduceType math_op = reduction_common::ReduceType::Sum) {
++    reduction_common::ReduceType math_op) {
      /**
       * Line Reduce Scatter
       *
-@@ -2144,7 +2157,9 @@ auto build_line_reduce_scatter_program_impl(
+@@ -1376,7 +1386,9 @@ ReduceScatterDescriptorArtifacts build_line_reduce_scatter_minimal_async_program
      CoreRangeSet mux_core_range_set = CoreRangeSet(mux_core_ranges);
  
      // Extract compute kernel config parameters
@@ -885,7 +841,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_asyn
      const tt::tt_metal::MathFidelity math_fidelity = compute_kernel_config.has_value()
                                                           ? ttnn::get_math_fidelity(compute_kernel_config)
                                                           : tt::tt_metal::MathFidelity::HiFi4;
-@@ -2158,6 +2173,10 @@ auto build_line_reduce_scatter_program_impl(
+@@ -1390,6 +1402,10 @@ ReduceScatterDescriptorArtifacts build_line_reduce_scatter_minimal_async_program
      uint32_t max_scatter_write_pages = 2;
      uint32_t tiles_to_write_per_packet = std::min(num_pages_per_packet, max_scatter_write_pages);
      uint32_t tile_granularity = std::min(4 * num_pages_per_packet, max_dst_size);
@@ -896,65 +852,26 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_asyn
      uint32_t cb_num_pages = 3 * tile_granularity;  // triple buffering
      tt::DataFormat df = tt::tt_metal::datatype_to_dataformat_converter(input_tensor.dtype());
  
-@@ -2424,6 +2443,7 @@ auto build_line_reduce_scatter_program_impl(
-             slice_B,
-             slice_C,
-             normalized_dim)};
-+    ::ttnn::experimental::ccl::configure_reduce_op(sender_reduce_kernel_config, math_op, input_tensor.dtype());
+@@ -1665,6 +1681,8 @@ ReduceScatterDescriptorArtifacts build_line_reduce_scatter_minimal_async_program
+             slice_Wt,
+             runtime_rows)};
  
++    ::ttnn::experimental::ccl::configure_reduce_op(sender_reduce_kernel_config, math_op, input_tensor.dtype());
++
      std::string sender_reduce_kernel_path =
          normalized_dim == 0 ? "ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/"
-@@ -2661,7 +2681,8 @@ ReduceScatterProgramArtifacts build_line_reduce_scatter_minimal_async_program_ar
-     std::optional<uint32_t> num_workers_per_direction_opt,
-     std::optional<uint32_t> num_buffers_per_channel,
-     const CoreCoord core_grid_offset,
--    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config) {
-+    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
-+    reduction_common::ReduceType math_op = reduction_common::ReduceType::Sum) {
-     return build_line_reduce_scatter_program_impl(
-         program,
-         input_tensor,
-@@ -2685,7 +2706,8 @@ ReduceScatterProgramArtifacts build_line_reduce_scatter_minimal_async_program_ar
-         num_workers_per_direction_opt,
-         num_buffers_per_channel,
-         core_grid_offset,
--        compute_kernel_config);
-+        compute_kernel_config,
-+        math_op);
- }
- 
- void build_line_reduce_scatter_minimal_async_program_artifacts(
-@@ -2711,7 +2733,8 @@ void build_line_reduce_scatter_minimal_async_program_artifacts(
-     std::optional<uint32_t> num_workers_per_direction_opt,
-     std::optional<uint32_t> num_buffers_per_channel,
-     const CoreCoord core_grid_offset,
--    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config) {
-+    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
-+    reduction_common::ReduceType math_op = reduction_common::ReduceType::Sum) {
-     build_line_reduce_scatter_program_impl(
-         program,
-         input_tensor,
-@@ -2735,7 +2758,8 @@ void build_line_reduce_scatter_minimal_async_program_artifacts(
-         num_workers_per_direction_opt,
-         num_buffers_per_channel,
-         core_grid_offset,
--        compute_kernel_config);
-+        compute_kernel_config,
-+        math_op);
- }
- 
- }  // namespace ttnn
-@@ -2787,7 +2811,8 @@ ReduceScatterProgramArtifacts build_ring_reduce_scatter_minimal_async_program_ar
+                               "device/kernels/dim_zero_line_reduction.cpp"
+@@ -1889,7 +1907,8 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
      std::optional<uint32_t> num_workers_per_direction_opt,
      std::optional<uint32_t> num_buffers_per_channel,
      CoreCoord core_grid_offset,
 -    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config) {
 +    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
 +    reduction_common::ReduceType math_op) {
-     return ::ttnn::build_ring_reduce_scatter_minimal_async_program_artifacts(
-         program,
+     return ::ttnn::build_ring_reduce_scatter_minimal_async_program_descriptor(
+         desc,
          input_tensor,
-@@ -2811,7 +2836,8 @@ ReduceScatterProgramArtifacts build_ring_reduce_scatter_minimal_async_program_ar
+@@ -1913,7 +1932,8 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
          num_workers_per_direction_opt,
          num_buffers_per_channel,
          core_grid_offset,
@@ -963,18 +880,18 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_asyn
 +        math_op);
  }
  
- ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program_descriptor(
-@@ -2895,7 +2921,8 @@ ReduceScatterProgramArtifacts build_line_reduce_scatter_minimal_async_program_ar
+ void apply_ring_reduce_scatter_semaphore_args(
+@@ -1947,7 +1967,8 @@ ReduceScatterDescriptorArtifacts build_line_reduce_scatter_minimal_async_program
      std::optional<uint32_t> num_workers_per_direction_opt,
      std::optional<uint32_t> num_buffers_per_channel,
      CoreCoord core_grid_offset,
 -    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config) {
 +    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
 +    reduction_common::ReduceType math_op) {
-     return ::ttnn::build_line_reduce_scatter_minimal_async_program_artifacts(
-         program,
+     return ::ttnn::build_line_reduce_scatter_minimal_async_program_descriptor(
+         desc,
          input_tensor,
-@@ -2919,7 +2946,8 @@ ReduceScatterProgramArtifacts build_line_reduce_scatter_minimal_async_program_ar
+@@ -1971,7 +1992,8 @@ ReduceScatterDescriptorArtifacts build_line_reduce_scatter_minimal_async_program
          num_workers_per_direction_opt,
          num_buffers_per_channel,
          core_grid_offset,
@@ -983,51 +900,21 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_asyn
 +        math_op);
  }
  
- void build_ring_reduce_scatter_minimal_async_program_artifacts(
-@@ -2945,7 +2973,8 @@ void build_ring_reduce_scatter_minimal_async_program_artifacts(
-     std::optional<uint32_t> num_workers_per_direction_opt,
-     std::optional<uint32_t> num_buffers_per_channel,
-     CoreCoord core_grid_offset,
--    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config) {
-+    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
-+    reduction_common::ReduceType math_op) {
-     ::ttnn::build_ring_reduce_scatter_minimal_async_program_artifacts(
-         program,
-         input_tensor,
-@@ -2969,7 +2998,8 @@ void build_ring_reduce_scatter_minimal_async_program_artifacts(
-         num_workers_per_direction_opt,
-         num_buffers_per_channel,
-         core_grid_offset,
--        compute_kernel_config);
-+        compute_kernel_config,
-+        math_op);
- }
- 
- void build_line_reduce_scatter_minimal_async_program_artifacts(
-@@ -2995,7 +3025,8 @@ void build_line_reduce_scatter_minimal_async_program_artifacts(
-     std::optional<uint32_t> num_workers_per_direction_opt,
-     std::optional<uint32_t> num_buffers_per_channel,
-     CoreCoord core_grid_offset,
--    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config) {
-+    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
-+    reduction_common::ReduceType math_op) {
-     ::ttnn::build_line_reduce_scatter_minimal_async_program_artifacts(
-         program,
-         input_tensor,
-@@ -3019,7 +3050,8 @@ void build_line_reduce_scatter_minimal_async_program_artifacts(
-         num_workers_per_direction_opt,
-         num_buffers_per_channel,
-         core_grid_offset,
--        compute_kernel_config);
-+        compute_kernel_config,
-+        math_op);
- }
- 
- // Mesh Workload Factory implementations
+ namespace {
+@@ -2061,7 +2083,8 @@ tt::tt_metal::WorkloadDescriptor build_workload_descriptor(
+             operation_attributes.num_workers_per_link,
+             operation_attributes.num_buffers_per_channel,
+             CoreCoord(0, 0),
+-            operation_attributes.compute_kernel_config);
++            operation_attributes.compute_kernel_config,
++            reduction_common::ReduceType::Sum);
+         check_reduce_scatter_kernels(kernels, expected_kernels);
+         workload.programs.push_back({ttnn::MeshCoordinateRange(coord), std::move(desc)});
+     }
 diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/reduce_scatter_ring_program_factory.hpp ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/reduce_scatter_ring_program_factory.hpp
 --- ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/reduce_scatter_ring_program_factory.hpp
 +++ ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/reduce_scatter_ring_program_factory.hpp
-@@ -7,6 +7,7 @@
+@@ -9,6 +9,7 @@
  #include "reduce_scatter_minimal_async_op_device_operation_types.hpp"
  #include "ttnn/device_operation.hpp"
  #include "ttnn/operations/ccl/ccl_op_fusion.hpp"
@@ -1035,17 +922,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_asyn
  
  #include <tt-metalium/core_coord.hpp>
  #include <tt-metalium/host_api.hpp>
-@@ -64,7 +65,8 @@ ReduceScatterProgramArtifacts build_ring_reduce_scatter_minimal_async_program_ar
-     std::optional<uint32_t> num_workers_per_direction_opt,
-     std::optional<uint32_t> num_buffers_per_channel,
-     CoreCoord core_grid_offset,
--    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config);
-+    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
-+    reduction_common::ReduceType math_op = reduction_common::ReduceType::Sum);
- 
- ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program_descriptor(
-     tt::tt_metal::ProgramDescriptor& desc,
-@@ -114,7 +116,8 @@ void build_ring_reduce_scatter_minimal_async_program_artifacts(
+@@ -61,7 +62,8 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
      std::optional<uint32_t> num_workers_per_direction_opt,
      std::optional<uint32_t> num_buffers_per_channel,
      CoreCoord core_grid_offset,

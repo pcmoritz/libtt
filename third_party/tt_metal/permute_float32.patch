@@ -1,3 +1,17 @@
+diff --git ttnn/cpp/ttnn/operations/data_movement/common/common.cpp ttnn/cpp/ttnn/operations/data_movement/common/common.cpp
+--- ttnn/cpp/ttnn/operations/data_movement/common/common.cpp
++++ ttnn/cpp/ttnn/operations/data_movement/common/common.cpp
+@@ -739,6 +739,10 @@ uint32_t pack_scalar_into_uint32(DataType dtype, float value) {
+     switch (dtype) {
+         case DataType::FLOAT32: return std::bit_cast<uint32_t>(value);
+         case DataType::BFLOAT16: return pack_two_bfloat16_into_uint32({bfloat16(value), bfloat16(value)});
++        case DataType::FLOAT16: {
++            const uint16_t v = tt::tt_metal::float16(value).bits;
++            return pack_two_uint16_into_uint32({v, v});
++        }
+         case DataType::UINT16: {
+             const uint16_t v = float_to_uint16(value);
+             return pack_two_uint16_into_uint32({v, v});
 diff --git ttnn/cpp/ttnn/operations/data_movement/permute/device/kernels/compute/transpose_xw_tiled.cpp ttnn/cpp/ttnn/operations/data_movement/permute/device/kernels/compute/transpose_xw_tiled.cpp
 --- ttnn/cpp/ttnn/operations/data_movement/permute/device/kernels/compute/transpose_xw_tiled.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/permute/device/kernels/compute/transpose_xw_tiled.cpp
@@ -12,18 +26,3 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/permute/device/kernels/compute
  
          // transpose input
          dfb_tilize_exp.wait_front(1);
-diff --git ttnn/cpp/ttnn/operations/data_movement/permute/device/permute_tiled_program_factory.cpp ttnn/cpp/ttnn/operations/data_movement/permute/device/permute_tiled_program_factory.cpp
---- ttnn/cpp/ttnn/operations/data_movement/permute/device/permute_tiled_program_factory.cpp
-+++ ttnn/cpp/ttnn/operations/data_movement/permute/device/permute_tiled_program_factory.cpp
-@@ -693,6 +693,11 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTiledG
-             case DataType::BFLOAT16:
-                 padding_val_packed = pack_two_bfloat16_into_uint32({bfloat16(pad_value), bfloat16(pad_value)});
-                 break;
-+            case DataType::FLOAT16: {
-+                auto value = float16(pad_value).bits;
-+                padding_val_packed = pack_two_uint16_into_uint32({value, value});
-+                break;
-+            }
-             case DataType::UINT16:
-                 padding_val_packed =
-                     pack_two_uint16_into_uint32({float_to_uint16(pad_value), float_to_uint16(pad_value)});

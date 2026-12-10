@@ -1,7 +1,7 @@
 diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h
 --- tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h
 +++ tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h
-@@ -900,21 +900,44 @@ inline void bitonic_topk_inc_x4_dest(std::uint32_t inc, bool cr)
+@@ -788,19 +788,42 @@ inline void bitonic_topk_inc_x4_dest(std::uint32_t inc, bool cr) {
  // fused packed keys never take the comparator-stable path (their bf16 slab is widened into
  // 32-bit DEST by the same SrcA datacopy, which canonicalizes +-0 before the fuse -- silicon-probed).
  // Predicate: (x & 0x7FFFFFFF) == 0 (zero magnitude); action: x &= 0x7FFFFFFF (-> +0.0).
@@ -10,8 +10,7 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_to
 +// 0x7FFFFFFF, which therefore stays above every canonical value. In 16-bit DEST (bfloat16 values) the
 +// values go through the default float load and store, which widen them to and narrow them from fp32.
 +template <bool CANONICALIZE_NAN = false, bool IS_32BIT_DEST = true>
- inline void _topk_canonicalize_negzero_value_tiles_()
- {
+ inline void _topk_canonicalize_negzero_value_tiles_() {
 +    constexpr InstrModLoadStore value_mode = IS_32BIT_DEST ? InstrModLoadStore::INT32 : InstrModLoadStore::DEFAULT;
      TOPK_SFPENCC_ALL_LANES_ON();
      sfpi::vConstIntPrgm0 = 0x7FFFFFFF;
@@ -24,8 +23,7 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_to
 +    }
      set_dst_write_addr(0);
      TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
-     for (std::uint32_t off = 0; off < 128; off += 2)
-     {
+     for (std::uint32_t off = 0; off < 128; off += 2) {
 -        TT_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_7, off);
 +        TT_SFPLOAD(p_sfpu::LREG0, value_mode, ADDR_MOD_7, off);
          TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG1, 0);
@@ -48,7 +46,7 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_to
      }
      set_dst_write_addr(0);
      TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
-@@ -1755,10 +1778,12 @@ inline void calculate_topk_stamp_tile_rank_range(std::uint32_t dst_tile_index, s
+@@ -1549,10 +1572,12 @@ inline void calculate_topk_stamp_tile_rank_range(std::uint32_t dst_tile_index, s
      _topk_stamp_tile_rank_range_<largest, TAG_BITS>(dst_tile_index, rank_base);
  }
  
@@ -78,7 +76,7 @@ diff --git tt_metal/hw/ckernels/quasar/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.
 diff --git tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h
 --- tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h
 +++ tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h
-@@ -904,21 +904,44 @@ inline void bitonic_topk_inc_x4_dest(std::uint32_t inc, bool cr)
+@@ -804,19 +804,42 @@ inline void bitonic_topk_inc_x4_dest(std::uint32_t inc, bool cr) {
  // fused packed keys never take the comparator-stable path (their bf16 slab is widened into
  // 32-bit DEST by the same SrcA datacopy, which canonicalizes +-0 before the fuse -- silicon-probed).
  // Predicate: (x & 0x7FFFFFFF) == 0 (zero magnitude); action: x &= 0x7FFFFFFF (-> +0.0).
@@ -87,8 +85,7 @@ diff --git tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_
 +// 0x7FFFFFFF, which therefore stays above every canonical value. In 16-bit DEST (bfloat16 values) the
 +// values go through the default float load and store, which widen them to and narrow them from fp32.
 +template <bool CANONICALIZE_NAN = false, bool IS_32BIT_DEST = true>
- inline void _topk_canonicalize_negzero_value_tiles_()
- {
+ inline void _topk_canonicalize_negzero_value_tiles_() {
 +    constexpr InstrModLoadStore value_mode = IS_32BIT_DEST ? InstrModLoadStore::INT32 : InstrModLoadStore::DEFAULT;
      TOPK_SFPENCC_ALL_LANES_ON();
      sfpi::vConstIntPrgm0 = 0x7FFFFFFF;
@@ -101,8 +98,7 @@ diff --git tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_
 +    }
      set_dst_write_addr(0);
      TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
-     for (std::uint32_t off = 0; off < 128; off += 2)
-     {
+     for (std::uint32_t off = 0; off < 128; off += 2) {
 -        TT_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_3, off);
 +        TT_SFPLOAD(p_sfpu::LREG0, value_mode, ADDR_MOD_3, off);
          TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG1, 0);
@@ -125,7 +121,7 @@ diff --git tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_
      }
      set_dst_write_addr(0);
      TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
-@@ -1716,10 +1739,12 @@ inline void calculate_topk_stamp_tile_rank_range(std::uint32_t dst_tile_index, s
+@@ -1531,10 +1554,12 @@ inline void calculate_topk_stamp_tile_rank_range(std::uint32_t dst_tile_index, s
      _topk_stamp_tile_rank_range_<largest, TAG_BITS>(dst_tile_index, rank_base);
  }
  

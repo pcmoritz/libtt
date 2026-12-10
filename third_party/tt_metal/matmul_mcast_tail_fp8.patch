@@ -1,7 +1,7 @@
 diff --git ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_multicore_reuse_mcast_1d_program_factory.cpp ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_multicore_reuse_mcast_1d_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_multicore_reuse_mcast_1d_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_multicore_reuse_mcast_1d_program_factory.cpp
-@@ -73,10 +73,16 @@ static void reserve_multicast_tail(
+@@ -76,10 +76,16 @@ static void reserve_multicast_tail(
      Group<WorkUnitSpec>& work_units,
      const CoreRangeSet& idle_cores,
      const DFBSpecName& dfb,
@@ -13,21 +13,21 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_multicore_reuse
 +    // Blackhole rejects a compute kernel with a 16-bit Dest on a core with an FP8 buffer. The consumer
 +    // does no math, so only that check sets its Dest width (32-bit for every buffer would make a
 +    // Float32 one need an unpack mode).
-+    tt::tt_metal::experimental::ComputeHardwareConfig consumer_hw{};
++    tt_metal::ComputeHardwareConfig consumer_hw{};
 +    consumer_hw.enable_32_bit_dest = tt::is_fp8_format(dfb_format);
      const KernelSpecName producer{"mcast_tail_producer"};
      const KernelSpecName consumer{"mcast_tail_consumer"};
      kernels.push_back(KernelSpec{
-@@ -91,7 +97,7 @@ static void reserve_multicast_tail(
+@@ -94,7 +100,7 @@ static void reserve_multicast_tail(
          .source = "ttnn/cpp/ttnn/operations/matmul/device/kernels/compute/mcast_tail_reservation.cpp",
          .dfb_bindings = {DFBBinding{
              .dfb_spec_name = dfb, .accessor_name = "reserved", .endpoint_type = DFBEndpointType::CONSUMER}},
--        .hw_config = tt::tt_metal::experimental::ComputeHardwareConfig{},
+-        .hw_config = tt_metal::ComputeHardwareConfig{},
 +        .hw_config = consumer_hw,
      });
      work_units.push_back(WorkUnitSpec{
          .name = "multicast_tail_storage", .kernels = {producer, consumer}, .target_nodes = idle_cores});
-@@ -4369,7 +4375,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
+@@ -4372,7 +4378,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
      }
  
      reserve_multicast_tail(
@@ -36,7 +36,7 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_multicore_reuse
  
      ////////////////////////////////////////////////////////////////////////////
      //                      Tensor parameters
-@@ -6012,7 +6018,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
+@@ -6016,7 +6022,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
      }
  
      reserve_multicast_tail(

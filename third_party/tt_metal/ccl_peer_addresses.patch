@@ -57,7 +57,7 @@ diff --git ttnn/cpp/ttnn/operations/ccl/all_gather/device/all_gather_unicast_fac
  
      const uint32_t packet_size = operation_attributes.packet_size;
  
-@@ -411,7 +411,6 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
+@@ -412,7 +412,6 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
          num_devices,               // device count (stripe indexing)
          cb0_id,                    // cb id
          cb_page_size,              // cb entry size
@@ -65,7 +65,7 @@ diff --git ttnn/cpp/ttnn/operations/ccl/all_gather/device/all_gather_unicast_fac
      };
      tt::tt_metal::TensorAccessorArgs(input_tensor.buffer()).append_to(reader_compile_args);
      tt::tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(reader_compile_args);
-@@ -425,7 +424,6 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
+@@ -426,7 +425,6 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
          cb0_id,                    // cb id
          cb_page_size,              // cb entry size
          packet_size,               // packet_size
@@ -73,7 +73,7 @@ diff --git ttnn/cpp/ttnn/operations/ccl/all_gather/device/all_gather_unicast_fac
          data_valid_granularity,    // signal data_valid once per this many CB pages
      };
      tt::tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(writer_compile_args);
-@@ -518,6 +516,23 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
+@@ -519,6 +517,23 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
                      final_count = is_forward ? half : (num_worker_output_chunks - half);
                  }
  
@@ -97,7 +97,7 @@ diff --git ttnn/cpp/ttnn/operations/ccl/all_gather/device/all_gather_unicast_fac
                  // Chunks the upstream delivers into our output (relayed full stripes + sink). The even-ring
                  // antipode arrives as a half, so it contributes final_count instead of a full stripe.
                  const uint32_t total_chunks = num_recv * num_worker_output_chunks -
-@@ -537,7 +552,6 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
+@@ -538,7 +553,6 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
                      final_count,               // last-iteration slice length (even-ring split)
                      input_tile_id_start,       // local data: input page start
                      input_tile_id_end,         // local data: input page end
@@ -105,7 +105,7 @@ diff --git ttnn/cpp/ttnn/operations/ccl/all_gather/device/all_gather_unicast_fac
                      data_valid_sem_addr,       // smuggled-rta-ok: workload-scoped GlobalSemaphore
                  };
                  emplace_runtime_args_with_leading_buffers(
-@@ -563,6 +577,8 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
+@@ -564,6 +578,8 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
                      do_local_write ? 1u : 0u,         // write local data into local output on iteration 0
                      barrier_sem_addr,                 // smuggled-rta-ok: workload-scoped GlobalSemaphore
                      data_valid_sem_addr,              // smuggled-rta-ok: workload-scoped GlobalSemaphore
@@ -114,7 +114,7 @@ diff --git ttnn/cpp/ttnn/operations/ccl/all_gather/device/all_gather_unicast_fac
                      (uint32_t)partner_core.x,         // barrier_sem target (neighbor partner core x)
                      (uint32_t)partner_core.y,         // barrier_sem target (neighbor partner core y)
                      (uint32_t)mirror_core.x,          // data_valid_sem target (neighbor mirror core x)
-@@ -634,7 +650,8 @@ tt::tt_metal::WorkloadDescriptor AllGatherUnicastFactory::create_workload_descri
+@@ -635,7 +651,8 @@ tt::tt_metal::WorkloadDescriptor AllGatherUnicastFactory::create_workload_descri
      // Since Fabric doesn't provide such capability within kernels, we need to manually sync using global semaphores.
      // Allocate the semaphore in L1_SMALL to avoid fragmenting the larger L1 memory pool.
      // Two semaphores:
@@ -287,7 +287,7 @@ diff --git ttnn/cpp/ttnn/operations/ccl/ccl_common.cpp ttnn/cpp/ttnn/operations/
 diff --git ttnn/cpp/ttnn/operations/ccl/ccl_common.hpp ttnn/cpp/ttnn/operations/ccl/ccl_common.hpp
 --- ttnn/cpp/ttnn/operations/ccl/ccl_common.hpp
 +++ ttnn/cpp/ttnn/operations/ccl/ccl_common.hpp
-@@ -47,6 +47,13 @@ bool is_axis_straight(const tt::tt_metal::distributed::MeshDevice& mesh_device,
+@@ -48,6 +48,13 @@ bool is_axis_straight(const tt::tt_metal::distributed::MeshDevice& mesh_device,
  // fewer devices, which closes on the link it already uses.
  bool is_axis_wrap_wired(const tt::tt_metal::distributed::MeshDevice& mesh_device, uint32_t axis);
  
@@ -329,7 +329,7 @@ diff --git ttnn/cpp/ttnn/operations/ccl/reduce_scatter/reduce_scatter.cpp ttnn/c
  #include "ttnn/operations/experimental/ccl/reduce_scatter_minimal_direct/reduce_scatter_minimal_direct.hpp"
  #include "ttnn/operations/experimental/ccl/reduce_scatter_minimal_direct/device/reduce_scatter_minimal_direct_op_device_operation.hpp"
 @@ -91,6 +93,67 @@ bool use_direct_reduce_scatter(
-     return buffer != nullptr && static_cast<uint64_t>(buffer->size()) <= k_direct_rs_max_input_bytes;
+     return buffer != nullptr && static_cast<uint64_t>(buffer->device_local_size()) <= k_direct_rs_max_input_bytes;
  }
  
 +
@@ -440,9 +440,9 @@ diff --git ttnn/cpp/ttnn/operations/ccl/reduce_scatter/reduce_scatter.cpp ttnn/c
 diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_async/device/all_gather_async_device_operation.cpp ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_async/device/all_gather_async_device_operation.cpp
 --- ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_async/device/all_gather_async_device_operation.cpp
 +++ ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_async/device/all_gather_async_device_operation.cpp
-@@ -80,6 +80,10 @@ AllGatherAsyncDeviceOperation::program_factory_t AllGatherAsyncDeviceOperation::
- void AllGatherAsyncDeviceOperation::validate_on_program_cache_miss(
+@@ -130,6 +130,10 @@ void AllGatherAsyncDeviceOperation::validate_on_program_cache_miss(
      const AllGatherAsyncParams& args, const AllGatherAsyncInputs& tensor_args) {
+     validate_row_dependent_invariants(args, tensor_args);
      const auto& input_tensor = tensor_args.input_tensor;
 +    TT_FATAL(
 +        ::ttnn::ccl::is_fully_local(*input_tensor.device()),
@@ -450,7 +450,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_async/device/all
 +        "share: use ttnn::all_gather, whose unicast algorithm trades addresses");
      const auto& layout = input_tensor.layout();
      const auto& dtype = input_tensor.dtype();
-     const auto& page_size = input_tensor.buffer()->page_size();
+     const auto& page_size = input_tensor.mesh_buffer().page_size();
 diff --git ttnn/cpp/ttnn/operations/experimental/ccl/composite_common.cpp ttnn/cpp/ttnn/operations/experimental/ccl/composite_common.cpp
 --- ttnn/cpp/ttnn/operations/experimental/ccl/composite_common.cpp
 +++ ttnn/cpp/ttnn/operations/experimental/ccl/composite_common.cpp
@@ -564,7 +564,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_asyn
 diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/kernels/line_reduce_scatter_minimal_async_writer.cpp ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/kernels/line_reduce_scatter_minimal_async_writer.cpp
 --- ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/kernels/line_reduce_scatter_minimal_async_writer.cpp
 +++ ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/kernels/line_reduce_scatter_minimal_async_writer.cpp
-@@ -148,15 +148,11 @@ void kernel_main() {
+@@ -152,15 +152,11 @@ void kernel_main() {
  
      const auto [intermediate_mapping_table, intermediate_rt_increment] =
          experimental::shard_addr_gen_utils::get_shard_map<intermediate_tensor_shard_info>(get_arg_addr(arg_idx));
@@ -580,7 +580,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_asyn
  #endif
  
  #ifdef OUTPUT_IS_SHARDED
-@@ -226,6 +222,9 @@ void kernel_main() {
+@@ -230,6 +226,9 @@ void kernel_main() {
      auto pkt_unicast_hdr = PacketHeaderPool::allocate_header();
      auto pkt_hdr_seminc = PacketHeaderPool::allocate_header();
  
@@ -590,7 +590,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_asyn
      if (use_barrier_sem) {
          if (num_targets_in_direction) {
              // Use neighbor unicast instead of multicast to support reshaped 'logical linear' mesh devices
-@@ -235,8 +234,8 @@ void kernel_main() {
+@@ -239,8 +238,8 @@ void kernel_main() {
                  pkt_hdr_seminc,
                  static_cast<uint8_t>(unicast_route_info.distance_in_hops),
                  tt::tt_fabric::NocUnicastAtomicIncCommandHeader{
@@ -601,7 +601,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_asyn
  
              uint64_t opposite_direction_barrier_sem_noc_addr_in_pkt =
                  safe_get_noc_addr(opposite_core_sem_noc0_x, opposite_core_sem_noc0_y, barrier_sem, 0);
-@@ -249,9 +248,18 @@ void kernel_main() {
+@@ -253,9 +252,18 @@ void kernel_main() {
              // backward) handshake with each other, so the target is structurally 1 and does not
              // depend on barrier_target_count.
              noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem), 1);
@@ -623,7 +623,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_asyn
 diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/reduce_scatter_minimal_async_op_device_operation.cpp ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/reduce_scatter_minimal_async_op_device_operation.cpp
 --- ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/reduce_scatter_minimal_async_op_device_operation.cpp
 +++ ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/reduce_scatter_minimal_async_op_device_operation.cpp
-@@ -67,6 +67,11 @@ void ReduceScatterMinimalAsyncDeviceOperation::validate_on_program_cache_hit(
+@@ -143,6 +143,11 @@ void ReduceScatterMinimalAsyncDeviceOperation::validate_on_program_cache_hit(
  
  void ReduceScatterMinimalAsyncDeviceOperation::validate_on_program_cache_miss(
      const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
@@ -638,7 +638,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_asyn
 diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/reduce_scatter_minimal_async_program.cpp ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/reduce_scatter_minimal_async_program.cpp
 --- ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/reduce_scatter_minimal_async_program.cpp
 +++ ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/reduce_scatter_minimal_async_program.cpp
-@@ -2560,13 +2560,18 @@ auto build_line_reduce_scatter_program_impl(
+@@ -1799,13 +1799,18 @@ ReduceScatterDescriptorArtifacts build_line_reduce_scatter_minimal_async_program
                  CoreCoord termination_master_virtual_core =
                      mesh_device->worker_core_from_logical_core(termination_master_logical_core);
  

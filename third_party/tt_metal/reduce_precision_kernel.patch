@@ -136,7 +136,7 @@ new file mode 100644
 diff --git tt_metal/hw/inc/api/compute/eltwise_unary/sfpu_split_includes.h tt_metal/hw/inc/api/compute/eltwise_unary/sfpu_split_includes.h
 --- tt_metal/hw/inc/api/compute/eltwise_unary/sfpu_split_includes.h
 +++ tt_metal/hw/inc/api/compute/eltwise_unary/sfpu_split_includes.h
-@@ -88,6 +88,10 @@
+@@ -92,6 +92,10 @@
  #include "api/compute/eltwise_unary/bitwise_not.h"
  #endif
  
@@ -161,9 +161,9 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/unary/common/unary_op_types.hpp ttnn
 diff --git ttnn/cpp/ttnn/operations/eltwise/unary/common/unary_op_utils.cpp ttnn/cpp/ttnn/operations/eltwise/unary/common/unary_op_utils.cpp
 --- ttnn/cpp/ttnn/operations/eltwise/unary/common/unary_op_utils.cpp
 +++ ttnn/cpp/ttnn/operations/eltwise/unary/common/unary_op_utils.cpp
-@@ -15,6 +15,16 @@ namespace ttnn::operations::unary::utils {
- 
- namespace {
+@@ -25,6 +25,16 @@ uint32_t float_scalar_bits(float value, std::optional<DataType> input_dtype) {
+     return std::bit_cast<uint32_t>(input_dtype == DataType::BFLOAT16 ? static_cast<float>(bfloat16(value)) : value);
+ }
  
 +// Exponent and mantissa widths of a reduce_precision input.
 +std::pair<uint32_t, uint32_t> reduce_precision_input_format(DataType dtype) {
@@ -178,7 +178,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/unary/common/unary_op_utils.cpp ttnn
  std::string get_macro_definition(UnaryOpType op_type) {
      switch (op_type) {
          case UnaryOpType::EXP: return "SFPU_OP_EXP_INCLUDE";
-@@ -73,6 +83,7 @@ std::string get_macro_definition(UnaryOpType op_type) {
+@@ -84,6 +94,7 @@ std::string get_macro_definition(UnaryOpType op_type) {
          case UnaryOpType::BITWISE_OR:
          case UnaryOpType::BITWISE_XOR: return "SFPU_OP_BITWISE_INCLUDE";
          case UnaryOpType::BITWISE_NOT: return "SFPU_OP_BITWISE_NOT_INCLUDE";
@@ -186,7 +186,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/unary/common/unary_op_utils.cpp ttnn
          case UnaryOpType::LEFT_SHIFT:
          case UnaryOpType::RIGHT_SHIFT: return "SFPU_OP_SHIFT_INCLUDE";
          case UnaryOpType::REMAINDER: return "SFPU_OP_REMAINDER_INCLUDE";
-@@ -299,6 +310,20 @@ std::pair<std::string, std::string> get_op_init_and_func_parameterized(
+@@ -360,6 +371,20 @@ std::pair<std::string, std::string> get_op_init_and_func_parameterized(
              return {
                  fmt::format("tanh_tile_init<{}u>();", (uint32_t)param0),
                  fmt::format("tanh_tile<{1}u>({0});", idst, (uint32_t)param0)};
@@ -210,7 +210,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/unary/common/unary_op_utils.cpp ttnn
 diff --git ttnn/cpp/ttnn/operations/eltwise/unary/common/unary_op_utils.hpp ttnn/cpp/ttnn/operations/eltwise/unary/common/unary_op_utils.hpp
 --- ttnn/cpp/ttnn/operations/eltwise/unary/common/unary_op_utils.hpp
 +++ ttnn/cpp/ttnn/operations/eltwise/unary/common/unary_op_utils.hpp
-@@ -84,6 +84,7 @@ bool is_parametrized_type(T val) {
+@@ -109,6 +109,7 @@ bool is_parametrized_type(T val) {
          case UnaryOpType::UNARY_LE:
          case UnaryOpType::TYPECAST:
          case UnaryOpType::BITCAST:
@@ -221,7 +221,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/unary/common/unary_op_utils.hpp ttnn
 diff --git ttnn/cpp/ttnn/operations/eltwise/unary/device/unary_program_factory.cpp ttnn/cpp/ttnn/operations/eltwise/unary/device/unary_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/eltwise/unary/device/unary_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/eltwise/unary/device/unary_program_factory.cpp
-@@ -440,10 +440,13 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
+@@ -475,10 +475,13 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
      const auto& ops_chain = operation_attributes.op_chain;
      TT_FATAL(!ops_chain.empty(), "Unary: op_chain must not be empty");
      const bool is_bitcast = ops_chain.size() == 1 && ops_chain[0].type() == UnaryOpType::BITCAST;
@@ -236,7 +236,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/unary/device/unary_program_factory.c
          (input.dtype() == DataType::FLOAT16 || ops_chain[0].type() == UnaryOpType::NEG ||
           ops_chain[0].type() == UnaryOpType::ABS || ops_chain[0].type() == UnaryOpType::LOG1P) &&
          get_compute_kernel_path(ops_chain[0].type(), input.dtype()) == "eltwise_sfpu_metal2.cpp";
-@@ -464,7 +467,9 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
+@@ -499,7 +502,9 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
      }
  
      // Drives both enable_32_bit_dest and the unpack modes below, which must agree with it.
@@ -247,7 +247,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/unary/device/unary_program_factory.c
                                    output.dtype() == DataType::FLOAT16 || promote_narrow_float;
      uint32_t packed_scalar1 = 0;
      uint32_t packed_scalar2 = 0;
-@@ -475,8 +480,8 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
+@@ -510,8 +515,8 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
      uint32_t single_tile_size = tile_size(dfb_data_format);
      DataFormat dfb_data_format_output =
          promote_narrow_float && !use_native_fp16_pack ? raw_16bit_sfpu_format : cb_dataformat_for(output.dtype());
@@ -258,9 +258,9 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/unary/device/unary_program_factory.c
          // Unsigned semantics therefore apply to both unpacking and packing.
          dfb_data_format_output = input.element_size() == sizeof(uint16_t) ? DataFormat::UInt16 : DataFormat::UInt32;
      }
-@@ -534,8 +539,7 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
-         "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/compute/{}",
-         get_compute_kernel_path(ops_chain[0].type(), input.dtype()));
+@@ -590,8 +595,7 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
+         bf16_kernel_defines ? std::string_view{"eltwise_sfpu_metal2.cpp"}
+                             : get_compute_kernel_path(ops_chain[0].type(), input.dtype()));
  
 -    DataFormat dfb_data_format_for_input =
 -        (ops_chain[0].type() == unary::UnaryOpType::BITCAST) ? dfb_data_format_output : dfb_data_format;
@@ -271,7 +271,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/unary/device/unary_program_factory.c
 diff --git ttnn/cpp/ttnn/operations/eltwise/unary/unary.cpp ttnn/cpp/ttnn/operations/eltwise/unary/unary.cpp
 --- ttnn/cpp/ttnn/operations/eltwise/unary/unary.cpp
 +++ ttnn/cpp/ttnn/operations/eltwise/unary/unary.cpp
-@@ -498,6 +498,23 @@ Tensor bitcast(
+@@ -506,6 +506,23 @@ Tensor bitcast(
          input_tensor, {bitcast_op}, memory_config, optional_output_tensor, sub_core_grids);
  }
  
