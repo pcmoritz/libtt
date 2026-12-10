@@ -46,9 +46,9 @@ diff --git tt-train/sources/ttml/metal/common/dataflow_utils.hpp tt-train/source
  
  #ifndef FORCE_INLINE
  #define FORCE_INLINE inline
-@@ -691,3 +692,82 @@ inline void mcast_sender_signal_receivers_loopback(
-     noc_semaphore_set_multicast_loopback_src(receiver_sem_addr, receiver_sem_noc_addr, num_dests_including_self);
-     noc_async_atomic_barrier();
+@@ -855,3 +856,82 @@ inline RowSlicePeers<num_slices> read_row_slice_peers(uint32_t& arg_idx) {
+     }
+     return peers;
  }
 +
 +// ----------------------------------------------------------------------------------------------------------

@@ -1,19 +1,18 @@
 diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/all_reduce_async.cpp ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/all_reduce_async.cpp
 --- ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/all_reduce_async.cpp
 +++ ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/all_reduce_async.cpp
-@@ -72,12 +72,18 @@ Tensor local_sum(
+@@ -73,19 +73,23 @@ Tensor local_sum(
          input_tensor = ttnn::to_layout(gathered_tensor, Layout::TILE);
      }
  
 -    bool do_typecast = false;
--    // moreh_sum does not support bfloat8_b
+-    // Summing in bf16 and casting back rounds no worse than packing the sum straight to bfloat8_b.
 -    if (input_tensor.dtype() == DataType::BFLOAT8_B) {
 -        // cast up to bfloat16 prior to sum
 -        do_typecast = true;
 -        input_tensor = ttnn::typecast(input_tensor, DataType::BFLOAT16);
-+    // moreh_sum sums BFLOAT16 and INT32 only: cast bfloat8_b up to bfloat16,
-+    // and unsigned integers to INT32, whose sum wraps like theirs once cast
-+    // back.
++    // Sum bfloat8_b in bfloat16 (casting back rounds no worse than packing the sum straight to bfloat8_b), and
++    // unsigned integers in INT32, whose sum wraps like theirs once cast back.
 +    const DataType dtype = input_tensor.dtype();
 +    std::optional<DataType> sum_dtype;
 +    if (dtype == DataType::BFLOAT8_B) {
@@ -25,10 +24,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/all_reduce
 +        input_tensor = ttnn::typecast(input_tensor, *sum_dtype);
      }
  
-     auto sum_tensor = ttnn::moreh_sum(
-@@ -88,9 +94,8 @@ Tensor local_sum(
-         memory_config,
-         /* device kernel config */ std::nullopt);
+     auto sum_tensor = ttnn::sum(input_tensor, reduce_dim, /*keepdim=*/true, memory_config);
  
 -    if (do_typecast) {
 -        // cast back down to bfloat8_b

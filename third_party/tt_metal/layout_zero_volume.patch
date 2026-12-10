@@ -1,17 +1,17 @@
 diff --git ttnn/cpp/ttnn/operations/copy/typecast/typecast.cpp ttnn/cpp/ttnn/operations/copy/typecast/typecast.cpp
 --- ttnn/cpp/ttnn/operations/copy/typecast/typecast.cpp
 +++ ttnn/cpp/ttnn/operations/copy/typecast/typecast.cpp
-@@ -4,6 +4,7 @@
- 
- #include "typecast.hpp"
+@@ -6,6 +6,7 @@
  #include "ttnn/operations/copy/typecast/device/typecast_device_op.hpp"
+ #include "ttnn/operations/core/core.hpp"  // for to_dtype, to_memory_config
+ #include "ttnn/operations/core/to_layout/to_layout_op.hpp"
 +#include "ttnn/operations/creation/creation.hpp"
- #include "ttnn/operations/core/core.hpp"  // for to_dtype
  #include "ttnn/operations/data_movement/clone/clone.hpp"
  #include "ttnn/operations/data_movement/fill_pad/fill_pad.hpp"
-@@ -53,6 +54,17 @@ inline Tensor typecast_impl(
+ #include "ttnn/tensor/tensor_utils.hpp"  // for is_cpu_tensor
+@@ -217,6 +218,17 @@ inline Tensor typecast_impl(
          // For host tensors, memory_config is not applicable, so we ignore it
-         return ttnn::to_dtype(input_tensor, output_dtype);
+         return typecast_host(input_tensor, output_dtype, output_layout);
      }
 +    if (input_tensor.logical_volume() == 0) {
 +        if (optional_output_tensor.has_value()) {
@@ -25,5 +25,5 @@ diff --git ttnn/cpp/ttnn/operations/copy/typecast/typecast.cpp ttnn/cpp/ttnn/ope
 +            memory_config.value_or(input_tensor.memory_config()));
 +    }
  
-     // Device tensor path
-     DataType input_dtype = input_tensor.dtype();
+     const auto output_memory_config = optional_output_tensor.has_value()
+                                           ? optional_output_tensor.value().memory_config()

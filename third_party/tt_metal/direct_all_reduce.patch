@@ -116,7 +116,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all
      TT_FATAL(buffer_tensor.storage_type() == StorageType::DEVICE, "Operands to all_reduce need to be on device!");
      TT_FATAL(buffer_tensor.is_allocated(), "Operands to all_reduce need to be allocated in buffers on device!");
  
-@@ -335,11 +393,11 @@ namespace ttnn::prim {
+@@ -355,11 +413,11 @@ namespace ttnn::prim {
  
  ttnn::experimental::prim::AllReduceAsyncDeviceOperation::tensor_return_value_t all_reduce_async(
      const Tensor& input_tensor,
@@ -182,7 +182,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all
          std::optional<tt::tt_metal::SubDeviceId>& sub_device_id,
          bool use_noc1_only,
          bool use_optimal_ccl_for_llama,
-@@ -125,7 +125,8 @@ struct AllReduceAsyncParams {
+@@ -130,7 +130,8 @@ struct AllReduceAsyncParams {
  
  struct AllReduceAsyncInputs {
      Tensor input_tensor;
@@ -207,10 +207,10 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all
  
  #include <tt-metalium/vocabulary/core_coord.hpp>
  #include <tt-metalium/memory/buffer/buffer.hpp>
-@@ -21,6 +23,10 @@
- #include <tt-metalium/data_formats/tile_constants.hpp>
+@@ -22,6 +24,10 @@
  #include <tt-metalium/workload/legacy/host_api.hpp>
  #include <tt-metalium/workload/legacy/program_descriptors.hpp>
+ #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 +#include <tt-metalium/discovery/hal.hpp>
 +#include <tt-metalium/execution/distributed.hpp>
 +#include <tt-metalium/workload/legacy/workload_descriptor.hpp>
@@ -218,7 +218,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all
  #include "ttnn/operations/ccl/common/types/ccl_types_args_emitters.hpp"
  #include "ttnn/operations/ccl/common/host/ccl_command_stream_builders.hpp"
  
-@@ -95,6 +101,8 @@ constexpr uint32_t kReductionReader = 0;
+@@ -96,6 +102,8 @@ constexpr uint32_t kReductionReader = 0;
  constexpr uint32_t kReductionCompute = 1;
  constexpr uint32_t kWorkerReader = 2;
  constexpr uint32_t kWorkerWriter = 3;
@@ -227,7 +227,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all
  
  static_assert(ttnn::ccl::AllReduceReaderCommonArgs::input == 0);
  static_assert(ttnn::ccl::AllReduceSemaphoreCommonArgs::semaphore == 0);
-@@ -162,7 +170,7 @@ tt::tt_metal::ProgramDescriptor create_one_shot_descriptor(
+@@ -163,7 +171,7 @@ tt::tt_metal::ProgramDescriptor create_one_shot_descriptor(
      const ttnn::MeshCoordinate& coord) {
      using tt::tt_metal::corerange_to_cores;
      const auto& input_tensor = tensor_args.input_tensor;
@@ -236,7 +236,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all
      auto* mesh_device = input_tensor.device();
      const uint32_t ring_size = operation_attributes.ring_size;
      const uint32_t num_links = operation_attributes.num_links;
-@@ -601,7 +609,7 @@ tt::tt_metal::ProgramDescriptor create_one_shot_descriptor(
+@@ -612,7 +620,7 @@ tt::tt_metal::ProgramDescriptor create_one_shot_descriptor(
          }
      }
  
@@ -245,7 +245,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all
      desc.kernels[kWorkerReader].emplace_common_runtime_args({input_tensor.buffer(), output_tensor.buffer()});
      // smuggled-rta-ok: caller GlobalSemaphore excluded from the program-cache key; re-applied by
      // override_runtime_arguments (as on the default path).
-@@ -612,6 +620,41 @@ tt::tt_metal::ProgramDescriptor create_one_shot_descriptor(
+@@ -623,6 +631,41 @@ tt::tt_metal::ProgramDescriptor create_one_shot_descriptor(
  
  }  // namespace
  
@@ -287,7 +287,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all
  tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descriptor(
      const AllReduceAsyncParams& operation_attributes,
      const AllReduceAsyncInputs& tensor_args,
-@@ -643,22 +686,11 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
+@@ -654,22 +697,11 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
  
      auto input_tensor_memory_config = input_tensor.memory_config();
      auto output_tensor_memory_config = output_tensor.memory_config();
@@ -313,9 +313,9 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all
 +                                   : input_tensor.shard_spec().value();
 +    const auto output_spec = direct ? input_spec : output_tensor.shard_spec().value();
  
-     log_debug(tt::LogOp, "Running TG Llama specific all_reduce_async_minimal_multi_core_with_workers");
-     // previously parameters from all_reduce_async_minimal_multi_core_with_workers
-@@ -666,7 +698,7 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
+     log_debug(tt::LogOp, "Running the all_reduce_async default path");
+     // Short names for the op attributes used below
+@@ -677,7 +709,7 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
      const auto& num_links = operation_attributes.num_links;
      const auto& ring_size = operation_attributes.ring_size;
      const auto& topology = operation_attributes.topology;
@@ -324,7 +324,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all
      const auto& sub_device_id = operation_attributes.sub_device_id;
      const auto& use_noc1_only = operation_attributes.use_noc1_only;
      const auto& use_optimal_ccl_for_llama = operation_attributes.use_optimal_ccl_for_llama;
-@@ -693,14 +725,14 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
+@@ -704,14 +736,14 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
  
      // Tensor Info
      [[maybe_unused]] const auto input_tensor_num_pages = input_tensor.mesh_buffer().num_pages();
@@ -343,7 +343,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all
          output_tensor.mesh_buffer().device_local_config().sharding_args.buffer_distribution_spec()->cores_with_data();
  
      // filter output_tensor_cores to only include cores that have data and preserve original order
-@@ -715,7 +747,7 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
+@@ -726,7 +758,7 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
          }
          output_tensor_cores = CoreRangeSet(output_core_ranges);
      }
@@ -352,7 +352,41 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all
      const auto output_tensor_shard_num_pages = output_tensor_shard_shape[0] * output_tensor_shard_shape[1] / TILE_HW;
      const auto num_output_cores = output_tensor_cores.num_cores();
  
-@@ -893,9 +925,29 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
+@@ -806,18 +838,23 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
+     // Input core i feeds output core i. Both core lists are row-major. The input accessor numbers its shards in
+     // its own core order and that order follows the shard orientation. For COL_MAJOR, we look up the shard id
+     // of each input core in the accessor's order.
++    // The direct path's input is interleaved in DRAM and has no shards.
+     const auto input_cores_vec = corerange_to_cores(input_tensor_cores, std::nullopt, true);
+-    const auto& input_distribution_spec = input_tensor.buffer()->buffer_distribution_spec();
+-    TT_FATAL(input_distribution_spec.has_value(), "The input tensor must have a buffer distribution spec");
+-    const auto& input_shard_cores = input_distribution_spec->cores();
+     std::vector<uint32_t> input_shard_id_of_core;
+-    input_shard_id_of_core.reserve(input_cores_vec.size());
+-    for (const auto& input_core : input_cores_vec) {
+-        const auto shard_core_it = std::find(input_shard_cores.begin(), input_shard_cores.end(), input_core);
+-        TT_FATAL(
+-            shard_core_it != input_shard_cores.end(), "Input core {} holds no shard of the input tensor", input_core);
+-        input_shard_id_of_core.push_back(
+-            static_cast<uint32_t>(std::distance(input_shard_cores.begin(), shard_core_it)));
++    if (!direct) {
++        const auto& input_distribution_spec = input_tensor.buffer()->buffer_distribution_spec();
++        TT_FATAL(input_distribution_spec.has_value(), "The input tensor must have a buffer distribution spec");
++        const auto& input_shard_cores = input_distribution_spec->cores();
++        input_shard_id_of_core.reserve(input_cores_vec.size());
++        for (const auto& input_core : input_cores_vec) {
++            const auto shard_core_it = std::find(input_shard_cores.begin(), input_shard_cores.end(), input_core);
++            TT_FATAL(
++                shard_core_it != input_shard_cores.end(),
++                "Input core {} holds no shard of the input tensor",
++                input_core);
++            input_shard_id_of_core.push_back(
++                static_cast<uint32_t>(std::distance(input_shard_cores.begin(), shard_core_it)));
++        }
+     }
+ 
+     // Create output tensor splits
+@@ -906,9 +943,29 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
      /* reduction cb */
      uint32_t reduction_CB_single_tile_size = output_tensor.tensor_spec().tile().get_tile_size(df);
      uint32_t reduction_CB_tiles = output_tensor_shard_num_pages * ring_size;
@@ -382,7 +416,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all
      desc.cbs.push_back(tt::tt_metal::CBDescriptor{
          .total_size = reduction_CB_size,
          .core_ranges = all_cores,
-@@ -904,7 +956,7 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
+@@ -917,7 +974,7 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
              .data_format = df,
              .page_size = reduction_CB_single_tile_size,
          }}},
@@ -391,7 +425,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all
      });
  
      /* out cb */
-@@ -921,7 +973,8 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
+@@ -934,7 +991,8 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
              .data_format = output_df,
              .page_size = out_CB_single_tile_size,
          }}},
@@ -401,7 +435,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all
      });
  
      /* fused residual cb: the residual tensor's own L1 shards (same shard spec as the output), read in place */
-@@ -991,6 +1044,7 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
+@@ -1006,6 +1064,7 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
          reduction_compute_config.dst_full_sync_en = true;
      }
      reduction_compute_kernel_desc.config = reduction_compute_config;
@@ -409,11 +443,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all
      desc.kernels.push_back(std::move(reduction_compute_kernel_desc));
      const std::vector<uint32_t> reduction_compute_rt_args = {1u, ring_size, output_tensor_shard_num_pages};
      emplace_uint32_runtime_args(desc.kernels[kReductionCompute], output_tensor_cores, reduction_compute_rt_args);
-@@ -1004,14 +1058,16 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
-         src0_cb_index,              // cb0_id
-         op_config.get_page_size(),  // tensor0_page_size
-     };
-+    if (direct) tt::tt_metal::TensorAccessorArgs(input_tensor.buffer()).append_to(reader_compile_args);
+@@ -1024,11 +1083,12 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
      log_trace(tt::LogOp, "Reader Compile Args:");
      tt::tt_metal::KernelDescriptor worker_sender_reader_kernel_desc;
      worker_sender_reader_kernel_desc.kernel_source =
@@ -428,7 +458,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all
      worker_sender_reader_kernel_desc.config = tt::tt_metal::DataMovementConfigDescriptor{
          .processor = tt::tt_metal::DataMovementProcessor::RISCV_1,
          .noc = reader_noc,
-@@ -1040,6 +1096,12 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
+@@ -1057,6 +1117,12 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
      worker_sender_writer_kernel_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
      worker_sender_writer_kernel_desc.core_ranges = sender_worker_core_range;
      worker_sender_writer_kernel_desc.compile_time_args = std::move(writer_compile_args);
@@ -441,7 +471,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all
      worker_sender_writer_kernel_desc.config = tt::tt_metal::DataMovementConfigDescriptor{
          .processor = tt::tt_metal::DataMovementProcessor::RISCV_0,
          .noc = writer_noc,
-@@ -1047,6 +1109,30 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
+@@ -1064,6 +1130,30 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
      };
      desc.kernels.push_back(std::move(worker_sender_writer_kernel_desc));
  
@@ -472,16 +502,26 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all
      // Kernel Runtime Args
      for (uint32_t link = 0; link < num_links; link++) {
          CoreCoord core = sender_worker_cores[link];
-@@ -1088,6 +1174,8 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
+@@ -1091,9 +1181,15 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
+             worker_num_tiles_to_read,            // num_tiles_to_read
+             input_first_core_tile_start_offset,  // first_core_tile_start_offset
          };
-         reader_rt_args.insert(reader_rt_args.end(), input_tensor_cores_x.begin(), input_tensor_cores_x.end());
-         reader_rt_args.insert(reader_rt_args.end(), input_tensor_cores_y.begin(), input_tensor_cores_y.end());
-+        reader_rt_args.push_back(
-+            input_cores_idx_per_link[link].first * input_tensor_shard_num_pages + input_first_core_tile_start_offset);
+-        // Then one shard id per input core of this link, in the order the reader visits the cores
+-        for (uint32_t i = input_cores_idx_per_link[link].first; i < input_cores_idx_per_link[link].second; i++) {
+-            reader_rt_args.push_back(input_shard_id_of_core[i]);
++        if (direct) {
++            // dram_reader reads the input's pages from this one on.
++            reader_rt_args.push_back(
++                input_cores_idx_per_link[link].first * input_tensor_shard_num_pages + input_first_core_tile_start_offset);
++        } else {
++            // Then one shard id per input core of this link, in the order the reader visits the cores
++            for (uint32_t i = input_cores_idx_per_link[link].first; i < input_cores_idx_per_link[link].second; i++) {
++                reader_rt_args.push_back(input_shard_id_of_core[i]);
++            }
+         }
          log_trace(tt::LogOp, "Reader Runtime Args:");
          for ([[maybe_unused]] const auto& arg : reader_rt_args) {
-             log_trace(tt::LogOp, "\t{}", arg);
-@@ -1199,10 +1287,15 @@ void AllReduceAsyncMeshWorkloadFactory::override_runtime_arguments(
+@@ -1204,10 +1300,15 @@ void AllReduceAsyncMeshWorkloadFactory::override_runtime_arguments(
      (void)coord;
      tt::tt_metal::GetCommonRuntimeArgs(program, kWorkerReader)[ttnn::ccl::AllReduceReaderCommonArgs::input] =
          tensor_args.input_tensor.mesh_buffer().address();
@@ -501,7 +541,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all
      if (operation_attributes.one_shot) {
          tt::tt_metal::GetCommonRuntimeArgs(program, kWorkerReader)[kOneShotReaderOutputArg] =
              output_tensor.mesh_buffer().address();
-@@ -1211,6 +1304,10 @@ void AllReduceAsyncMeshWorkloadFactory::override_runtime_arguments(
+@@ -1216,6 +1317,10 @@ void AllReduceAsyncMeshWorkloadFactory::override_runtime_arguments(
          tt::tt_metal::GetCommonRuntimeArgs(program, kReductionReader)[kOneShotReceiverInputArg] =
              tensor_args.input_tensor.mesh_buffer().address();
      }
@@ -512,7 +552,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/all
  
      for (const auto& cb : program.circular_buffers()) {
          if (!cb->globally_allocated()) {
-@@ -1218,7 +1315,7 @@ void AllReduceAsyncMeshWorkloadFactory::override_runtime_arguments(
+@@ -1223,7 +1328,7 @@ void AllReduceAsyncMeshWorkloadFactory::override_runtime_arguments(
          }
          const auto& indices = cb->buffer_indices();
          if (indices.contains(static_cast<uint8_t>(tt::CBIndex::c_1))) {
@@ -583,7 +623,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/ker
 new file mode 100644
 --- /dev/null
 +++ ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/kernels/dataflow/dram_reader.cpp
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,41 @@
 +// SPDX-License-Identifier: Apache-2.0
 +#include "ttnn/operations/ccl/shared_with_host/ccl_runtime_args.hpp"
 +#include "api/dataflow/dataflow_api.h"
@@ -592,13 +632,12 @@ new file mode 100644
 +    constexpr uint32_t page = get_compile_time_arg_val(2);
 +    constexpr auto spec = TensorAccessorArgs<3>();
 +    // The input address is a common arg, as in worker_reader; the per-core args are worker_reader's
-+    // (num_tiles_per_core, num_tiles_to_read, first_core_tile_start_offset, num_cores, xs, ys) plus the start page.
++    // (num_tiles_per_core, num_tiles_to_read, first_core_tile_start_offset) plus the start page.
 +    const auto src =
 +        TensorAccessor(spec, get_common_arg_val<uint32_t>(ttnn::ccl::AllReduceReaderCommonArgs::input), page);
 +    const uint32_t chunk = get_arg_val<uint32_t>(0);
 +    const uint32_t total = get_arg_val<uint32_t>(1);
-+    const uint32_t cores = get_arg_val<uint32_t>(3);
-+    const uint32_t start = get_arg_val<uint32_t>(4 + 2 * cores);
++    const uint32_t start = get_arg_val<uint32_t>(3);
 +#ifdef PACKED_TILE_BYTES
 +    // Read just the first rows of each tile, at the start of its two upper
 +    // faces, and pack them back to back.
@@ -680,7 +719,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/ker
  void kernel_main() {
      ///////////////////////////////////////////////////
      // ARGS
-@@ -110,17 +117,58 @@ void kernel_main() {
+@@ -106,17 +113,58 @@ void kernel_main() {
          fabric_connection.open_finish();
      }
  
@@ -740,7 +779,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/ker
  
          uint64_t noc0_dest_noc_addr =
              safe_get_noc_addr(core_noc_x[core_id], core_noc_y[core_id], reduction_input_addr + writer_chip_offset);
-@@ -128,7 +176,7 @@ void kernel_main() {
+@@ -124,7 +172,7 @@ void kernel_main() {
          uint64_t sema_noc_addr = safe_get_noc_addr(core_noc_x[core_id], core_noc_y[core_id], out_ready_sem_bank_addr);
  
          // Within-shard offset
@@ -749,7 +788,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/ker
  
          // This issues a flush barrier
          if (shard_tile_id + num_tiles_to_read_this_core >= num_tiles_per_core ||
-@@ -139,7 +187,7 @@ void kernel_main() {
+@@ -136,7 +184,7 @@ void kernel_main() {
                  pkt_hdr_backward,
                  fabric_connection,
                  l1_read_addr,
@@ -758,7 +797,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/ker
                  sema_noc_addr,
                  static_cast<uint32_t>(1),
                  false);
-@@ -151,7 +199,7 @@ void kernel_main() {
+@@ -149,7 +197,7 @@ void kernel_main() {
                  pkt_hdr_backward,
                  fabric_connection,
                  l1_read_addr,
@@ -767,7 +806,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/ker
          }
  
          tiles_read += num_tiles_to_read_this_core;
-@@ -160,8 +208,13 @@ void kernel_main() {
+@@ -158,8 +206,13 @@ void kernel_main() {
              shard_tile_id = 0;
              core_id++;
          }

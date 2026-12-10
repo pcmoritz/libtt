@@ -236,20 +236,20 @@ http_archive(
     name = "tt_umd",
     build_file = "//third_party/tt_umd:BUILD.overlay.bazel",
     patches = ["//third_party/tt_umd:remove_initial_exec_tls.patch"],
-    sha256 = "0361541f37e6c54e57ba0aea9ec699750239aa793541ab06039e56183700e4d5",
-    strip_prefix = "tt-umd-8ed0e4d832f400536cb2e9616162b0284faf1d19",
+    sha256 = "f41d0e1c62d335c671a6c0d4cd93ac3b41daca3bda1f71ba0237215517f27368",
+    strip_prefix = "tt-umd-16c7199c29ab4778754bb9726933f7f2d5c9a416",
     urls = [
-        "https://github.com/tenstorrent/tt-umd/archive/8ed0e4d832f400536cb2e9616162b0284faf1d19.tar.gz",
+        "https://github.com/tenstorrent/tt-umd/archive/16c7199c29ab4778754bb9726933f7f2d5c9a416.tar.gz",
     ],
 )
 
 http_archive(
     name = "sfpi",
     build_file = "//third_party/sfpi:BUILD.overlay.bazel",
-    sha256 = "9f2d269db406ba2ea089a21fa3c5a8f1d999676208c4a28e00ab166a763567e5",
+    sha256 = "fdcbec8d31efe08c157765bc1fe6456d111303804e62d3663f1d52e1a807f589",
     strip_prefix = "sfpi",
     urls = [
-        "https://github.com/tenstorrent/sfpi/releases/download/8.3.0/sfpi_8.3.0_x86_64_debian.txz",
+        "https://github.com/tenstorrent/sfpi/releases/download/8.5.0/sfpi_8.5.0_x86_64_debian.txz",
     ],
 )
 
@@ -269,7 +269,7 @@ http_archive(
 http_archive(
     name = "tt_metal",
     build_file = "//third_party/tt_metal:BUILD.overlay.bazel",
-    # tt-mlir selects cffd175; libtt runs ahead of it, at eaaac823 (2026-11-25). 334f0f9 brought the moe_compute
+    # tt-mlir selects cffd175; libtt runs ahead of it, at 82a57528 (2026-12-09). 334f0f9 brought the moe_compute
     # kernels with clamped SiLU, FP32 DEST and math fidelity options (tenstorrent/tt-metal#59729) and the
     # ProgramDescriptor ops (#59655).
     patches = [
@@ -328,7 +328,6 @@ http_archive(
         "//third_party/tt_metal:trace_reserved_dram.patch",
         "//third_party/tt_metal:unlocked_blocking_reads.patch",
         "//third_party/tt_metal:ccl_semaphores_l1_small.patch",
-        "//third_party/tt_metal:all_gather_alt_route_completion.patch",
         "//third_party/tt_metal:conv_single_channel_not_depthwise.patch",
         "//third_party/tt_metal:depthwise_conv_dilation.patch",
         "//third_party/tt_metal:topk_multicore_router_width.patch",
@@ -377,7 +376,6 @@ http_archive(
         "//third_party/tt_metal:reduce_h_zero_padding_rows.patch",
         "//third_party/tt_metal:bfp4_typecast_rounding.patch",
         "//third_party/tt_metal:memory_pin_resource.patch",
-        "//third_party/tt_metal:permute_rm_one_byte.patch",
         "//third_party/tt_metal:pow_int32.patch",
         "//third_party/tt_metal:batch_norm_training_statistics.patch",
         "//third_party/tt_metal:matmul_float16_fp32_accumulation.patch",
@@ -408,11 +406,12 @@ http_archive(
         "//third_party/tt_metal:allocator_out_of_memory_error.patch",
         "//third_party/tt_metal:binary_pow_nan.patch",
         "//third_party/tt_metal:matmul_mcast_tail_fp8.patch",
+        "//third_party/tt_metal:simulation_device_static_cast.patch",
     ],
-    sha256 = "37ba74988bf73b013f667b7580376936a285cad4c73346e1ad5840e03ab32c93",
-    strip_prefix = "tt-metal-eaaac823501204d16ebc0149602ae53c21468600",
+    sha256 = "826e5ba7314e46fd4b851cde4d1e639865920a6438cd27f6352419349ff2a684",
+    strip_prefix = "tt-metal-82a5752861fbc23ca6aa158ac23c9024e857d154",
     urls = [
-        "https://github.com/tenstorrent/tt-metal/archive/eaaac823501204d16ebc0149602ae53c21468600.tar.gz",
+        "https://github.com/tenstorrent/tt-metal/archive/82a5752861fbc23ca6aa158ac23c9024e857d154.tar.gz",
     ],
 )
 

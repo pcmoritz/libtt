@@ -1,7 +1,7 @@
 diff --git tt_metal/hw/inc/api/compute/eltwise_unary/typecast.h tt_metal/hw/inc/api/compute/eltwise_unary/typecast.h
 --- tt_metal/hw/inc/api/compute/eltwise_unary/typecast.h
 +++ tt_metal/hw/inc/api/compute/eltwise_unary/typecast.h
-@@ -196,7 +196,9 @@ ALWI void typecast_tile(uint32_t idst) {
+@@ -197,7 +197,9 @@ ALWI void typecast_tile(uint32_t idst) {
              (APPROX, 8 /* ITERATIONS */, is_fp32_dest_acc_en),
              idst,
              VectorMode::RC));
@@ -12,7 +12,7 @@ diff --git tt_metal/hw/inc/api/compute/eltwise_unary/typecast.h tt_metal/hw/inc/
          MATH(SFPU_UNARY_CALL(
              DST_SYNC_MODE,
              is_fp32_dest_acc_en,
-@@ -277,7 +279,9 @@ ALWI void typecast_tile(uint32_t idst) {
+@@ -278,7 +280,9 @@ ALWI void typecast_tile(uint32_t idst) {
              (APPROX, 8 /* ITERATIONS */),
              idst,
              VectorMode::RC));
@@ -23,7 +23,7 @@ diff --git tt_metal/hw/inc/api/compute/eltwise_unary/typecast.h tt_metal/hw/inc/
          MATH(SFPU_UNARY_CALL(
              DST_SYNC_MODE,
              is_fp32_dest_acc_en,
-@@ -423,7 +427,9 @@ ALWI void typecast_tile(uint32_t idst) {
+@@ -424,7 +428,9 @@ ALWI void typecast_tile(uint32_t idst) {
              (APPROX, 8 /* ITERATIONS */, (in_format == DataFormat::UInt16)),
              idst,
              VectorMode::RC));
@@ -34,7 +34,7 @@ diff --git tt_metal/hw/inc/api/compute/eltwise_unary/typecast.h tt_metal/hw/inc/
          MATH(SFPU_UNARY_CALL(
              DST_SYNC_MODE,
              is_fp32_dest_acc_en,
-@@ -477,6 +483,18 @@ ALWI void typecast_tile(uint32_t idst) {
+@@ -478,6 +484,18 @@ ALWI void typecast_tile(uint32_t idst) {
              idst,
              VectorMode::RC));
      }
@@ -53,7 +53,7 @@ diff --git tt_metal/hw/inc/api/compute/eltwise_unary/typecast.h tt_metal/hw/inc/
  #endif  // ARCH_QUASAR
  }
  
-@@ -508,12 +526,16 @@ ALWI void typecast_tile_init() {
+@@ -509,12 +527,16 @@ ALWI void typecast_tile_init() {
          MATH(SFPU_UNARY_INIT_FN(typecast, sfpu::init_typecast_uint32_to_uint16, (APPROX)));
      } else if constexpr (in_format == DataFormat::Int32 && out_format == DataFormat::UInt16) {
          MATH(SFPU_UNARY_INIT_FN(typecast, sfpu::init_typecast_int32_to_uint16, (APPROX)));
@@ -72,7 +72,7 @@ diff --git tt_metal/hw/inc/api/compute/eltwise_unary/typecast.h tt_metal/hw/inc/
          MATH(SFPU_UNARY_INIT_FN(typecast, sfpu::init_typecast_uint16_to_fp32, (APPROX)));
      } else if constexpr (
          in_format == DataFormat::UInt16 &&
-@@ -541,7 +563,9 @@ ALWI void typecast_tile_init() {
+@@ -542,7 +564,9 @@ ALWI void typecast_tile_init() {
          (in_format == DataFormat::Int32 || in_format == DataFormat::UInt32 || in_format == DataFormat::UInt16) &&
          (out_format == DataFormat::UInt8 || out_format == DataFormat::Int8)) {
          MATH(SFPU_UNARY_INIT_FN(typecast, sfpu::init_typecast_uint_to_uint8, (APPROX)));
@@ -106,7 +106,15 @@ diff --git ttnn/cpp/ttnn/operations/copy/typecast/device/typecast_device_op_type
 diff --git ttnn/cpp/ttnn/operations/copy/typecast/typecast.cpp ttnn/cpp/ttnn/operations/copy/typecast/typecast.cpp
 --- ttnn/cpp/ttnn/operations/copy/typecast/typecast.cpp
 +++ ttnn/cpp/ttnn/operations/copy/typecast/typecast.cpp
-@@ -66,6 +66,18 @@ inline Tensor typecast_impl(
+@@ -58,6 +58,7 @@ Tensor typecast_on_device(
+         (input_dtype == DataType::UINT16 and is_8_bit_int(output_dtype)) or is_8_bit_int(input_dtype);
+     const bool fp32_dest_acc_en = preserve_fp32_precision or output_dtype == DataType::UINT32 or
+                                   output_dtype == DataType::INT32 or output_dtype == DataType::FLOAT32 or
++                                  (input_dtype == DataType::UINT16 and output_dtype == DataType::FLOAT16) or
+                                   input_dtype == DataType::UINT32 or input_dtype == DataType::INT32 or
+                                   output_dtype == DataType::FP8_E4M3 or input_dtype == DataType::FP8_E4M3;
+     const bool bfp8_pack_precise = (output_dtype == DataType::BFLOAT8_B);
+@@ -230,6 +231,17 @@ inline Tensor typecast_impl(
              memory_config.value_or(input_tensor.memory_config()));
      }
  
@@ -116,20 +124,11 @@ diff --git ttnn/cpp/ttnn/operations/copy/typecast/typecast.cpp ttnn/cpp/ttnn/ope
 +    if (input_tensor.dtype() == DataType::FLOAT16 &&
 +        (output_dtype == DataType::INT32 || output_dtype == DataType::UINT32 ||
 +         output_dtype == DataType::UINT16 || output_dtype == DataType::UINT8)) {
-+        auto promoted = typecast_impl(
-+            input_tensor, DataType::FLOAT32, std::nullopt, std::nullopt, sub_core_grids);
++        auto promoted = typecast_impl(input_tensor, DataType::FLOAT32, std::nullopt, std::nullopt, sub_core_grids);
 +        return typecast_impl(
-+            promoted, output_dtype, memory_config, optional_output_tensor, sub_core_grids);
++            promoted, output_dtype, memory_config, optional_output_tensor, sub_core_grids, output_layout_arg);
 +    }
 +
-     // Device tensor path
-     DataType input_dtype = input_tensor.dtype();
-     // Zero the implicit tile padding before packing to a block-float format: the pack reads whole
-@@ -83,6 +95,7 @@ inline Tensor typecast_impl(
-         (input_dtype == DataType::UINT16 and is_8_bit_int(output_dtype)) or is_8_bit_int(input_dtype);
-     bool fp32_dest_acc_en = preserve_fp32_precision or output_dtype == DataType::UINT32 or
-                             output_dtype == DataType::INT32 or output_dtype == DataType::FLOAT32 or
-+                            (input_dtype == DataType::UINT16 and output_dtype == DataType::FLOAT16) or
-                             input_dtype == DataType::UINT32 or input_dtype == DataType::INT32 or
-                             output_dtype == DataType::FP8_E4M3 or input_dtype == DataType::FP8_E4M3;
-     bool bfp8_pack_precise = (output_dtype == DataType::BFLOAT8_B);
+     const auto output_memory_config = optional_output_tensor.has_value()
+                                           ? optional_output_tensor.value().memory_config()
+                                           : memory_config.value_or(input_tensor.memory_config());

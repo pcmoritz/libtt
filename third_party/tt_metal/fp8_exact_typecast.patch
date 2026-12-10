@@ -175,21 +175,21 @@ diff --git ttnn/cpp/ttnn/operations/copy/typecast/device/typecast_device_op_type
 diff --git ttnn/cpp/ttnn/operations/copy/typecast/typecast.cpp ttnn/cpp/ttnn/operations/copy/typecast/typecast.cpp
 --- ttnn/cpp/ttnn/operations/copy/typecast/typecast.cpp
 +++ ttnn/cpp/ttnn/operations/copy/typecast/typecast.cpp
-@@ -58,13 +58,15 @@ inline Tensor typecast_impl(
+@@ -55,13 +55,15 @@ Tensor typecast_on_device(
          (input_dtype == DataType::FLOAT32) or
          (is_8_bit_int(output_dtype) and (input_dtype == DataType::BFLOAT16 or input_dtype == DataType::BFLOAT8_B or
                                           input_dtype == DataType::BFLOAT4_B)) or
 -        (input_dtype == DataType::UINT16 and is_8_bit_int(output_dtype)) or is_8_bit_int(input_dtype);
 +        (input_dtype == DataType::UINT16 and is_8_bit_int(output_dtype)) or is_8_bit_int(input_dtype) or
 +        ttnn::prim::is_float8_float32_typecast(input_dtype, output_dtype);
-     bool fp32_dest_acc_en = preserve_fp32_precision or output_dtype == DataType::UINT32 or
-                             output_dtype == DataType::INT32 or output_dtype == DataType::FLOAT32 or
-                             (input_dtype == DataType::UINT16 and output_dtype == DataType::FLOAT16) or
-                             ttnn::prim::is_float16_bfloat16_typecast(input_dtype, output_dtype) or
-                             input_dtype == DataType::UINT32 or input_dtype == DataType::INT32 or
--                            output_dtype == DataType::FP8_E4M3 or input_dtype == DataType::FP8_E4M3;
-+                            output_dtype == DataType::FP8_E4M3 or input_dtype == DataType::FP8_E4M3 or
-+                            output_dtype == DataType::FP8_E5M2 or input_dtype == DataType::FP8_E5M2;
-     bool bfp8_pack_precise = (output_dtype == DataType::BFLOAT8_B);
-     auto output_memory_config = optional_output_tensor.has_value()
-                                     ? optional_output_tensor.value().memory_config()
+     const bool fp32_dest_acc_en = preserve_fp32_precision or output_dtype == DataType::UINT32 or
+                                   output_dtype == DataType::INT32 or output_dtype == DataType::FLOAT32 or
+                                   (input_dtype == DataType::UINT16 and output_dtype == DataType::FLOAT16) or
+                                   ttnn::prim::is_float16_bfloat16_typecast(input_dtype, output_dtype) or
+                                   input_dtype == DataType::UINT32 or input_dtype == DataType::INT32 or
+-                                  output_dtype == DataType::FP8_E4M3 or input_dtype == DataType::FP8_E4M3;
++                                  output_dtype == DataType::FP8_E4M3 or input_dtype == DataType::FP8_E4M3 or
++                                  output_dtype == DataType::FP8_E5M2 or input_dtype == DataType::FP8_E5M2;
+     const bool bfp8_pack_precise = (output_dtype == DataType::BFLOAT8_B);
+     return ttnn::prim::typecast(
+         typecast_input,

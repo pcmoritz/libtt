@@ -1,7 +1,7 @@
 diff --git ttnn/cpp/ttnn/operations/ccl/all_broadcast/device/all_broadcast_device_operation.cpp ttnn/cpp/ttnn/operations/ccl/all_broadcast/device/all_broadcast_device_operation.cpp
 --- ttnn/cpp/ttnn/operations/ccl/all_broadcast/device/all_broadcast_device_operation.cpp
 +++ ttnn/cpp/ttnn/operations/ccl/all_broadcast/device/all_broadcast_device_operation.cpp
-@@ -13,6 +13,10 @@ namespace ttnn::prim {
+@@ -16,6 +16,10 @@ namespace ttnn::prim {
  void AllBroadcastDeviceOperation::validate_on_program_cache_miss(
      const operation_attributes_t& operation_attributes, const Tensor& input) {
      const auto& input_tensor = input;
@@ -15,261 +15,18 @@ diff --git ttnn/cpp/ttnn/operations/ccl/all_broadcast/device/all_broadcast_devic
 diff --git ttnn/cpp/ttnn/operations/ccl/all_gather/device/all_gather_device_operation.cpp ttnn/cpp/ttnn/operations/ccl/all_gather/device/all_gather_device_operation.cpp
 --- ttnn/cpp/ttnn/operations/ccl/all_gather/device/all_gather_device_operation.cpp
 +++ ttnn/cpp/ttnn/operations/ccl/all_gather/device/all_gather_device_operation.cpp
-@@ -218,7 +218,15 @@ AllGatherDeviceOperation::program_factory_t AllGatherDeviceOperation::select_pro
+@@ -254,6 +254,11 @@ AllGatherDeviceOperation::program_factory_t AllGatherDeviceOperation::select_pro
      const AllGatherParams& args, const AllGatherInputs& tensor_args) {
      // Pick the kernel algorithm based on limitations and heuristics
      bool use_unicast = false;
--    if (args.is_true_2d()) {
-+    if (!::ttnn::ccl::is_fully_local(*tensor_args.input_tensor.device())) {
-+        // Devices driven by other processes need not hold the output at our address: only the unicast algorithm
-+        // trades output addresses between neighbors.
-+        TT_FATAL(
-+            !args.is_true_2d(),
-+            "all_gather with devices of other processes takes the unicast algorithm, which trades output addresses, "
-+            "but it does not support true 2D topologies");
-+        use_unicast = true;
-+    } else if (args.is_true_2d()) {
-         // Limitation: Unicast algorithm currently does not support true 2D topologies
-         use_unicast = false;
-         // NOLINTNEXTLINE(bugprone-branch-clone) - one branch per limitation, kept separate to document each
-diff --git ttnn/cpp/ttnn/operations/ccl/all_gather/device/all_gather_unicast_factory.cpp ttnn/cpp/ttnn/operations/ccl/all_gather/device/all_gather_unicast_factory.cpp
---- ttnn/cpp/ttnn/operations/ccl/all_gather/device/all_gather_unicast_factory.cpp
-+++ ttnn/cpp/ttnn/operations/ccl/all_gather/device/all_gather_unicast_factory.cpp
-@@ -23,9 +23,10 @@ using namespace ::ttnn::ccl;
- // Every device relays stripes to its neighbor one hop at a time; a shard reaches far devices by being
- // re-forwarded at each hop. Forward and backward directions run on separate cores. Per direction: the reader
- // (CB producer, no fabric) reads iteration 0 from local input and later iterations from what upstream relayed
--// into our output; the writer (CB consumer) unicasts each stripe one hop to the neighbor's output (same
--// address on every device). Direction/topology are runtime args, so both kernels compile once and run on all
--// cores. Two semaphores: barrier_sem (init handshake) and data_valid_sem (relay gate + completion).
-+// into our output; the writer (CB consumer) unicasts each stripe one hop to the neighbor's output, at the
-+// address its partner traded in the start handshake. Direction/topology are runtime args, so both kernels
-+// compile once and run on all cores. Two semaphores: barrier_sem (start handshake) and data_valid_sem (relay
-+// gate + completion).
- ////////////////////////////////////////////////////////////////
- 
- namespace {
-@@ -86,7 +87,6 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
-     // Even-sized ring: for load balancing, the antipode device receives the antipode stripe as halves from both
-     // forward and backward directions.
-     const bool ring_even_split = is_ring && (num_devices % 2 == 0);
--    const bool do_init_barrier = !tensor_args.persistent_output_tensor.has_value();
- 
-     const uint32_t packet_size = operation_attributes.packet_size;
- 
-@@ -412,7 +412,6 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
-         num_devices,               // device count (stripe indexing)
-         cb0_id,                    // cb id
-         cb_page_size,              // cb entry size
--        do_init_barrier,           // wait for remote output allocation before relaying
-     };
-     tt::tt_metal::TensorAccessorArgs(input_tensor.buffer()).append_to(reader_compile_args);
-     tt::tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(reader_compile_args);
-@@ -426,7 +425,6 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
-         cb0_id,                    // cb id
-         cb_page_size,              // cb entry size
-         packet_size,               // packet_size
--        do_init_barrier,           // send init handshake before relaying
-         data_valid_granularity,    // signal data_valid once per this many CB pages
-     };
-     tt::tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(writer_compile_args);
-@@ -519,6 +517,23 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
-                     final_count = is_forward ? half : (num_worker_output_chunks - half);
-                 }
- 
-+                // The output-address handshake with the partner (the opposite-direction worker on the neighbor,
-+                // which writes into our output): a worker publishes its address only if the partner writes
-+                // chunks, and takes the partner's only if it writes chunks itself. Every address taken is then
-+                // followed by data the other device must receive before its program ends, so its next invocation
-+                // can't publish before the address was taken and the semaphore reset. A pair with nothing to
-+                // send (a slice without pages; one direction of a 2-device ring's even split) exchanges nothing.
-+                auto writes_chunks = [&](bool forward, uint32_t iters) {
-+                    const uint32_t last =
-+                        ring_even_split ? (forward ? half : num_worker_output_chunks - half) : num_worker_output_chunks;
-+                    return iters > 0 && (static_cast<uint64_t>(iters - 1) * num_worker_output_chunks) + last > 0;
-+                };
-+                const uint32_t neighbor_idx = is_forward ? (device_idx + 1) % num_devices
-+                                                         : (device_idx + num_devices - 1) % num_devices;
-+                const bool takes_address = writes_chunks(is_forward, num_iters);
-+                const bool publishes_address =
-+                    num_iters > 0 && writes_chunks(!is_forward, relay_iters(neighbor_idx, !is_forward));
-+
-                 // Chunks the upstream delivers into our output (relayed full stripes + sink). The even-ring
-                 // antipode arrives as a half, so it contributes final_count instead of a full stripe.
-                 const uint32_t total_chunks = num_recv * num_worker_output_chunks -
-@@ -538,7 +553,6 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
-                     final_count,               // last-iteration slice length (even-ring split)
-                     input_tile_id_start,       // local data: input page start
-                     input_tile_id_end,         // local data: input page end
--                    barrier_sem_addr,          // smuggled-rta-ok: workload-scoped GlobalSemaphore
-                     data_valid_sem_addr,       // smuggled-rta-ok: workload-scoped GlobalSemaphore
-                 };
-                 emplace_runtime_args_with_leading_buffers(
-@@ -564,6 +578,8 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
-                     do_local_write ? 1u : 0u,         // write local data into local output on iteration 0
-                     barrier_sem_addr,                 // smuggled-rta-ok: workload-scoped GlobalSemaphore
-                     data_valid_sem_addr,              // smuggled-rta-ok: workload-scoped GlobalSemaphore
-+                    publishes_address ? 1u : 0u,      // send our output address: the partner writes into it
-+                    takes_address ? 1u : 0u,          // take the partner's output address: we write into it
-                     (uint32_t)partner_core.x,         // barrier_sem target (neighbor partner core x)
-                     (uint32_t)partner_core.y,         // barrier_sem target (neighbor partner core y)
-                     (uint32_t)mirror_core.x,          // data_valid_sem target (neighbor mirror core x)
-@@ -635,7 +651,8 @@ tt::tt_metal::WorkloadDescriptor AllGatherUnicastFactory::create_workload_descri
-     // Since Fabric doesn't provide such capability within kernels, we need to manually sync using global semaphores.
-     // Allocate the semaphore in L1_SMALL to avoid fragmenting the larger L1 memory pool.
-     // Two semaphores:
--    // - barrier_sem: one-shot init handshake ("I'm alive") to the neighbor.
-+    // - barrier_sem: the start handshake with the partner core on the neighbor, which carries each one's output
-+    //   address.
-     // - data_valid_sem: chunks upstream has relayed into our output (relay gate + completion).
-     const auto sem_buffer_type = ttnn::ccl::prefer_l1_small_buffer_type(*mesh_device);
-     ttnn::ccl::warn_if_semaphores_fall_back_to_l1(sem_buffer_type);
-diff --git ttnn/cpp/ttnn/operations/ccl/all_gather/device/kernels/multicast_common.hpp ttnn/cpp/ttnn/operations/ccl/all_gather/device/kernels/multicast_common.hpp
---- ttnn/cpp/ttnn/operations/ccl/all_gather/device/kernels/multicast_common.hpp
-+++ ttnn/cpp/ttnn/operations/ccl/all_gather/device/kernels/multicast_common.hpp
-@@ -45,7 +45,9 @@ public:
-         chunk_count{0} {
-         std::array<uint64_t, max_pages_per_packet> dummy_addrs{};  // init to 0s
-         std::array<uint16_t, max_pages_per_packet - 1> chunk_sizes{};
--        chunk_sizes.fill(page_size);
-+        // Only scatter writes, which pack pages of at most half a packet, use the 16-bit chunk sizes; a page larger
-+        // than 64 KB (a wide row-major row) is split across packets instead.
-+        chunk_sizes.fill(static_cast<uint16_t>(use_scatter_write ? page_size : 0));
-         uint8_t starts[1] = {1};
- 
-         if constexpr (use_scatter_write) {
-diff --git ttnn/cpp/ttnn/operations/ccl/all_gather/device/kernels/unicast_common.hpp ttnn/cpp/ttnn/operations/ccl/all_gather/device/kernels/unicast_common.hpp
---- ttnn/cpp/ttnn/operations/ccl/all_gather/device/kernels/unicast_common.hpp
-+++ ttnn/cpp/ttnn/operations/ccl/all_gather/device/kernels/unicast_common.hpp
-@@ -115,7 +115,9 @@ public:
-         chunk_count{0} {
-         std::array<uint64_t, max_pages_per_packet> dummy_addrs{};  // init to 0s
-         std::array<uint16_t, max_pages_per_packet - 1> chunk_sizes{};
--        chunk_sizes.fill(page_size);
-+        // Only scatter writes, which pack pages of at most half a packet, use the 16-bit chunk sizes; a page larger
-+        // than 64 KB (a wide row-major row) is split across packets instead.
-+        chunk_sizes.fill(static_cast<uint16_t>(use_scatter_write ? page_size : 0));
-         constexpr uint8_t num_hops = 1;  // store-and-forward: always the immediate neighbor
- 
-         if constexpr (use_scatter_write) {
-diff --git ttnn/cpp/ttnn/operations/ccl/all_gather/device/kernels/unicast_reader.cpp ttnn/cpp/ttnn/operations/ccl/all_gather/device/kernels/unicast_reader.cpp
---- ttnn/cpp/ttnn/operations/ccl/all_gather/device/kernels/unicast_reader.cpp
-+++ ttnn/cpp/ttnn/operations/ccl/all_gather/device/kernels/unicast_reader.cpp
-@@ -29,8 +29,7 @@ void kernel_main() {
-     constexpr uint32_t num_devices = get_compile_time_arg_val(4);
-     constexpr uint32_t cb0_id = get_compile_time_arg_val(5);
-     constexpr uint32_t cb_page_size = get_compile_time_arg_val(6);
--    constexpr bool do_init_barrier = get_compile_time_arg_val(7) != 0;
--    constexpr auto input_tensor_args = TensorAccessorArgs<8>();
-+    constexpr auto input_tensor_args = TensorAccessorArgs<7>();
-     constexpr auto output_tensor_args = TensorAccessorArgs<input_tensor_args.next_compile_time_args_offset()>();
- 
-     constexpr uint32_t inputs_per_cb_page = cb_page_size / input_page_size;
-@@ -52,7 +51,6 @@ void kernel_main() {
-     const uint32_t final_count = get_arg_val<uint32_t>(arg_idx++);
-     const uint32_t input_page_id_start = get_arg_val<uint32_t>(arg_idx++);
-     const uint32_t input_page_id_end = get_arg_val<uint32_t>(arg_idx++);
--    [[maybe_unused]] const address_t barrier_sem = get_arg_val<uint32_t>(arg_idx++);  // used only if do_init_barrier
-     const address_t data_valid_sem = get_arg_val<uint32_t>(arg_idx++);
- 
-     auto input_tensor_accessor = TensorAccessor(input_tensor_args, input_tensor_address);
-@@ -68,16 +66,6 @@ void kernel_main() {
-     // MAIN
-     ///////////////////////////////////////////////////
- 
--    // Startup barrier: wait for downstream remote device to be ready.
--    // A sink direction (num_iters == 0) has no upstream here and is never signalled, so it must not wait.
--    // Consume the credit instead of resetting, so an early handshake for the next launch is kept.
--    if constexpr (do_init_barrier) {
--        if (num_iters > 0) {
--            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem), 1);
--            noc_semaphore_inc(get_noc_addr(barrier_sem), uint32_t{0} - 1);
--        }
--    }
--
-     uint32_t stripe = initial_stripe;
-     for (uint32_t iter = 0; iter < num_iters; ++iter) {
-         if (iter == 0) {
-diff --git ttnn/cpp/ttnn/operations/ccl/all_gather/device/kernels/unicast_writer.cpp ttnn/cpp/ttnn/operations/ccl/all_gather/device/kernels/unicast_writer.cpp
---- ttnn/cpp/ttnn/operations/ccl/all_gather/device/kernels/unicast_writer.cpp
-+++ ttnn/cpp/ttnn/operations/ccl/all_gather/device/kernels/unicast_writer.cpp
-@@ -19,11 +19,11 @@
- 
- using address_t = uint32_t;
- 
--// Store-and-forward writer: CB consumer, owns all fabric. It only ever sends (never waits on a semaphore --
--// its sole backpressure is wait_front). Each iteration drains the CB and unicasts the stripe one hop to the
--// neighbor's output (same address); iteration 0 also writes this device's local data into local output.
--// Maintains the downstream reader's data_valid (= chunks delivered; see the note in unicast_common.hpp), and
--// sends its one-shot "alive" barrier inc up front.
-+// Store-and-forward writer: CB consumer, owns all fabric. After the start handshake, which trades output
-+// addresses with the partner core on the neighbor, it only ever sends (its sole backpressure is wait_front).
-+// Each iteration drains the CB and unicasts the stripe one hop to the neighbor's output, at the address the
-+// partner traded; iteration 0 also writes this device's local data into local output. Maintains the downstream
-+// reader's data_valid (= chunks delivered; see the note in unicast_common.hpp).
- void kernel_main() {
-     ///////////////////////////////////////////////////
-     // COMPILE TIME ARGS
-@@ -35,9 +35,8 @@ void kernel_main() {
-     constexpr uint32_t cb0_id = get_compile_time_arg_val(4);
-     constexpr uint32_t cb_page_size = get_compile_time_arg_val(5);
-     constexpr uint32_t packet_size = get_compile_time_arg_val(6);
--    constexpr bool do_init_barrier = get_compile_time_arg_val(7) != 0;
--    constexpr uint32_t data_valid_granularity = get_compile_time_arg_val(8);
--    constexpr auto output_tensor_args = TensorAccessorArgs<9>();
-+    constexpr uint32_t data_valid_granularity = get_compile_time_arg_val(7);
-+    constexpr auto output_tensor_args = TensorAccessorArgs<8>();
- 
- #ifdef USE_WORKER_MUX
-     // Fabric-mux geometry, appended by ccl::fabric_mux_connection_ct_args (after the tensor-accessor args). The mux
-@@ -66,8 +65,10 @@ void kernel_main() {
-     const uint32_t final_start = get_arg_val<uint32_t>(arg_idx++);
-     const uint32_t final_count = get_arg_val<uint32_t>(arg_idx++);
-     const uint32_t do_local_write = get_arg_val<uint32_t>(arg_idx++);
--    [[maybe_unused]] const address_t barrier_sem = get_arg_val<uint32_t>(arg_idx++);  // used only if do_init_barrier
-+    const address_t barrier_sem = get_arg_val<uint32_t>(arg_idx++);  // start handshake: the partner's output address
-     const address_t data_valid_sem = get_arg_val<uint32_t>(arg_idx++);
-+    const bool publishes_address = get_arg_val<uint32_t>(arg_idx++);
-+    const bool takes_address = get_arg_val<uint32_t>(arg_idx++);
-     [[maybe_unused]] const uint8_t barrier_sem_noc_x = get_arg_val<uint32_t>(arg_idx++);  // neighbor opposite-dir core
-     [[maybe_unused]] const uint8_t barrier_sem_noc_y = get_arg_val<uint32_t>(arg_idx++);
-     const uint8_t data_valid_sem_noc_x = get_arg_val<uint32_t>(arg_idx++);  // mirror core (data_valid_sem target)
-@@ -149,11 +150,22 @@ void kernel_main() {
- 
-     FabricWriter<output_chunk_size, packet_size, SenderT> fabric(noc, sender, neighbor_chip_id, neighbor_mesh_id);
- 
--    // Init handshake (send only): tell the neighbor's opposite-direction reader we're alive, so it lets its
--    // paired writer start writing into our output. Our own reader does the matching wait.
--    if constexpr (do_init_barrier) {
--        fabric.atomic_inc(safe_get_noc_addr(barrier_sem_noc_x, barrier_sem_noc_y, barrier_sem, 0), 1);
-+    // Start handshake with the partner core on the neighbor (the one that writes into our output): each adds its
-+    // output address to the other's zeroed barrier_sem, and writes to the address it receives. An address arrives
-+    // only once its device has started this op, so no write precedes the output's allocation. (Which side publishes
-+    // and takes, and why the reset can't race the next invocation: see the factory.)
-+    if (publishes_address) {
-+        fabric.atomic_inc(
-+            safe_get_noc_addr(barrier_sem_noc_x, barrier_sem_noc_y, barrier_sem, 0), output_tensor_address);
-     }
-+    address_t neighbor_output_address = output_tensor_address;
-+    if (takes_address) {
-+        auto* peer_output_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem);
-+        noc_semaphore_wait_min(peer_output_ptr, 1);
-+        neighbor_output_address = *peer_output_ptr;
-+        noc_semaphore_set(peer_output_ptr, 0);
-+    }
-+    const auto neighbor_output_accessor = TensorAccessor(output_tensor_args, neighbor_output_address);
- 
-     const uint64_t downstream_data_valid_addr =
-         safe_get_noc_addr(data_valid_sem_noc_x, data_valid_sem_noc_y, data_valid_sem, 0);
-@@ -182,7 +194,7 @@ void kernel_main() {
-             for (uint32_t i = 0; i < batch; ++i) {
-                 auto [page_id, byte_off] = it.next();
-                 uint64_t neighbor_addr =
--                    tt::tt_fabric::addrgen_detail::get_noc_address(output_tensor_accessor, page_id, byte_off);
-+                    tt::tt_fabric::addrgen_detail::get_noc_address(neighbor_output_accessor, page_id, byte_off);
-                 fabric.async_write(l1_read_addr, neighbor_addr);
- 
-                 if (local_copy) {
++    // Both algorithms write into each peer's output at this device's own output address, which devices driven by
++    // other processes need not share.
++    TT_FATAL(
++        ::ttnn::ccl::is_fully_local(*tensor_args.input_tensor.device()),
++        "all_gather writes to its peers at its own output address, which devices of other processes need not share");
+     // The factories build for the output tensor itself, and a persistent one may live in another memory.
+     const auto& output_spec = tensor_args.persistent_output_tensor.has_value()
+                                   ? tensor_args.persistent_output_tensor->tensor_spec()
 diff --git ttnn/cpp/ttnn/operations/ccl/ccl_common.cpp ttnn/cpp/ttnn/operations/ccl/ccl_common.cpp
 --- ttnn/cpp/ttnn/operations/ccl/ccl_common.cpp
 +++ ttnn/cpp/ttnn/operations/ccl/ccl_common.cpp
@@ -638,7 +395,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_asyn
 diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/reduce_scatter_minimal_async_program.cpp ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/reduce_scatter_minimal_async_program.cpp
 --- ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/reduce_scatter_minimal_async_program.cpp
 +++ ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/reduce_scatter_minimal_async_program.cpp
-@@ -1800,13 +1800,18 @@ ReduceScatterDescriptorArtifacts build_line_reduce_scatter_minimal_async_program
+@@ -1801,13 +1801,18 @@ ReduceScatterDescriptorArtifacts build_line_reduce_scatter_minimal_async_program
                  CoreCoord termination_master_virtual_core =
                      mesh_device->worker_core_from_logical_core(termination_master_logical_core);
  
@@ -675,23 +432,24 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_dire
 diff --git ttnn/cpp/ttnn/operations/point_to_point/device/host/point_to_point_device_op.cpp ttnn/cpp/ttnn/operations/point_to_point/device/host/point_to_point_device_op.cpp
 --- ttnn/cpp/ttnn/operations/point_to_point/device/host/point_to_point_device_op.cpp
 +++ ttnn/cpp/ttnn/operations/point_to_point/device/host/point_to_point_device_op.cpp
-@@ -226,7 +226,10 @@ tt::tt_metal::WorkloadDescriptor PointToPointOp::SendReceive::create_workload_de
-     // so the framework keeps it alive for the cached workload's lifetime.
+@@ -268,8 +268,10 @@ ttnn::device_operation::MeshWorkloadArtifacts PointToPointOp::SendReceive::creat
+     ttnn::device_operation::MeshWorkloadArtifacts artifacts;
      auto sd_id = mesh_device->get_sub_device_ids().at(0);
      auto available_cores = mesh_device->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, sd_id);
--    auto semaphore = ttnn::global_semaphore::create_global_semaphore(mesh_device, available_cores, 0);
+-    artifacts.global_semaphores.push_back(
+-        ttnn::global_semaphore::create_global_semaphore(mesh_device, available_cores, 0));
 +    // L1_SMALL: only collectives allocate there, and every process runs them in the same order, so the semaphore
 +    // sits at one address on both endpoints also when they belong to different processes.
-+    auto semaphore = ttnn::global_semaphore::create_global_semaphore(
-+        mesh_device, available_cores, 0, ::ttnn::ccl::prefer_l1_small_buffer_type(*mesh_device));
++    artifacts.global_semaphores.push_back(ttnn::global_semaphore::create_global_semaphore(
++        mesh_device, available_cores, 0, ::ttnn::ccl::prefer_l1_small_buffer_type(*mesh_device)));
      log_debug(tt::LogOp, "Semaphores allocated and waiting for all devices to be ready in p2p op");
      tt::tt_metal::distributed::Synchronize(*mesh_device, std::nullopt, {});
      log_debug(tt::LogOp, "Synchronize devices in p2p op done");
 diff --git ttnn/cpp/ttnn/operations/point_to_point/device/kernels/dataflow/reader_receive.cpp ttnn/cpp/ttnn/operations/point_to_point/device/kernels/dataflow/reader_receive.cpp
 --- ttnn/cpp/ttnn/operations/point_to_point/device/kernels/dataflow/reader_receive.cpp
 +++ ttnn/cpp/ttnn/operations/point_to_point/device/kernels/dataflow/reader_receive.cpp
-@@ -45,9 +45,12 @@ void kernel_main() {
- 
+@@ -56,9 +56,12 @@ void kernel_main() {
+     // target of the fabric atomic increment below.
      const uint64_t sender_sem_noc_addr = get_noc_addr(sender_semaphore_addr);
  
 +    // Tell the sender we're ready by adding our intermediate buffer's address to its zeroed semaphore: it writes
@@ -707,7 +465,7 @@ diff --git ttnn/cpp/ttnn/operations/point_to_point/device/kernels/dataflow/reade
 diff --git ttnn/cpp/ttnn/operations/point_to_point/device/kernels/dataflow/writer_send.cpp ttnn/cpp/ttnn/operations/point_to_point/device/kernels/dataflow/writer_send.cpp
 --- ttnn/cpp/ttnn/operations/point_to_point/device/kernels/dataflow/writer_send.cpp
 +++ ttnn/cpp/ttnn/operations/point_to_point/device/kernels/dataflow/writer_send.cpp
-@@ -20,7 +20,9 @@ void kernel_main() {
+@@ -26,7 +26,9 @@ void kernel_main() {
  
      constexpr size_t packet_header_size_bytes = sizeof(PACKET_HEADER_TYPE);
  
@@ -718,23 +476,23 @@ diff --git ttnn/cpp/ttnn/operations/point_to_point/device/kernels/dataflow/write
      const auto page_idx_start = get_arg_val<uint32_t>(1);
      const auto page_idx_end = get_arg_val<uint32_t>(2);
      const uint8_t dst_num_hops = get_arg_val<uint32_t>(3);
-@@ -49,10 +51,6 @@ void kernel_main() {
+@@ -58,9 +60,6 @@ void kernel_main() {
      auto* packet_header_ptr = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(packet_header_addr);
      fabric_set_unicast_route<false>((tt::tt_fabric::LowLatencyPacketHeader*)packet_header_ptr, dst_num_hops);
  
--    // Third argument page_size from runtime args overrides TensorAccessorArgs::AlignedPageSize, which may be stale on
--    // program cache hits.
--    const auto dst_buffer = TensorAccessor(dst_buffer_args, receiver_base_address, payload_size_bytes);
+-    // Each page of the intermediate buffer is one packet.
+-    const auto dst_buffer = TensorAccessor(dst_buffer_args, receiver_base_address);
 -
      // working memory to hold coalesced packet
-     cb_reserve_back(packet_cb_id, 1);
-     const uint32_t packet_base_addr = get_write_ptr(packet_cb_id);
-@@ -62,13 +60,18 @@ void kernel_main() {
+     packet_cb.reserve_back(1);
+     const uint32_t packet_base_addr = packet_cb.get_write_ptr();
+@@ -70,14 +69,18 @@ void kernel_main() {
      uint32_t curr_pages_per_packet = std::min(max_pages_per_packet, page_idx_end - page_idx_start);
      uint32_t packet_idx = page_idx_start / max_pages_per_packet;
  
 -    // wait for receiver to signal it is ready
 +    // wait for receiver to signal it is ready: it adds its intermediate buffer's address to our zeroed semaphore
+     // Device 2.0 migration: legacy primitive retained: receive_semaphore_addr is a GlobalSemaphore address.
      auto local_semaphore_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(receive_semaphore_addr);
 -    noc_semaphore_wait(local_semaphore_ptr, 1);
 +    noc_semaphore_wait_min(local_semaphore_ptr, 1);
@@ -743,9 +501,8 @@ diff --git ttnn/cpp/ttnn/operations/point_to_point/device/kernels/dataflow/write
      // in subsequent program cache hits
      noc_semaphore_set(local_semaphore_ptr, 0);
  
-+    // Third argument page_size from runtime args overrides TensorAccessorArgs::AlignedPageSize, which may be stale on
-+    // program cache hits.
-+    const auto dst_buffer = TensorAccessor(dst_buffer_args, receiver_base_address, payload_size_bytes);
++    // Each page of the intermediate buffer is one packet.
++    const auto dst_buffer = TensorAccessor(dst_buffer_args, receiver_base_address);
 +
      fabric_connection.open_finish();
      auto& connection_direction =

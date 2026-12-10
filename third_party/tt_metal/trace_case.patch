@@ -46,7 +46,7 @@ diff --git tt_metal/api/tt-metalium/execution/mesh_command_queue.hpp tt_metal/ap
 diff --git tt_metal/distributed/distributed.cpp tt_metal/distributed/distributed.cpp
 --- tt_metal/distributed/distributed.cpp
 +++ tt_metal/distributed/distributed.cpp
-@@ -133,6 +133,11 @@ void EnqueueMeshWorkload(MeshCommandQueue& mesh_cq, MeshWorkload& mesh_workload,
+@@ -138,6 +138,11 @@ void EnqueueMeshWorkload(MeshCommandQueue& mesh_cq, MeshWorkload& mesh_workload,
          mesh_workload.impl().compile(mesh_cq.device());
          mesh_workload.impl().load_binaries(mesh_cq);
          mesh_workload.impl().generate_dispatch_commands(mesh_cq);
@@ -56,12 +56,12 @@ diff --git tt_metal/distributed/distributed.cpp tt_metal/distributed/distributed
 +            return;
 +        }
      } else if (env.get_cluster().get_target_device_type() == tt::TargetDevice::Mock) {
-         // Slow dispatch normally JIT-compiles inside LaunchProgram, but the SD mesh CQ
-         // short-circuits for mock devices (no hardware to dispatch to). Compile here so
+         // Slow dispatch normally JIT-compiles and checks the KERNEL_CONFIG window inside LaunchProgram, but the SD
+         // mesh CQ short-circuits for mock devices (no hardware to dispatch to). Do both here so kernel artifacts are
 diff --git tt_metal/distributed/fd_mesh_command_queue.cpp tt_metal/distributed/fd_mesh_command_queue.cpp
 --- tt_metal/distributed/fd_mesh_command_queue.cpp
 +++ tt_metal/distributed/fd_mesh_command_queue.cpp
-@@ -58,6 +58,7 @@
+@@ -59,6 +59,7 @@
  #include <impl/dispatch/dispatch_mem_map.hpp>
  #include <distributed/mesh_device_impl.hpp>
  #include "dispatch/simple_trace_allocator.hpp"
@@ -69,7 +69,7 @@ diff --git tt_metal/distributed/fd_mesh_command_queue.cpp tt_metal/distributed/f
  #if defined(TT_UMD_BUILD_SIMULATION)
  #include "buffers/simulator_direct_write.hpp"
  #endif
-@@ -1929,6 +1930,31 @@ void FDMeshCommandQueue::record_begin(const MeshTraceId& trace_id, const std::sh
+@@ -1911,6 +1912,31 @@ void FDMeshCommandQueue::record_begin(const MeshTraceId& trace_id, const std::sh
      swap(this->dummy_prefetcher_cache_manager_, this->prefetcher_cache_manager_);
  }
  
@@ -101,7 +101,7 @@ diff --git tt_metal/distributed/fd_mesh_command_queue.cpp tt_metal/distributed/f
  void FDMeshCommandQueue::record_end() {
      MetalContext& metal_ctx = mesh_device_->impl().metal_context();
      const auto& hal = mesh_device_->impl().metal_env().get_hal();
-@@ -1985,6 +2011,13 @@ void FDMeshCommandQueue::record_end() {
+@@ -1967,6 +1993,13 @@ void FDMeshCommandQueue::record_end() {
          DispatchArray<UnusedNodeData> unused_nodes;
  
          for (auto& mesh_node : trace_nodes_) {
@@ -115,7 +115,7 @@ diff --git tt_metal/distributed/fd_mesh_command_queue.cpp tt_metal/distributed/f
              bool used = false;
              for (size_t program_idx = 0; program_idx < mesh_node.trace_nodes.size(); ++program_idx) {
                  auto& [device_range, node] = mesh_node.trace_nodes[program_idx];
-@@ -2023,8 +2056,17 @@ void FDMeshCommandQueue::record_end() {
+@@ -2005,8 +2038,17 @@ void FDMeshCommandQueue::record_end() {
              }
              ringbuffer_configs.push_back({start, size});
          }
@@ -135,7 +135,7 @@ diff --git tt_metal/distributed/fd_mesh_command_queue.cpp tt_metal/distributed/f
  
          // Each device range produces an independent trace byte stream, so reset the prefetcher
          // cache manager to give each range a clean slate.
-@@ -2067,7 +2109,116 @@ void FDMeshCommandQueue::record_end() {
+@@ -2049,7 +2091,116 @@ void FDMeshCommandQueue::record_end() {
              starting_workers_completed[*sub_device_id] = trace_worker_descriptor.num_completion_worker_cores;
          }
  
@@ -252,7 +252,7 @@ diff --git tt_metal/distributed/fd_mesh_command_queue.cpp tt_metal/distributed/f
              auto& node = *trace_nodes[node_idx];
              auto sub_device_id = node.sub_device_id;
              auto& program = *node.program;
-@@ -2183,8 +2334,43 @@ void FDMeshCommandQueue::record_end() {
+@@ -2165,8 +2316,43 @@ void FDMeshCommandQueue::record_end() {
              }
              trace_worker_descriptors[sub_device_id].num_completion_worker_cores += num_workers;
          }
@@ -312,7 +312,7 @@ diff --git tt_metal/distributed/fd_mesh_command_queue.hpp tt_metal/distributed/f
  
      // The following data structures are only popiulated when the MeshCQ is being used to trace workloads
      // i.e. between record_begin() and record_end() being called
-@@ -331,6 +336,9 @@ public:
+@@ -332,6 +337,9 @@ public:
          ttsl::Span<const uint32_t> workers_per_sub_device) override;
      void record_begin(const MeshTraceId& trace_id, const std::shared_ptr<MeshTraceDescriptor>& ctx) override;
      void record_end() override;
@@ -325,7 +325,7 @@ diff --git tt_metal/distributed/fd_mesh_command_queue.hpp tt_metal/distributed/f
 diff --git tt_metal/distributed/mesh_command_queue_base.hpp tt_metal/distributed/mesh_command_queue_base.hpp
 --- tt_metal/distributed/mesh_command_queue_base.hpp
 +++ tt_metal/distributed/mesh_command_queue_base.hpp
-@@ -210,6 +210,12 @@ public:
+@@ -216,6 +216,12 @@ public:
          const std::optional<std::unordered_set<MeshCoordinate>>& shards,
          bool blocking) override;
  
@@ -383,7 +383,7 @@ diff --git tt_metal/impl/dispatch/kernels/cq_commands.hpp tt_metal/impl/dispatch
 diff --git tt_metal/impl/dispatch/kernels/cq_prefetch.cpp tt_metal/impl/dispatch/kernels/cq_prefetch.cpp
 --- tt_metal/impl/dispatch/kernels/cq_prefetch.cpp
 +++ tt_metal/impl/dispatch/kernels/cq_prefetch.cpp
-@@ -2192,6 +2192,39 @@ static uint32_t process_exec_buf_relay_paged_packed_cmd(
+@@ -2200,6 +2200,39 @@ static uint32_t process_exec_buf_relay_paged_packed_cmd(
      return stride;
  }
  
@@ -423,7 +423,7 @@ diff --git tt_metal/impl/dispatch/kernels/cq_prefetch.cpp tt_metal/impl/dispatch
  uint32_t process_exec_buf_cmd(
      uintptr_t cmd_ptr_outer, uint32_t& downstream_data_ptr, uint32_t* l1_cache, PrefetchExecBufState& exec_buf_state) {
      // dispatch on eth cores is memory constrained, so exec_buf reuses the cmddat_q
-@@ -2604,6 +2637,11 @@ bool process_cmd(
+@@ -2612,6 +2645,11 @@ bool process_cmd(
              stall_state = StallState::NOT_STALLED;  // Stall is no longer required after ExecBuf finished.
              break;
  
@@ -438,14 +438,13 @@ diff --git tt_metal/impl/dispatch/kernels/cq_prefetch.cpp tt_metal/impl/dispatch
 diff --git tt_metal/impl/program/dispatch.cpp tt_metal/impl/program/dispatch.cpp
 --- tt_metal/impl/program/dispatch.cpp
 +++ tt_metal/impl/program/dispatch.cpp
-@@ -3539,9 +3539,27 @@ void reset_worker_dispatch_state_on_device(
+@@ -3538,9 +3538,26 @@ void reset_worker_dispatch_state_on_device(
      const DispatchArray<LaunchMessageRingBufferState>& worker_launch_message_buffer_state,
      bool reset_launch_msg_state,
      ttsl::Span<const vector_aligned<uint32_t>> setup_commands) {
-+    CqCommandSink sink(manager, cq_id);
 +    reset_worker_dispatch_state_on_device(
 +        mesh_device,
-+        sink,
++        manager.cq(cq_id),
 +        manager.metal_context(),
 +        expected_num_workers_completed,
 +        worker_launch_message_buffer_state,
@@ -467,7 +466,7 @@ diff --git tt_metal/impl/program/dispatch.cpp tt_metal/impl/program/dispatch.cpp
      tt::tt_metal::DeviceCommandCalculator calculator(metal_ctx);
      if (reset_launch_msg_state) {
          for (int i = 0; i < num_sub_devices; ++i) {
-@@ -3564,7 +3582,7 @@ void reset_worker_dispatch_state_on_device(
+@@ -3563,7 +3580,7 @@ void reset_worker_dispatch_state_on_device(
          reset_size, first_setup_size, metal_ctx.dispatch_mem_map().max_prefetch_command_size());
      const uint32_t cmd_sequence_sizeB = reset_size + (combine_setup ? first_setup_size : 0);
  
@@ -476,7 +475,7 @@ diff --git tt_metal/impl/program/dispatch.cpp tt_metal/impl/program/dispatch.cpp
      HugepageDeviceCommand command_sequence(metal_ctx, cmd_region, cmd_sequence_sizeB);
      DispatcherSelect dispatcher_for_go_signal = DispatcherSelect::DISPATCH_MASTER;
      if (reset_launch_msg_state) {
-@@ -3616,20 +3634,15 @@ void reset_worker_dispatch_state_on_device(
+@@ -3615,20 +3632,15 @@ void reset_worker_dispatch_state_on_device(
      }
      TT_ASSERT(command_sequence.write_offset_bytes() == reset_size);
      if (combine_setup && first_setup_size != 0) {

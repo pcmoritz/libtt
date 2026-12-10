@@ -43,7 +43,7 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_ca
 diff --git tt_metal/hw/inc/api/compute/eltwise_unary/typecast.h tt_metal/hw/inc/api/compute/eltwise_unary/typecast.h
 --- tt_metal/hw/inc/api/compute/eltwise_unary/typecast.h
 +++ tt_metal/hw/inc/api/compute/eltwise_unary/typecast.h
-@@ -140,6 +140,22 @@ ALWI void typecast_tile(uint32_t idst) {
+@@ -141,6 +141,22 @@ ALWI void typecast_tile(uint32_t idst) {
              (APPROX, 8 /* ITERATIONS */),
              idst,
              VectorMode::RC));
@@ -101,11 +101,11 @@ diff --git ttnn/cpp/ttnn/operations/copy/typecast/device/typecast_device_op_type
 diff --git ttnn/cpp/ttnn/operations/copy/typecast/typecast.cpp ttnn/cpp/ttnn/operations/copy/typecast/typecast.cpp
 --- ttnn/cpp/ttnn/operations/copy/typecast/typecast.cpp
 +++ ttnn/cpp/ttnn/operations/copy/typecast/typecast.cpp
-@@ -62,6 +62,7 @@ inline Tensor typecast_impl(
-     bool fp32_dest_acc_en = preserve_fp32_precision or output_dtype == DataType::UINT32 or
-                             output_dtype == DataType::INT32 or output_dtype == DataType::FLOAT32 or
-                             (input_dtype == DataType::UINT16 and output_dtype == DataType::FLOAT16) or
-+                            ttnn::prim::is_float16_bfloat16_typecast(input_dtype, output_dtype) or
-                             input_dtype == DataType::UINT32 or input_dtype == DataType::INT32 or
-                             output_dtype == DataType::FP8_E4M3 or input_dtype == DataType::FP8_E4M3;
-     bool bfp8_pack_precise = (output_dtype == DataType::BFLOAT8_B);
+@@ -59,6 +59,7 @@ Tensor typecast_on_device(
+     const bool fp32_dest_acc_en = preserve_fp32_precision or output_dtype == DataType::UINT32 or
+                                   output_dtype == DataType::INT32 or output_dtype == DataType::FLOAT32 or
+                                   (input_dtype == DataType::UINT16 and output_dtype == DataType::FLOAT16) or
++                                  ttnn::prim::is_float16_bfloat16_typecast(input_dtype, output_dtype) or
+                                   input_dtype == DataType::UINT32 or input_dtype == DataType::INT32 or
+                                   output_dtype == DataType::FP8_E4M3 or input_dtype == DataType::FP8_E4M3;
+     const bool bfp8_pack_precise = (output_dtype == DataType::BFLOAT8_B);

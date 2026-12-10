@@ -39,8 +39,8 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_cu
 -template <std::uint32_t STEP, std::uint32_t PASS>
 +template <std::uint32_t STEP, std::uint32_t PASS, InstrModLoadStore MODE = InstrModLoadStore::DEFAULT>
  inline void scan_tile_columns_pass() {
--    tile_columns_pass<PASS, (PASS % 2) * 4>([] { lltt::replay((PASS % 2) * STEP, STEP); });
-+    tile_columns_pass<PASS, (PASS % 2) * 4, MODE>([] { lltt::replay((PASS % 2) * STEP, STEP); });
+-    tile_columns_pass<PASS, (PASS % 2) * 4>([] { TTI_REPLAY((PASS % 2) * STEP, STEP, 0, 0); });
++    tile_columns_pass<PASS, (PASS % 2) * 4, MODE>([] { TTI_REPLAY((PASS % 2) * STEP, STEP, 0, 0); });
  }
  
  // Sets LREG4-7, which carry the running column values between tiles, to the constant in LREG<VALUE>.
@@ -158,7 +158,7 @@ diff --git tt_metal/hw/ckernels/quasar/metal/llk_api/llk_sfpu/ckernel_sfpu_cumsu
 diff --git tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_cumsum.h tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_cumsum.h
 --- tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_cumsum.h
 +++ tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_cumsum.h
-@@ -16,27 +16,31 @@ namespace ckernel::sfpu {
+@@ -15,27 +15,31 @@ namespace ckernel::sfpu {
  // Loads 4 rows of each face pair into LREG<LREG> to LREG<LREG + 3>, transposes them, runs `scan`
  // on them, transposes them back and stores them. Passes 0-3 cover faces 0-1 (rows 0, 4, 8, 12),
  // passes 4-7 faces 2-3.
@@ -196,12 +196,12 @@ diff --git tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_
 -template <std::uint32_t STEP, std::uint32_t PASS>
 +template <std::uint32_t STEP, std::uint32_t PASS, InstrModLoadStore MODE = InstrModLoadStore::DEFAULT>
  inline void scan_tile_columns_pass() {
--    tile_columns_pass<PASS, (PASS % 2) * 4>([] { lltt::replay((PASS % 2) * STEP, STEP); });
-+    tile_columns_pass<PASS, (PASS % 2) * 4, MODE>([] { lltt::replay((PASS % 2) * STEP, STEP); });
+-    tile_columns_pass<PASS, (PASS % 2) * 4>([] { TTI_REPLAY((PASS % 2) * STEP, STEP, 0, 0); });
++    tile_columns_pass<PASS, (PASS % 2) * 4, MODE>([] { TTI_REPLAY((PASS % 2) * STEP, STEP, 0, 0); });
  }
  
  // Sets LREG4-7, which carry the running column values between tiles, to the constant in LREG<VALUE>.
-@@ -51,51 +55,58 @@ inline void set_carried_lregs() {
+@@ -50,51 +54,58 @@ inline void set_carried_lregs() {
  // Scans each column of the tile top to bottom in 8 passes. Passes on LREG0-3 replay slots [0, STEP)
  // and passes on LREG4-7 replay [STEP, 2 * STEP), so the init records 2 * STEP slots. LREG4-7 carry
  // the running column values between calls; cumsum and cumprod set them on `first`.
@@ -259,7 +259,7 @@ diff --git tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_
 +template <bool APPROXIMATION_MODE /*unused*/, bool IS_INT32 = false>
  inline void cumsum_init() {
      math::reset_counters(p_setrwc::SET_ABD_F);
-     lltt::record(0, 2 * cumsum_step);
+     TTI_REPLAY(0, 2 * cumsum_step, 0, 1);
      // FIXME: These should all be TT_SFP...
 -    TTI_SFPADD(10, 7, 0, 0, 0);
 -    TTI_SFPNOP;
@@ -341,7 +341,7 @@ diff --git tt_metal/hw/inc/api/compute/cumsum.h tt_metal/hw/inc/api/compute/cums
 diff --git ttnn/cpp/ttnn/operations/reduction/accumulation/accumulation_common.cpp ttnn/cpp/ttnn/operations/reduction/accumulation/accumulation_common.cpp
 --- ttnn/cpp/ttnn/operations/reduction/accumulation/accumulation_common.cpp
 +++ ttnn/cpp/ttnn/operations/reduction/accumulation/accumulation_common.cpp
-@@ -6,9 +6,27 @@
+@@ -7,9 +7,27 @@
  #include "ttnn/operations/data_movement/clone/clone.hpp"
  #include "ttnn/operations/data_movement/copy/copy.hpp"
  #include "ttnn/operations/copy/typecast/typecast.hpp"
@@ -369,7 +369,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/accumulation/accumulation_common.c
  Tensor preprocess_input_tensor(
      const Tensor& input_tensor,
      const int32_t& cum_axis,
-@@ -16,7 +34,8 @@ Tensor preprocess_input_tensor(
+@@ -17,7 +35,8 @@ Tensor preprocess_input_tensor(
      int32_t& accumulation_axis,
      std::optional<DataType>& dtype,
      bool reverse_order,
@@ -379,7 +379,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/accumulation/accumulation_common.c
      Tensor processed_tensor = input_tensor;
      const auto& input_dtype = input_tensor.dtype();
      if (dtype.has_value() && (input_dtype != *dtype)) {
-@@ -42,11 +61,11 @@ Tensor preprocess_input_tensor(
+@@ -43,11 +62,11 @@ Tensor preprocess_input_tensor(
              final_cum_axis += (FOUR_DIMENSIONS - input_rank);
          }
  
@@ -396,7 +396,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/accumulation/accumulation_common.c
              permutation.clear();
              accumulation_axis = final_cum_axis;
              return processed_tensor;
-@@ -150,20 +169,70 @@ Tensor accumulation_invoke(
+@@ -155,20 +174,70 @@ Tensor accumulation_invoke(
      // Normalize negative dim
      const int32_t cum_axis = (dim < 0) ? (dim + input_rank) : dim;
  
@@ -486,7 +486,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/accumulation/accumulation_common.h
 diff --git ttnn/cpp/ttnn/operations/reduction/accumulation/device/accumulation_device_operation.cpp ttnn/cpp/ttnn/operations/reduction/accumulation/device/accumulation_device_operation.cpp
 --- ttnn/cpp/ttnn/operations/reduction/accumulation/device/accumulation_device_operation.cpp
 +++ ttnn/cpp/ttnn/operations/reduction/accumulation/device/accumulation_device_operation.cpp
-@@ -73,9 +73,10 @@ void AccumulationDeviceOperation::validate_on_program_cache_miss(
+@@ -77,9 +77,10 @@ void AccumulationDeviceOperation::validate_on_program_cache_miss(
              "Accumulation dim {} is out of range for logical rank {}",
              attributes.dim,
              logical_rank);
@@ -499,7 +499,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/accumulation/device/accumulation_d
                  is_tile_axis_accumulation(input_tensor, acc_dim, attributes.dtype, attributes.flip, attributes.op),
              "Accumulation along tile axis {} of a rank-{} tensor is only supported for forward bf16/fp32 cumsum "
              "and cumprod on 32x32 tiles (only bf16 cumsum on Quasar)",
-@@ -108,6 +109,19 @@ bool is_tile_axis_accumulation(
+@@ -132,6 +133,19 @@ bool is_tile_axis_accumulation(
      return false;
  }
  
@@ -519,7 +519,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/accumulation/device/accumulation_d
  AccumulationDeviceOperation::spec_return_value_t AccumulationDeviceOperation::compute_output_specs(
      const operation_attributes_t& attributes, const tensor_args_t& tensor_args) {
      if (tensor_args.opt_output.has_value()) {
-@@ -146,7 +160,10 @@ ttnn::Tensor accumulation(
+@@ -170,7 +184,10 @@ ttnn::Tensor accumulation(
      std::optional<Tensor> optional_out,
      const std::optional<MemoryConfig>& memory_config,
      AccumulationOp op,
@@ -531,7 +531,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/accumulation/device/accumulation_d
      using OperationType = AccumulationDeviceOperation;
      return ttnn::device_operation::launch<OperationType>(
          OperationType::operation_attributes_t{
-@@ -158,8 +175,10 @@ ttnn::Tensor accumulation(
+@@ -182,8 +199,10 @@ ttnn::Tensor accumulation(
                  : (optional_out.has_value() ? optional_out->memory_config() : input_tensor.memory_config()),
              reverse_order,
              op,

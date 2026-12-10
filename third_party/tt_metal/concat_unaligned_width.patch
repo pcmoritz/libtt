@@ -1,7 +1,7 @@
 diff --git ttnn/cpp/ttnn/operations/data_movement/concat/concat.cpp ttnn/cpp/ttnn/operations/data_movement/concat/concat.cpp
 --- ttnn/cpp/ttnn/operations/data_movement/concat/concat.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/concat/concat.cpp
-@@ -217,7 +217,8 @@ MassagedConcat build_non_aligned_last_dim_concat(
+@@ -205,7 +205,8 @@ MassagedConcat build_non_aligned_last_dim_concat(
  
      auto predicate = [dim_aligned](const std::vector<ttnn::Tensor>& tensors, int dim, unsigned int /*groups*/) -> bool {
          auto last_dim = tensors.front().logical_shape().rank() - 1;
@@ -14,22 +14,27 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/concat/concat.cpp ttnn/cpp/ttn
 diff --git ttnn/cpp/ttnn/operations/data_movement/concat/device/concat_device_operation.cpp ttnn/cpp/ttnn/operations/data_movement/concat/device/concat_device_operation.cpp
 --- ttnn/cpp/ttnn/operations/data_movement/concat/device/concat_device_operation.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/concat/device/concat_device_operation.cpp
-@@ -576,15 +576,6 @@ Tensor concat_impl(
+@@ -586,20 +586,6 @@ Tensor concat_impl(
          }
-         return concat_impl(interleaved_inputs, dim, groups, output_mem_config, sub_core_grids);
      }
--    if (input_tensors[0].layout() == Layout::ROW_MAJOR && normalized_dim == ref_rank - 1) {
--        for (const auto& input_tensor : input_tensors) {
+ 
+-    // Post-conversion RM width-concat NOC rule: output alignment also counts (writer lands in output pages).
+-    if (target_layout == Layout::ROW_MAJOR && normalized_dim == ref_rank - 1) {
+-        const uint32_t common_align = rm_width_concat_common_alignment(formatted_tensors, output_mem_config);
+-        for (const auto& t : formatted_tensors) {
 -            TT_FATAL(
--                (input_tensor.padded_shape()[dim] * input_tensor.element_size()) %
--                        input_tensor.mesh_buffer().alignment() ==
--                    0,
--                "Current concat implementation requires aligned last dim when concatting on last dim");
+-                (static_cast<uint64_t>(t.padded_shape()[normalized_dim]) * t.element_size()) % common_align == 0,
+-                "ttnn.concat: RM width-concat requires every input's last dim to be a multiple of the max buffer "
+-                "alignment across inputs and the output (got {} elements, element size {}, max alignment {}).",
+-                t.padded_shape()[normalized_dim],
+-                t.element_size(),
+-                common_align);
 -        }
 -    }
-     // Determine target layout by checking all inputs
-     // Start with first input's layout, but may need to fall back to ROW_MAJOR
-     Layout target_layout = input_tensors[0].layout();
+-
+     if (output_mem_config.is_sharded() && target_layout == Layout::ROW_MAJOR &&
+         output_mem_config.memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED) {
+         // For width/block-sharded RM output the buffer page width equals the shard width,
 diff --git ttnn/cpp/ttnn/operations/data_movement/concat/device/concat_program_factory.cpp ttnn/cpp/ttnn/operations/data_movement/concat/device/concat_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/data_movement/concat/device/concat_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/concat/device/concat_program_factory.cpp

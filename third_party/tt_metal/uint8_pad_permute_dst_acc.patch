@@ -28,7 +28,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/fill_pad/device/fill_pad_progr
 diff --git ttnn/cpp/ttnn/operations/data_movement/permute/device/kernels/dataflow/reader_permute_interleaved_tiled_generic.cpp ttnn/cpp/ttnn/operations/data_movement/permute/device/kernels/dataflow/reader_permute_interleaved_tiled_generic.cpp
 --- ttnn/cpp/ttnn/operations/data_movement/permute/device/kernels/dataflow/reader_permute_interleaved_tiled_generic.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/permute/device/kernels/dataflow/reader_permute_interleaved_tiled_generic.cpp
-@@ -218,11 +218,13 @@ void kernel_main() {
+@@ -218,7 +218,7 @@ void kernel_main() {
                  for (uint8_t i = 0; i < real_faces_w; i++) {
                      uint32_t total_offset = base_face_line_offset_bytes + w_offset;
                      if constexpr (misalignment > 0) {
@@ -37,10 +37,3 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/permute/device/kernels/dataflo
                          uint64_t final_src_addr = s.get_noc_addr((uint32_t)tile, total_offset);
                          uint32_t l1_base = l1_col_base + cb_w_offset;
                          if ((final_src_addr & read_alignment_minus_one) != (l1_base & read_alignment_minus_one)) {
--                            uint32_t misaligned_addr = l1_base + misalignment;
-+                            uint32_t alignment_offset =
-+                                static_cast<uint32_t>((final_src_addr - l1_base) & read_alignment_minus_one);
-+                            uint32_t misaligned_addr = l1_base + alignment_offset;
-                             if constexpr (bounce_in_scratchpad) {
-                                 // Land the line at the source's offset within an aligned window of the scratchpad,
-                                 // as the DFB entries here hold exactly one tile and have no room for it.

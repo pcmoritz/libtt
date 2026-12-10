@@ -1,7 +1,7 @@
 diff --git ttnn/cpp/ttnn/operations/data_movement/common/common.hpp ttnn/cpp/ttnn/operations/data_movement/common/common.hpp
 --- ttnn/cpp/ttnn/operations/data_movement/common/common.hpp
 +++ ttnn/cpp/ttnn/operations/data_movement/common/common.hpp
-@@ -48,6 +48,19 @@ inline bool needs_fp32_unpack_to_dest(bool fp32_dest_acc_en, tt::tt_metal::DataT
+@@ -74,6 +74,19 @@ inline bool needs_fp32_unpack_to_dest(bool fp32_dest_acc_en, tt::tt_metal::DataT
      return fp32_dest_acc_en && requires_unpack_to_dest(dtype);
  }
  
@@ -15,7 +15,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/common/common.hpp ttnn/cpp/ttn
 +    if (dtype == DataType::FP8_E4M3 || dtype == DataType::FP8_E5M2) {
 +        return tt::DataFormat::UInt8;
 +    }
-+    return tt::tt_metal::datatype_to_dataformat_converter(dtype);
++    return tt::tt_metal::cb_dataformat_for(dtype);
 +}
 +
  ttnn::Shape squeeze_shape_to_ND(const ttnn::Shape& output_shape, uint32_t);
@@ -103,16 +103,16 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/fill_pad/device/fill_pad_progr
 diff --git ttnn/cpp/ttnn/operations/data_movement/permute/device/permute_rm_program_factory.cpp ttnn/cpp/ttnn/operations/data_movement/permute/device/permute_rm_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/data_movement/permute/device/permute_rm_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/permute/device/permute_rm_program_factory.cpp
-@@ -174,11 +174,11 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreBlocke
-     const auto& input_mesh_tensor = input_tensor.mesh_tensor();
-     const auto& output_mesh_tensor = output_tensor.mesh_tensor();
+@@ -177,11 +177,11 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreBlocke
  
--    tt::DataFormat cb_data_format = tt::tt_metal::datatype_to_dataformat_converter(input_tensor.dtype());
-+    tt::DataFormat cb_data_format = operations::data_movement::data_movement_format(input_tensor.dtype());
+     const tt::ARCH arch = input_tensor.device()->arch();
+     tt::DataFormat cb_data_format =
+-        bit_exact_compute_format(tt::tt_metal::cb_dataformat_for(input_tensor.dtype()), arch);
++        bit_exact_compute_format(operations::data_movement::data_movement_format(input_tensor.dtype()), arch);
      uint32_t w_block_size = constants::TILE_WIDTH;
      uint32_t input_cb_page_size = w_block_size * input_tensor.element_size();
  
--    tt::DataFormat cb_data_format_output = tt::tt_metal::datatype_to_dataformat_converter(output_tensor.dtype());
+-    tt::DataFormat cb_data_format_output = tt::tt_metal::cb_dataformat_for(output_tensor.dtype());
 +    tt::DataFormat cb_data_format_output = operations::data_movement::data_movement_format(output_tensor.dtype());
      uint32_t x_block_size = constants::TILE_HEIGHT;
      uint32_t output_cb_page_size = x_block_size * input_tensor.element_size();
@@ -120,30 +120,36 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/permute/device/permute_rm_prog
 diff --git ttnn/cpp/ttnn/operations/data_movement/permute/device/permute_tiled_program_factory.cpp ttnn/cpp/ttnn/operations/data_movement/permute/device/permute_tiled_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/data_movement/permute/device/permute_tiled_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/permute/device/permute_tiled_program_factory.cpp
-@@ -101,7 +101,7 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTileIn
+@@ -101,8 +101,8 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTileIn
      const auto& input_mesh_tensor = input_tensor.mesh_tensor();
      const auto& output_mesh_tensor = output_tensor.mesh_tensor();
  
--    tt::DataFormat cb_data_format = tt::tt_metal::datatype_to_dataformat_converter(input_tensor.dtype());
-+    tt::DataFormat cb_data_format = operations::data_movement::data_movement_format(input_tensor.dtype());
+-    tt::DataFormat cb_data_format =
+-        bit_exact_compute_format(tt::tt_metal::cb_dataformat_for(input_tensor.dtype()), input_tensor.device()->arch());
++    tt::DataFormat cb_data_format = bit_exact_compute_format(
++        operations::data_movement::data_movement_format(input_tensor.dtype()), input_tensor.device()->arch());
      uint32_t input_page_size = detail::tile_size(input_tensor);
      uint32_t num_tiles = detail::num_tiles(tensor_return_value);
      uint32_t num_input_pages_to_read = 2;
-@@ -301,7 +301,7 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTileRo
+@@ -302,8 +302,8 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTileRo
      const auto& input_mesh_tensor = input_tensor.mesh_tensor();
      const auto& output_mesh_tensor = output_tensor.mesh_tensor();
  
--    tt::DataFormat cb_data_format = tt::tt_metal::datatype_to_dataformat_converter(input_tensor.dtype());
-+    tt::DataFormat cb_data_format = operations::data_movement::data_movement_format(input_tensor.dtype());
+-    tt::DataFormat cb_data_format =
+-        bit_exact_compute_format(tt::tt_metal::cb_dataformat_for(input_tensor.dtype()), input_tensor.device()->arch());
++    tt::DataFormat cb_data_format = bit_exact_compute_format(
++        operations::data_movement::data_movement_format(input_tensor.dtype()), input_tensor.device()->arch());
      uint32_t input_page_size = detail::tile_size(input_tensor);
  
      uint32_t num_tiles = detail::num_tiles(input_tensor);
-@@ -705,7 +705,7 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTiledG
+@@ -724,8 +724,8 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTiledG
  
      all_cores = num_cores > padded_num_cores ? all_cores : padded_all_cores;
  
--    tt::DataFormat cb_data_format = tt::tt_metal::datatype_to_dataformat_converter(input_tensor.dtype());
-+    tt::DataFormat cb_data_format = operations::data_movement::data_movement_format(input_tensor.dtype());
+-    tt::DataFormat cb_data_format =
+-        bit_exact_compute_format(tt::tt_metal::cb_dataformat_for(input_tensor.dtype()), input_tensor.device()->arch());
++    tt::DataFormat cb_data_format = bit_exact_compute_format(
++        operations::data_movement::data_movement_format(input_tensor.dtype()), input_tensor.device()->arch());
      // Each cb_in entry has misalignment spare bytes for the reader to bounce a misaligned source line into place.
      // Quasar's unpacker steps through a DFB one whole tile per entry, so there the reader bounces through a scratchpad.
      const bool bounce_in_scratchpad = (misalignment > 0) && (input_tensor.device()->arch() == tt::ARCH::QUASAR);
@@ -158,15 +164,19 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/transpose/device/transpose_wh_
  
  using namespace tt::constants;
  using namespace tt::tt_metal;
-@@ -46,9 +47,9 @@ ttnn::device_operation::ProgramArtifacts TransposeWHProgramFactory::create_progr
-     uint32_t ht = (H + TILE_HEIGHT - 1) / TILE_HEIGHT;
+@@ -47,11 +48,11 @@ ttnn::device_operation::ProgramArtifacts TransposeWHProgramFactory::create_progr
      uint32_t wt = (W + TILE_WIDTH - 1) / TILE_WIDTH;
  
--    tt::DataFormat src0_dfb_data_format = datatype_to_dataformat_converter(input_tensor.dtype());
-+    tt::DataFormat src0_dfb_data_format = operations::data_movement::data_movement_format(input_tensor.dtype());
+     const tt::ARCH arch = input_tensor.device()->arch();
+-    tt::DataFormat src0_dfb_data_format =
+-        ttnn::operations::data_movement::bit_exact_compute_format(cb_dataformat_for(input_tensor.dtype()), arch);
++    tt::DataFormat src0_dfb_data_format = ttnn::operations::data_movement::bit_exact_compute_format(
++        ttnn::operations::data_movement::data_movement_format(input_tensor.dtype()), arch);
      uint32_t src0_single_tile_size = tt::tile_size(src0_dfb_data_format);
--    tt::DataFormat dst_dfb_data_format = datatype_to_dataformat_converter(output_tensor.dtype());
-+    tt::DataFormat dst_dfb_data_format = operations::data_movement::data_movement_format(output_tensor.dtype());
+-    tt::DataFormat dst_dfb_data_format =
+-        ttnn::operations::data_movement::bit_exact_compute_format(cb_dataformat_for(output_tensor.dtype()), arch);
++    tt::DataFormat dst_dfb_data_format = ttnn::operations::data_movement::bit_exact_compute_format(
++        ttnn::operations::data_movement::data_movement_format(output_tensor.dtype()), arch);
      uint32_t dst_single_tile_size = tt::tile_size(dst_dfb_data_format);
  
      MeshDevice* device = input_tensor.device();
@@ -181,15 +191,19 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/transpose/device/transpose_wh_
  
  using namespace tt::constants;
  using namespace tt::tt_metal;
-@@ -35,9 +36,9 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedProgramFactory::creat
-     TT_ASSERT(input_tensor.storage_type() == StorageType::DEVICE, "Operand to transpose_wh needs to be on device!");
+@@ -36,11 +37,11 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedProgramFactory::creat
      TT_ASSERT(input_tensor.is_allocated(), "Operand to transpose_wh needs to be allocated in a buffer on device!");
  
--    tt::DataFormat src0_dfb_data_format = datatype_to_dataformat_converter(input_tensor.dtype());
-+    tt::DataFormat src0_dfb_data_format = operations::data_movement::data_movement_format(input_tensor.dtype());
+     const tt::ARCH arch = input_tensor.device()->arch();
+-    tt::DataFormat src0_dfb_data_format =
+-        ttnn::operations::data_movement::bit_exact_compute_format(cb_dataformat_for(input_tensor.dtype()), arch);
++    tt::DataFormat src0_dfb_data_format = ttnn::operations::data_movement::bit_exact_compute_format(
++        ttnn::operations::data_movement::data_movement_format(input_tensor.dtype()), arch);
      uint32_t src0_single_tile_size = tt::tile_size(src0_dfb_data_format);
--    tt::DataFormat dst_dfb_data_format = datatype_to_dataformat_converter(output_tensor.dtype());
-+    tt::DataFormat dst_dfb_data_format = operations::data_movement::data_movement_format(output_tensor.dtype());
+-    tt::DataFormat dst_dfb_data_format =
+-        ttnn::operations::data_movement::bit_exact_compute_format(cb_dataformat_for(output_tensor.dtype()), arch);
++    tt::DataFormat dst_dfb_data_format = ttnn::operations::data_movement::bit_exact_compute_format(
++        ttnn::operations::data_movement::data_movement_format(output_tensor.dtype()), arch);
      uint32_t dst_single_tile_size = tt::tile_size(dst_dfb_data_format);
  
      const auto tile = input_tensor.tensor_spec().tile();
@@ -204,15 +218,19 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/transpose/device/transpose_wh_
  
  using namespace tt::constants;
  using namespace tt::tt_metal;
-@@ -49,9 +50,9 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
-     TT_ASSERT(input_tensor.storage_type() == StorageType::DEVICE, "Operand to transpose_wh needs to be on device!");
+@@ -49,11 +50,11 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
      TT_ASSERT(input_tensor.is_allocated(), "Operand to transpose_wh needs to be allocated in a buffer on device!");
  
--    tt::DataFormat src0_dfb_data_format = datatype_to_dataformat_converter(input_tensor.dtype());
-+    tt::DataFormat src0_dfb_data_format = operations::data_movement::data_movement_format(input_tensor.dtype());
+     const tt::ARCH arch = input_tensor.device()->arch();
+-    tt::DataFormat src0_dfb_data_format =
+-        ttnn::operations::data_movement::bit_exact_compute_format(cb_dataformat_for(input_tensor.dtype()), arch);
++    tt::DataFormat src0_dfb_data_format = ttnn::operations::data_movement::bit_exact_compute_format(
++        ttnn::operations::data_movement::data_movement_format(input_tensor.dtype()), arch);
      uint32_t src0_single_tile_size = tt::tile_size(src0_dfb_data_format);
--    tt::DataFormat dst_dfb_data_format = datatype_to_dataformat_converter(output_tensor.dtype());
-+    tt::DataFormat dst_dfb_data_format = operations::data_movement::data_movement_format(output_tensor.dtype());
+-    tt::DataFormat dst_dfb_data_format =
+-        ttnn::operations::data_movement::bit_exact_compute_format(cb_dataformat_for(output_tensor.dtype()), arch);
++    tt::DataFormat dst_dfb_data_format = ttnn::operations::data_movement::bit_exact_compute_format(
++        ttnn::operations::data_movement::data_movement_format(output_tensor.dtype()), arch);
      uint32_t dst_single_tile_size = tt::tile_size(dst_dfb_data_format);
  
      uint32_t W = input_tensor.logical_shape()[3], H = input_tensor.logical_shape()[2];
@@ -242,3 +260,16 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_program_facto
      uint32_t predicate_single_tile_size = tt::tile_size(predicate_data_format);
      uint32_t value_true_single_tile_size = tt::tile_size(value_true_data_format);
      uint32_t value_false_single_tile_size = tt::tile_size(value_false_data_format);
+diff --git ttnn/cpp/ttnn/operations/eltwise/ternary/ternary.cpp ttnn/cpp/ttnn/operations/eltwise/ternary/ternary.cpp
+--- ttnn/cpp/ttnn/operations/eltwise/ternary/ternary.cpp
++++ ttnn/cpp/ttnn/operations/eltwise/ternary/ternary.cpp
+@@ -109,7 +109,8 @@ inline bool is_integer_dtype(DataType dtype) {
+ // so anything not listed here must be rejected before dispatch.
+ std::span<const DataType> supported_dtypes(TernaryOpType op_type) {
+     using enum DataType;
+-    static constexpr std::array where_dtypes{BFLOAT16, FLOAT32, BFLOAT8_B, BFLOAT4_B, INT32, UINT32, UINT16, UINT8};
++    static constexpr std::array where_dtypes{
++        BFLOAT16, FLOAT32, BFLOAT8_B, BFLOAT4_B, INT32, UINT32, UINT16, UINT8, FLOAT16};
+     // The LERP kernel has no UINT32 path: a UINT32 dispatch compiles but returns zeros.
+     static constexpr std::array lerp_dtypes{BFLOAT16, FLOAT32, BFLOAT8_B, BFLOAT4_B, INT32, UINT16, UINT8};
+     static constexpr std::array addcmul_dtypes{BFLOAT16, FLOAT32, BFLOAT8_B, INT32, UINT32};
