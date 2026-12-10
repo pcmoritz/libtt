@@ -1,7 +1,7 @@
 diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op.cpp ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op.cpp
 --- ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op.cpp
 +++ ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op.cpp
-@@ -16,9 +16,39 @@
+@@ -17,9 +17,39 @@
  #include "ttnn/operations/eltwise/unary_backward/unary_backward.hpp"
  #include "ttnn/operations/data_movement/tilize_with_val_padding/tilize_with_val_padding.hpp"
  #include "ttnn/operations/data_movement/common/common.hpp"
@@ -41,7 +41,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op.cpp ttnn/
  std::map<std::string, std::string> get_defines(
      tt::tt_metal::ReduceOpMath reduce_op, tt::tt_metal::ReduceOpDim reduce_dim) {
      std::map<std::string, std::string> defines;
-@@ -215,6 +245,46 @@ Tensor reduce(
+@@ -222,6 +252,46 @@ Tensor reduce(
      const bool use_sfpu_reduce =
          use_sfpu_fp32_sum || use_sfpu_fp32_mean || use_sfpu_fp32_max || use_sfpu_fp32_min || use_sfpu_bf16_min;
  
@@ -87,4 +87,4 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op.cpp ttnn/
 +
      // The FPU has no MIN primitive, so remaining MIN lowers to -MAX(-x) via the fused negate kernels:
      // bfloat8_b and fast-mode fp32. Accurate fp32 MIN and bf16 MIN drive the LLK MIN
-     // reduce directly (like Int32 MIN) and must skip that lowering.
+     // reduce directly (like Int32/UInt32 MIN) and must skip that lowering.

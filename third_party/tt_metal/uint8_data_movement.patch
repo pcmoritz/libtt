@@ -1,7 +1,7 @@
 diff --git ttnn/cpp/ttnn/operations/data_movement/fill_pad/device/fill_pad_program_factory.cpp ttnn/cpp/ttnn/operations/data_movement/fill_pad/device/fill_pad_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/data_movement/fill_pad/device/fill_pad_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/fill_pad/device/fill_pad_program_factory.cpp
-@@ -39,11 +39,16 @@ KernelSpec::CompilerOptions::Defines build_kernel_defines(
+@@ -38,11 +38,16 @@ KernelSpec::CompilerOptions::Defines build_kernel_defines(
      bool is_float_type,
      bool is_fp32) {
      KernelSpec::CompilerOptions::Defines d;
@@ -75,19 +75,6 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/repeat/device/repeat_device_op
      }
  
      if (tensor_args.optional_output_tensor.has_value()) {
-diff --git ttnn/cpp/ttnn/operations/data_movement/reshape_view/device/reshape_device_operation.cpp ttnn/cpp/ttnn/operations/data_movement/reshape_view/device/reshape_device_operation.cpp
---- ttnn/cpp/ttnn/operations/data_movement/reshape_view/device/reshape_device_operation.cpp
-+++ ttnn/cpp/ttnn/operations/data_movement/reshape_view/device/reshape_device_operation.cpp
-@@ -25,7 +25,8 @@ void ReshapeViewDeviceOperation::validate_on_program_cache_miss(
-     TT_FATAL(
-         input_tensor_a.dtype() == DataType::BFLOAT16 or input_tensor_a.dtype() == DataType::UINT32 or
-             input_tensor_a.dtype() == DataType::FLOAT32 or input_tensor_a.dtype() == DataType::FLOAT16 or
--            input_tensor_a.dtype() == DataType::UINT16 or input_tensor_a.dtype() == DataType::INT32,
-+            input_tensor_a.dtype() == DataType::UINT16 or input_tensor_a.dtype() == DataType::INT32 or
-+            input_tensor_a.dtype() == DataType::UINT8,
-         "Unsupported dtype {}", input_tensor_a.dtype());
- }
- 
 diff --git ttnn/cpp/ttnn/operations/data_movement/tilize_with_val_padding/device/factories/tilize_with_val_padding_factory_helper.cpp ttnn/cpp/ttnn/operations/data_movement/tilize_with_val_padding/device/factories/tilize_with_val_padding_factory_helper.cpp
 --- ttnn/cpp/ttnn/operations/data_movement/tilize_with_val_padding/device/factories/tilize_with_val_padding_factory_helper.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/tilize_with_val_padding/device/factories/tilize_with_val_padding_factory_helper.cpp
@@ -126,7 +113,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/tilize_with_val_padding/device
 diff --git ttnn/cpp/ttnn/operations/data_movement/tilize_with_val_padding/device/tilize_with_val_padding_device_operation.cpp ttnn/cpp/ttnn/operations/data_movement/tilize_with_val_padding/device/tilize_with_val_padding_device_operation.cpp
 --- ttnn/cpp/ttnn/operations/data_movement/tilize_with_val_padding/device/tilize_with_val_padding_device_operation.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/tilize_with_val_padding/device/tilize_with_val_padding_device_operation.cpp
-@@ -110,9 +110,9 @@ void TilizeWithValPaddingDeviceOperation::validate_on_program_cache_miss(
+@@ -111,9 +111,9 @@ void TilizeWithValPaddingDeviceOperation::validate_on_program_cache_miss(
      TT_FATAL(
          input_tensor.dtype() == DataType::BFLOAT16 or input_tensor.dtype() == DataType::INT32 or
              input_tensor.dtype() == DataType::UINT32 or input_tensor.dtype() == DataType::FLOAT32 or
@@ -136,6 +123,6 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/tilize_with_val_padding/device
 +            input_tensor.dtype() == DataType::UINT8 or input_tensor.dtype() == DataType::UINT16 or
 +            input_tensor.dtype() == DataType::FLOAT16 or input_tensor.dtype() == DataType::FP8_E4M3,
 +        "Unsupported input dtype for tilize_with_val_padding");
-     // fp8 tile INPUT unpacks to fp32 in DEST and packs to any float TILE format. Reject non-float outputs:
-     // fp8 itself is ROW_MAJOR-only, and integer outputs are meaningless for a float input.
-     if (input_tensor.dtype() == DataType::FP8_E4M3) {
+     // Quasar's packer cannot convert Int32 in DEST to a float format.
+     TT_FATAL(
+         !(input_tensor.device()->arch() == tt::ARCH::QUASAR && input_tensor.dtype() == DataType::INT32 &&

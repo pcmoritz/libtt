@@ -86,8 +86,8 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/common/common.cpp ttnn/cpp/ttn
 +#include "ttnn/operations/data_movement/common/float8.hpp"
  
  #include <algorithm>
- #include "ttnn/operations/core/program_cache_l1.hpp"
-@@ -752,9 +753,10 @@ uint32_t pack_scalar_into_uint32(DataType dtype, float value) {
+ #include <array>
+@@ -757,9 +758,10 @@ uint32_t pack_scalar_into_uint32(DataType dtype, float value) {
          case DataType::UINT32: return saturating_float_to_int<uint32_t>(std::trunc(value));
          // UINT8 truncates like the 32-bit integers and fills all four bytes.
          case DataType::UINT8: return saturating_float_to_int<uint8_t>(std::trunc(value)) * 0x01010101u;
@@ -372,7 +372,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_program_facto
  #include "ttnn/operations/eltwise/binary_ng/device/binary_ng_utils.hpp"
  #include <tt-metalium/bfloat16.hpp>
  
-@@ -1198,6 +1199,19 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
+@@ -1200,6 +1201,19 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
          value_false_data_format = DataFormat::UInt16;
          output_data_format = DataFormat::UInt16;
      }
@@ -392,7 +392,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_program_facto
  
      uint32_t predicate_single_tile_size = tt::tile_size(predicate_data_format);
      uint32_t value_true_single_tile_size = tt::tile_size(value_true_data_format);
-@@ -1545,7 +1559,7 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
+@@ -1547,7 +1561,7 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
      auto is_32bit_format = [](tt::DataFormat format) {
          return format == tt::DataFormat::UInt32 || format == tt::DataFormat::Int32 || format == tt::DataFormat::Float32;
      };
@@ -401,7 +401,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_program_facto
  
      // A 32-bit DFB (Float32, Int32 or UInt32) unpacks straight to Dest (UnpackToDest).  Every other DFB
      // has no entry and takes the default path through SrcA / SrcB.
-@@ -1630,6 +1644,9 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
+@@ -1632,6 +1646,9 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
          (is_floating_point(predicate_tensor.dtype()) || operation_attributes.ternary_op_type == TernaryOpType::WHERE)) {
          sfpu_dtype = DataType::FLOAT32;
      }

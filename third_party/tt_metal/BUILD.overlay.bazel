@@ -147,9 +147,9 @@ genrule(
     name = "tt_metal_version_hpp",
     srcs = ["cmake/tt_metal_version.hpp.in"],
     outs = ["tt_metal/impl/version.hpp"],
-    cmd = "sed -e 's/@VERSION_SHA@/4cb7610841d673a17e346f8c8c85a0546573b6f7/' " +
-          "-e 's/@VERSION_HASH@/4cb76108/' " +
-          "-e 's/@VERSION_FULL@/4cb76108/' " +
+    cmd = "sed -e 's/@VERSION_SHA@/172b03088d3863f18dbfa2ab4a62ac52aa554fa7/' " +
+          "-e 's/@VERSION_HASH@/172b0308/' " +
+          "-e 's/@VERSION_FULL@/172b0308/' " +
           "-e 's/@VERSION_DIRTY_CPP@/false/' $< > $@",
 )
 
@@ -1186,6 +1186,16 @@ TT_FABRIC_SRCS = [
     "tt_metal/fabric/builder/fabric_trid_allocator.cpp",
     "tt_metal/fabric/builder/router_channel_layouts.cpp",
     "tt_metal/fabric/builder/router_wiring_rules.cpp",
+    "tt_metal/fabric/builder/fabric_master_router_selection.cpp",
+    "tt_metal/fabric/graph/channel_graph_lowering.cpp",
+    "tt_metal/fabric/graph/fabric_graph_inputs.cpp",
+    "tt_metal/fabric/graph/fabric_graph_types.cpp",
+    "tt_metal/fabric/graph/fabric_wiring_rules.cpp",
+    "tt_metal/fabric/graph/graph_fabric_build_session.cpp",
+    "tt_metal/fabric/graph/graph_fabric_builder.cpp",
+    "tt_metal/fabric/graph/logical_graph_lowering.cpp",
+    "tt_metal/fabric/graph/logical_graph_validation.cpp",
+    "tt_metal/fabric/graph/physical_graph_lowering.cpp",
     "tt_metal/fabric/channel_trimming_export.cpp",
     "tt_metal/fabric/channel_trimming_import.cpp",
     "tt_metal/fabric/channel_trimming_io.cpp",
@@ -1454,6 +1464,7 @@ cc_library(
         "tt_metal/impl/threading/thread_pool.cpp",
         "tt_metal/impl/trace/dispatch.cpp",
         "tt_metal/impl/trace/trace_buffer.cpp",
+        "tt_metal/impl/trace/trace_capture_buffer.cpp",
         "tt_metal/detail/reports/memory_reporter.cpp",
         "tt_metal/llrt/binary_metadata.cpp",
         "tt_metal/llrt/core_descriptor.cpp",
