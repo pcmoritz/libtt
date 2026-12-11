@@ -10,7 +10,7 @@
 using namespace wide_int;
 
 void kernel_main() {
-    constexpr uint32_t op = get_arg(args::op);
+    constexpr auto op = static_cast<Op>(get_arg(args::op));
     constexpr bool is_signed = get_arg(args::is_signed) != 0;
     constexpr uint32_t eo = get_arg(args::eo);
     constexpr uint32_t bo = get_arg(args::bo);
@@ -20,7 +20,7 @@ void kernel_main() {
     constexpr uint32_t rows_per_tile = get_arg(args::rows_per_tile);
     constexpr uint32_t segs = get_arg(args::segs);
     // BitcastToFloat64 turns the lanes' float64 bits into float32 ones here.
-    constexpr bool direct = (eo == kInt64 || eo == kUInt64) && op != 50;
+    constexpr bool direct = (eo == kInt64 || eo == kUInt64) && op != Op::BitcastToFloat64;
 
     const uint32_t first_tile = get_arg(args::first_tile);
     const uint32_t num_tiles = get_arg(args::num_tiles);
@@ -59,10 +59,10 @@ void kernel_main() {
                         volatile tt_l1_ptr uint32_t* w =
                             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lanes + (lane + j - j0) * 8);
                         uint64_t v = static_cast<uint64_t>(w[0]) | (static_cast<uint64_t>(w[1]) << 32);
-                        if constexpr (op == 50) {
+                        if constexpr (op == Op::BitcastToFloat64) {
                             v = float32_bits_of_float64(v);
                         }
-                        store<eo, op == 50>(stage_base + at + (j - j0) * bo, v, is_signed);
+                        store<eo, op == Op::BitcastToFloat64>(stage_base + at + (j - j0) * bo, v, is_signed);
                     }
                     const uint32_t start = j0 * bo;
                     uint32_t bytes = ((j1 - j0) * bo + 63) / 64 * 64;

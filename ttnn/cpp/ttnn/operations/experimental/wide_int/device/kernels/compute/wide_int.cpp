@@ -15,10 +15,11 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
+#include "ttnn/operations/experimental/wide_int/wide_int_op.hpp"
 #include "wide_int_sfpu.h"
 
 void kernel_main() {
-    constexpr uint32_t op = get_arg(args::op);
+    constexpr auto op = static_cast<ttnn::experimental::WideIntOp>(get_arg(args::op));
     constexpr bool is_signed = get_arg(args::is_signed) != 0;
     constexpr uint32_t wo = get_arg(args::wo);
     constexpr uint32_t lane_stride = get_arg(args::lane_stride);

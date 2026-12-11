@@ -32,13 +32,27 @@ MULTIPLIERS = np.array([33350356283905, 20916434706183, 4120394562887], dtype=np
 SIZES = np.array([10000019, 10000079, 10000103, 10000121, 10000139, 10000141, 10000169, 10000189], dtype=np.int64)
 
 
+def ngram_mix(t, m):
+    return (t[:, 0] * m[0]) ^ (t[:, 1] * m[1]) ^ (t[:, 2] * m[2])
+
+
 def ngram_hash(t, m, s):
-    mix = (t[:, 0] * m[0]) ^ (t[:, 1] * m[1]) ^ (t[:, 2] * m[2])
-    return mix[:, None] % s[None, :]
+    return ngram_mix(t, m)[:, None] % s[None, :]
 
 
 def test_ngram_hash():
     assert_same(run(ngram_hash, TOKENS, MULTIPLIERS, SIZES), reference(ngram_hash, TOKENS, MULTIPLIERS, SIZES))
+
+
+def test_ngram_hash_with_strided_inputs():
+    # Expose the full slice/reshape/broadcast chain to the wide integer pass.
+    # The multiplications read distinct columns and scalar multipliers.
+    def f(t, m, s):
+        mix = ngram_mix(t, m)
+        shape = (t.shape[0], s.size)
+        return jax.lax.rem(jnp.broadcast_to(mix[:, None], shape), jnp.broadcast_to(s, shape))
+
+    assert_same(run(f, TOKENS, MULTIPLIERS, SIZES), reference(ngram_hash, TOKENS, MULTIPLIERS, SIZES))
 
 
 def test_ngram_hash_with_constant_multipliers():
@@ -86,6 +100,24 @@ def test_conversions():
         want = (BIG.astype(np.float32), (BIG >> 40).astype(np.int32), BIG.astype(np.int32))
     for g, w in zip(got, want):
         assert_same(np.asarray(g), w)
+
+
+@pytest.mark.parametrize("bitcast", [False, True], ids=["convert", "bitcast"])
+@pytest.mark.parametrize("dtype", [np.uint64, np.int64])
+def test_change_signedness(dtype, bitcast):
+    values = BIG.view(np.int64 if dtype == np.uint64 else np.uint64)
+
+    def f(a):
+        return jax.lax.bitcast_convert_type(a, dtype) if bitcast else a.astype(dtype)
+
+    assert_same(run(f, values), values.view(dtype))
+
+
+def test_join_signed_words():
+    # The low word's sign bit must not overwrite the high word.
+    words = np.array([[-1, 0], [-2147483648, 123], [1, -1], [2, -2147483648]], np.int32)
+    got = run(lambda a: jax.lax.bitcast_convert_type(a, jnp.uint64), words)
+    assert_same(got, words.view(np.uint64).reshape(-1))
 
 
 def test_wide_constants():

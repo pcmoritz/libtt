@@ -14,7 +14,6 @@ using namespace wide_int;
 namespace {
 
 template <
-    uint32_t n,
     bool fast,
     uint32_t code,
     bool raw,
@@ -77,7 +76,7 @@ void fill(
 }  // namespace
 
 void kernel_main() {
-    constexpr uint32_t op = get_arg(args::op);
+    constexpr auto op = static_cast<Op>(get_arg(args::op));
     constexpr uint32_t R = get_arg(args::rank);
     constexpr bool is_signed = get_arg(args::is_signed) != 0;
     constexpr uint32_t window = get_arg(args::window);
@@ -135,8 +134,8 @@ void kernel_main() {
          get_arg(args::s2_7)}};
 
     // A condition reads as signed, so that a negative float is non-zero; Float64Bits reads float bits.
-    constexpr bool signed0 = is_signed || op == 40;
-    constexpr bool raw0 = op == 51;
+    constexpr bool signed0 = is_signed || op == Op::Where;
+    constexpr bool raw0 = op == Op::Float64Bits;
 
     Noc noc;
     RowCursor<R> cursor{dims};
@@ -186,12 +185,12 @@ void kernel_main() {
     for (uint32_t t = first_tile; t < first_tile + num_tiles; ++t) {
         in0.reserve_back(1);
         const uint32_t lanes0 = in0.get_write_ptr();
-        fill<0, fast0, e0, raw0, w0, b0, pa0, wo, lane_stride, rows_per_tile, segs, R>(
+        fill<fast0, e0, raw0, w0, b0, pa0, wo, lane_stride, rows_per_tile, segs, R>(
             noc, acc0, in0, win0_ptr, win_dfb0_ptr, cursor, offsets[0], strides[0], t, num_rows, signed0, lanes0, all);
 #ifdef HAS_IN1
         // Where reads only the input it selects: the other one's view may point outside its input there
         // (dynamic_update_slice as a where). So the conditions must have arrived first.
-        if constexpr (op == 40) {
+        if constexpr (op == Op::Where) {
             noc.async_read_barrier();
         }
         auto cond = [&](uint32_t l) {
@@ -199,71 +198,37 @@ void kernel_main() {
             return (w[0] | w[1]) != 0;
         };
         in1.reserve_back(1);
-        if constexpr (op == 40) {
-            fill<1, fast1, e1, false, w1, b1, pa1, wo, lane_stride, rows_per_tile, segs, R>(
-                noc,
-                acc1,
-                in1,
-                win1_ptr,
-                win_dfb1_ptr,
-                cursor,
-                offsets[1],
-                strides[1],
-                t,
-                num_rows,
-                is_signed,
-                in1.get_write_ptr(),
-                cond);
-        } else {
-            fill<1, fast1, e1, false, w1, b1, pa1, wo, lane_stride, rows_per_tile, segs, R>(
-                noc,
-                acc1,
-                in1,
-                win1_ptr,
-                win_dfb1_ptr,
-                cursor,
-                offsets[1],
-                strides[1],
-                t,
-                num_rows,
-                is_signed,
-                in1.get_write_ptr(),
-                all);
-        }
+        fill<fast1, e1, false, w1, b1, pa1, wo, lane_stride, rows_per_tile, segs, R>(
+            noc,
+            acc1,
+            in1,
+            win1_ptr,
+            win_dfb1_ptr,
+            cursor,
+            offsets[1],
+            strides[1],
+            t,
+            num_rows,
+            is_signed,
+            in1.get_write_ptr(),
+            [&](uint32_t l) { return op != Op::Where || cond(l); });
 #endif
 #ifdef HAS_IN2
         in2.reserve_back(1);
-        if constexpr (op == 40) {
-            fill<2, fast2, e2, false, w2, b2, pa2, wo, lane_stride, rows_per_tile, segs, R>(
-                noc,
-                acc2,
-                in2,
-                win2_ptr,
-                win_dfb2_ptr,
-                cursor,
-                offsets[2],
-                strides[2],
-                t,
-                num_rows,
-                is_signed,
-                in2.get_write_ptr(),
-                [&](uint32_t l) { return !cond(l); });
-        } else {
-            fill<2, fast2, e2, false, w2, b2, pa2, wo, lane_stride, rows_per_tile, segs, R>(
-                noc,
-                acc2,
-                in2,
-                win2_ptr,
-                win_dfb2_ptr,
-                cursor,
-                offsets[2],
-                strides[2],
-                t,
-                num_rows,
-                is_signed,
-                in2.get_write_ptr(),
-                all);
-        }
+        fill<fast2, e2, false, w2, b2, pa2, wo, lane_stride, rows_per_tile, segs, R>(
+            noc,
+            acc2,
+            in2,
+            win2_ptr,
+            win_dfb2_ptr,
+            cursor,
+            offsets[2],
+            strides[2],
+            t,
+            num_rows,
+            is_signed,
+            in2.get_write_ptr(),
+            [&](uint32_t l) { return op != Op::Where || !cond(l); });
 #endif
         noc.async_read_barrier();
         in0.push_back(1);

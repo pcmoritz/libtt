@@ -35,7 +35,6 @@
 #include <map>
 #include <optional>
 
-#include "llvm/Support/raw_ostream.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -46,46 +45,20 @@
 #include "mlir/Pass/Pass.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "ttmlir/Dialect/TTIR/IR/TTIROps.h"
+#include "ttnn/operations/experimental/wide_int/wide_int_op.hpp"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/TypeSwitch.h"
+#include "llvm/Support/MathExtras.h"
+#include "llvm/Support/raw_ostream.h"
 
 namespace mlir::tt::stablehlo {
 namespace {
 
 namespace shlo = ::mlir::stablehlo;
 
-// ttnn::experimental::WideIntOp
-enum Opcode : int32_t {
-  kCopy = 0,
-  kNeg = 1,
-  kBitwiseNot = 2,
-  kAbs = 3,
-  kSign = 4,
-  kAdd = 10,
-  kSub = 11,
-  kMul = 12,
-  kDiv = 13,
-  kRem = 14,
-  kAnd = 15,
-  kOr = 16,
-  kXor = 17,
-  kShl = 18,
-  kSar = 19,
-  kShr = 20,
-  kMin = 21,
-  kMax = 22,
-  kEq = 30,
-  kNe = 31,
-  kLt = 32,
-  kLe = 33,
-  kGt = 34,
-  kGe = 35,
-  kWhere = 40,
-  kClamp = 41,
-  kBitcastToFloat64 = 50,
-  kFloat64Bits = 51,
-};
+using Opcode = ::ttnn::experimental::WideIntOp;
 
 constexpr int64_t kMaxRank = 8;
 
@@ -93,19 +66,23 @@ enum Demand : uint8_t { kNone = 0, kLow = 1, kAll = 2 };
 
 bool isNarrowI64(Type type) {
   auto tensor = dyn_cast<RankedTensorType>(type);
-  if (!tensor) {
-    return false;
-  }
-  auto intType = dyn_cast<IntegerType>(tensor.getElementType());
-  return intType && intType.getWidth() == 64 && intType.isSignless();
+  return tensor && tensor.getElementType().isSignlessInteger(64);
+}
+
+bool isU64(Type type) {
+  auto tensor = dyn_cast<RankedTensorType>(type);
+  return tensor && tensor.getElementType().isUnsignedInteger(64);
+}
+
+RankedTensorType withElement(Type type, Type element) {
+  auto tensor = cast<RankedTensorType>(type);
+  return RankedTensorType::get(tensor.getShape(), element,
+                               tensor.getEncoding());
 }
 
 RankedTensorType toWide(Type type) {
-  auto tensor = cast<RankedTensorType>(type);
-  return RankedTensorType::get(
-      tensor.getShape(),
-      IntegerType::get(type.getContext(), 64, IntegerType::Signed),
-      tensor.getEncoding());
+  return withElement(
+      type, IntegerType::get(type.getContext(), 64, IntegerType::Signed));
 }
 
 // Element types wide_int reads and writes (after TT-MLIR's normalization).
@@ -126,16 +103,11 @@ bool kernelType(Type type) {
 // A tensor of 64-bit integers after this pass: signed (wide) or unsigned.
 bool is64BitInteger(Type type) {
   auto tensor = dyn_cast<RankedTensorType>(type);
-  if (!tensor) {
-    return false;
-  }
-  auto intType = dyn_cast<IntegerType>(tensor.getElementType());
-  return intType && intType.getWidth() == 64 && !intType.isSignless();
+  return tensor && (tensor.getElementType().isSignedInteger(64) ||
+                    tensor.getElementType().isUnsignedInteger(64));
 }
 
-bool fitsInt32(const APInt &value) {
-  return value.getSignificantBits() <= 32;
-}
+bool fitsInt32(const APInt &value) { return value.getSignificantBits() <= 32; }
 
 bool isEntry(func::FuncOp func) { return !func.isPrivate(); }
 
@@ -160,84 +132,152 @@ SmallVector<int64_t> contiguousStrides(ArrayRef<int64_t> shape) {
   return strides;
 }
 
-std::optional<int32_t> binaryOpcode(Operation *op) {
-  if (isa<shlo::AddOp>(op)) {
-    return kAdd;
+bool isView(Operation *op) {
+  return isa<shlo::ReshapeOp, shlo::BroadcastInDimOp, shlo::TransposeOp,
+             shlo::SliceOp>(op);
+}
+
+Type u32Type(MLIRContext *ctx) {
+  return IntegerType::get(ctx, 32, IntegerType::Unsigned);
+}
+
+// A wide_int op whose inputs all read the identity view of the result's shape.
+Value elementwise(OpBuilder &builder, Location loc, Type resultType,
+                  ValueRange inputs, Opcode opcode, bool isSigned) {
+  auto shape = cast<RankedTensorType>(resultType).getShape();
+  SmallVector<int64_t> identity = contiguousStrides(shape);
+  SmallVector<int64_t> offsets;
+  SmallVector<int64_t> strides;
+  for (Value input : inputs) {
+    offsets.push_back(0);
+    if (cast<RankedTensorType>(input.getType()).getRank() == 0) {
+      strides.append(identity.size(), 0);
+    } else {
+      strides.append(identity.begin(), identity.end());
+    }
   }
-  if (isa<shlo::SubtractOp>(op)) {
-    return kSub;
+  return builder.create<ttir::WideIntOp>(loc, resultType, inputs,
+                                         static_cast<int32_t>(opcode), isSigned,
+                                         offsets, strides);
+}
+
+// A single opcode table for both the demand analysis and the two lowerings.
+std::optional<Opcode> elementwiseOpcode(Operation *op) {
+  if (op->getNumResults() != 1 || !kernelType(op->getResult(0).getType()) ||
+      !llvm::all_of(op->getOperandTypes(), kernelType)) {
+    return std::nullopt;
   }
-  if (isa<shlo::MulOp>(op)) {
-    return kMul;
+  if (isView(op) || isa<shlo::ConvertOp>(op)) {
+    return Opcode::Copy;
   }
-  if (isa<shlo::DivOp>(op)) {
-    return kDiv;
-  }
-  if (isa<shlo::RemOp>(op)) {
-    return kRem;
-  }
-  if (isa<shlo::AndOp>(op)) {
-    return kAnd;
-  }
-  if (isa<shlo::OrOp>(op)) {
-    return kOr;
-  }
-  if (isa<shlo::XorOp>(op)) {
-    return kXor;
-  }
-  if (isa<shlo::ShiftLeftOp>(op)) {
-    return kShl;
-  }
-  if (isa<shlo::ShiftRightArithmeticOp>(op)) {
-    return kSar;
-  }
-  if (isa<shlo::ShiftRightLogicalOp>(op)) {
-    return kShr;
-  }
-  if (isa<shlo::MinOp>(op)) {
-    return kMin;
-  }
-  if (isa<shlo::MaxOp>(op)) {
-    return kMax;
+  if (auto bitcast = dyn_cast<shlo::BitcastConvertOp>(op)) {
+    // Changing just the signedness preserves every bit.
+    Type in = bitcast.getOperand().getType();
+    Type out = bitcast.getType();
+    if ((isNarrowI64(in) && isU64(out)) || (isU64(in) && isNarrowI64(out))) {
+      return Opcode::Copy;
+    }
   }
   if (auto compare = dyn_cast<shlo::CompareOp>(op)) {
     switch (compare.getComparisonDirection()) {
     case shlo::ComparisonDirection::EQ:
-      return kEq;
+      return Opcode::Eq;
     case shlo::ComparisonDirection::NE:
-      return kNe;
+      return Opcode::Ne;
     case shlo::ComparisonDirection::LT:
-      return kLt;
+      return Opcode::Lt;
     case shlo::ComparisonDirection::LE:
-      return kLe;
+      return Opcode::Le;
     case shlo::ComparisonDirection::GT:
-      return kGt;
+      return Opcode::Gt;
     case shlo::ComparisonDirection::GE:
-      return kGe;
+      return Opcode::Ge;
     }
   }
-  return std::nullopt;
+  return llvm::TypeSwitch<Operation *, std::optional<Opcode>>(op)
+      .Case<shlo::NegOp>([](auto) { return Opcode::Neg; })
+      .Case<shlo::NotOp>([](auto) { return Opcode::BitwiseNot; })
+      .Case<shlo::AbsOp>([](auto) { return Opcode::Abs; })
+      .Case<shlo::SignOp>([](auto) { return Opcode::Sign; })
+      .Case<shlo::AddOp>([](auto) { return Opcode::Add; })
+      .Case<shlo::SubtractOp>([](auto) { return Opcode::Sub; })
+      .Case<shlo::MulOp>([](auto) { return Opcode::Mul; })
+      .Case<shlo::DivOp>([](auto) { return Opcode::Div; })
+      .Case<shlo::RemOp>([](auto) { return Opcode::Rem; })
+      .Case<shlo::AndOp>([](auto) { return Opcode::BitwiseAnd; })
+      .Case<shlo::OrOp>([](auto) { return Opcode::BitwiseOr; })
+      .Case<shlo::XorOp>([](auto) { return Opcode::BitwiseXor; })
+      .Case<shlo::ShiftLeftOp>([](auto) { return Opcode::ShiftLeft; })
+      .Case<shlo::ShiftRightArithmeticOp>(
+          [](auto) { return Opcode::ShiftRightArithmetic; })
+      .Case<shlo::ShiftRightLogicalOp>(
+          [](auto) { return Opcode::ShiftRightLogical; })
+      .Case<shlo::MinOp>([](auto) { return Opcode::Min; })
+      .Case<shlo::MaxOp>([](auto) { return Opcode::Max; })
+      .Case<shlo::SelectOp>([](auto) { return Opcode::Where; })
+      .Case<shlo::ClampOp>([](auto) { return Opcode::Clamp; })
+      .Default(std::optional<Opcode>{});
 }
 
-std::optional<int32_t> unaryOpcode(Operation *op) {
-  if (isa<shlo::NegOp>(op)) {
-    return kNeg;
+Value lowerElementwise(Operation *op, Type resultType, ValueRange inputs,
+                       Opcode opcode, bool isSigned) {
+  OpBuilder builder(op);
+  if (auto compare = dyn_cast<shlo::CompareOp>(op)) {
+    if (compare.getCompareType() == shlo::ComparisonType::UNSIGNED) {
+      isSigned = false;
+    } else if (compare.getCompareType() == shlo::ComparisonType::SIGNED) {
+      isSigned = true;
+    }
   }
-  if (isa<shlo::NotOp>(op)) {
-    return kBitwiseNot;
+  if (!isa<shlo::BroadcastInDimOp, shlo::TransposeOp, shlo::SliceOp>(op)) {
+    // Reshapes also read the input in contiguous order.
+    return elementwise(builder, op->getLoc(), resultType, inputs, opcode,
+                       isSigned);
   }
-  if (isa<shlo::AbsOp>(op)) {
-    return kAbs;
+  auto input = cast<RankedTensorType>(inputs.front().getType());
+  auto shape = cast<RankedTensorType>(resultType).getShape();
+  auto inStrides = contiguousStrides(input.getShape());
+  SmallVector<int64_t> strides(shape.size(), 0);
+  int64_t offset = 0;
+  if (auto broadcast = dyn_cast<shlo::BroadcastInDimOp>(op)) {
+    for (auto [inDim, outDim] :
+         llvm::enumerate(broadcast.getBroadcastDimensions())) {
+      if (input.getDimSize(inDim) == shape[outDim]) {
+        strides[outDim] = inStrides[inDim];
+      }
+    }
+  } else if (auto transpose = dyn_cast<shlo::TransposeOp>(op)) {
+    for (auto [outDim, inDim] : llvm::enumerate(transpose.getPermutation())) {
+      strides[outDim] = inStrides[inDim];
+    }
+  } else {
+    auto slice = cast<shlo::SliceOp>(op);
+    for (size_t k = 0; k < shape.size(); ++k) {
+      offset += slice.getStartIndices()[k] * inStrides[k];
+      strides[k] = slice.getStrides()[k] * inStrides[k];
+    }
   }
-  if (isa<shlo::SignOp>(op)) {
-    return kSign;
-  }
-  return std::nullopt;
+  return builder.create<ttir::WideIntOp>(op->getLoc(), resultType, inputs,
+                                         static_cast<int32_t>(opcode), isSigned,
+                                         ArrayRef<int64_t>{offset}, strides);
 }
 
-bool isView(Operation *op) {
-  return isa<shlo::ReshapeOp, shlo::BroadcastInDimOp, shlo::TransposeOp,
-             shlo::SliceOp>(op);
+// A splat would become a ttnn.full, which has no 64-bit kernel. Split the
+// constant into 32-bit words. mapValues keeps splats compact on the host.
+Value lowerConstant(shlo::ConstantOp op, Type resultType, bool isSigned) {
+  OpBuilder builder(op);
+  auto attr = cast<DenseIntElementsAttr>(op.getValue());
+  Type u32 = u32Type(op.getContext());
+  auto word = [&](Type type, unsigned offset) -> Value {
+    return builder.create<shlo::ConstantOp>(
+        op.getLoc(), attr.mapValues(type, [=](const APInt &v) {
+          return v.extractBits(32, offset);
+        }));
+  };
+  Value lo = word(u32, 0);
+  Value hi = word(isSigned ? builder.getI32Type() : u32, 32);
+  return elementwise(builder, op.getLoc(), resultType, {lo, hi},
+                     Opcode::JoinWords, isSigned);
 }
 
 // What the op needs of operand `index`'s bits, given what its results need.
@@ -247,8 +287,7 @@ Demand operandDemand(Operation *op, unsigned index, Demand resultDemand) {
     return resultDemand;
   }
   if (isa<shlo::ShiftLeftOp>(op)) {
-    return index == 0 ? resultDemand
-                      : (resultDemand == kNone ? kNone : kAll);
+    return index == 0 ? resultDemand : (resultDemand == kNone ? kNone : kAll);
   }
   if (isa<shlo::ReshapeOp, shlo::BroadcastInDimOp, shlo::TransposeOp,
           shlo::SliceOp, shlo::ReverseOp, shlo::ConcatenateOp, shlo::PadOp,
@@ -265,7 +304,8 @@ Demand operandDemand(Operation *op, unsigned index, Demand resultDemand) {
     auto resultType = cast<RankedTensorType>(convert.getType());
     if (auto intType = dyn_cast<IntegerType>(resultType.getElementType())) {
       if (intType.getWidth() == 64) {
-        return resultDemand;
+        // Demand tracks only signless values. A ui64 result is always wide.
+        return intType.isUnsigned() ? kAll : resultDemand;
       }
       if (intType.getWidth() > 1) {
         return kLow;
@@ -275,9 +315,6 @@ Demand operandDemand(Operation *op, unsigned index, Demand resultDemand) {
   }
   return kAll;
 }
-
-Value elementwise(OpBuilder &builder, Location loc, Type resultType,
-                  ValueRange inputs, int32_t opcode, bool isSigned);
 
 // Data movement that runs on the low and the high 32-bit words of 64-bit
 // values: how many leading operands are data (the rest are indices).
@@ -291,10 +328,64 @@ std::optional<unsigned> halvesDataOperands(Operation *op) {
   if (isa<shlo::DynamicSliceOp, shlo::GatherOp, shlo::ReverseOp>(op)) {
     return 1;
   }
-  if (isa<shlo::ConcatenateOp>(op)) {
+  if (isa<shlo::ConcatenateOp>(op) ||
+      (isU64(op->getResult(0).getType()) &&
+       isa<shlo::AllGatherOp, shlo::AllToAllOp, shlo::CollectivePermuteOp>(
+           op))) {
     return op->getNumOperands();
   }
   return std::nullopt;
+}
+
+// Run the same data movement on each word, with identical indices. The
+// high word of a narrow signed input comes from its sign extension.
+Value moveHalves(Operation *op, Type resultType, ValueRange inputs,
+                 unsigned dataOperands) {
+  OpBuilder builder(op);
+  Location loc = op->getLoc();
+  const bool isSigned = !isU64(resultType);
+  Type u32 = u32Type(op->getContext());
+  Type highType = isSigned ? builder.getI32Type() : u32;
+  SmallVector<Value> lo, hi;
+  for (auto [i, v] : llvm::enumerate(inputs)) {
+    if (i >= dataOperands && !isU64(v.getType())) {
+      lo.push_back(v);
+      hi.push_back(v);
+      continue;
+    }
+    Value low = elementwise(builder, loc, withElement(v.getType(), u32), {v},
+                            Opcode::Copy, isSigned);
+    lo.push_back(low);
+    hi.push_back(i < dataOperands
+                     ? elementwise(builder, loc,
+                                   withElement(v.getType(), highType), {v},
+                                   Opcode::HighWord, isSigned)
+                     : low);
+  }
+  auto onHalf = [&](ArrayRef<Value> operands, Type element) {
+    Operation *clone = builder.clone(*op);
+    clone->setOperands(operands);
+    clone->getResult(0).setType(withElement(resultType, element));
+    return clone->getResult(0);
+  };
+  Value loResult = onHalf(lo, u32);
+  Value hiResult = onHalf(hi, highType);
+  return elementwise(builder, loc, resultType, {loResult, hiResult},
+                     Opcode::JoinWords, isSigned);
+}
+
+// Walk straight-line StableHLO in definition order. A shard_map's operands
+// precede its body and its results are defined at sdy.return. Other regions
+// (sort comparators, reductions, loops) keep their parent op's narrow types.
+template <typename Fn>
+void walkInScope(func::FuncOp func, Fn visit) {
+  func.walk<WalkOrder::PreOrder>([&](Operation *op) {
+    if (op == func.getOperation()) {
+      return WalkResult::advance();
+    }
+    visit(op);
+    return isManualComputation(op) ? WalkResult::advance() : WalkResult::skip();
+  });
 }
 
 class WideIntegers {
@@ -302,92 +393,62 @@ public:
   explicit WideIntegers(func::FuncOp func) : func(func) {}
 
   void run() {
-    func.walk([&](Operation *op) {
-      if (op != func.getOperation() && inScope(op)) {
+    walkInScope(func, [&](Operation *op) {
+      if (llvm::any_of(op->getOperandTypes(), isNarrowI64) ||
+          llvm::any_of(op->getResultTypes(), isNarrowI64)) {
         ops.push_back(op);
       }
     });
     computeDemand();
-    computeFits();
     chooseWide();
-    if (wide.empty()) {
-      return;
+    if (!wideValues.empty()) {
+      rewrite();
     }
-    rewrite();
   }
 
 private:
-  // Ops directly in the function, or in a shard_map body. The bodies of
-  // reduce, sort, scatter, while and the like keep their types: their
-  // legalization reads the body's ops, and their block arguments and yields
-  // must keep matching the op's operands and results.
-  bool inScope(Operation *op) const {
-    for (Operation *parent = op->getParentOp();
-         parent && parent != func.getOperation();
-         parent = parent->getParentOp()) {
-      if (parent->getName().getStringRef() != "sdy.manual_computation") {
-        return false;
-      }
+  // Each operand crossing a shard_map boundary feeds the corresponding
+  // block argument on entry or the corresponding op result on return.
+  static Value forwardedTo(OpOperand &operand) {
+    Operation *op = operand.getOwner();
+    if (isManualComputation(op)) {
+      return manualBody(op).getArgument(operand.getOperandNumber());
     }
-    return true;
-  }
-
-  Demand demandOf(Value v) const {
-    auto it = demand.find(v);
-    return it == demand.end() ? kNone : it->second;
+    if (isManualReturn(op)) {
+      return op->getParentOp()->getResult(operand.getOperandNumber());
+    }
+    return {};
   }
 
   void computeDemand() {
-    bool changed = true;
-    while (changed) {
-      changed = false;
-      for (Operation *op : llvm::reverse(ops)) {
-        Demand resultDemand = kNone;
-        for (Value result : op->getResults()) {
-          resultDemand = std::max(resultDemand, demandOf(result));
+    for (Operation *op : llvm::reverse(ops)) {
+      const bool supported = capable(op);
+      const Demand resultDemand =
+          supported ? demand.lookup(op->getResult(0)) : kNone;
+      for (OpOperand &operand : op->getOpOperands()) {
+        Value v = operand.get();
+        if (!isNarrowI64(v.getType())) {
+          continue;
         }
-        for (OpOperand &operand : op->getOpOperands()) {
-          Value v = operand.get();
-          if (!isNarrowI64(v.getType())) {
-            continue;
-          }
-          Demand d;
-          if (isa<func::ReturnOp>(op)) {
-            d = kAll;
-          } else if (isManualComputation(op)) {
-            d = demandOf(
-                manualBody(op).getArgument(operand.getOperandNumber()));
-          } else if (isManualReturn(op)) {
-            d = demandOf(
-                op->getParentOp()->getResult(operand.getOperandNumber()));
-          } else {
-            d = operandDemand(op, operand.getOperandNumber(), resultDemand);
-            // An op wide_int can't compute gets the low 32 bits of a wide
-            // operand anyway (scatter and gather indices, sort keys, dots,
-            // custom calls): it needs no more of them.
-            if (!capable(op)) {
-              d = std::min(d, kLow);
-            }
-          }
-          Demand &current = demand[v];
-          if (d > current) {
-            current = d;
-            changed = true;
-          }
+        // Unsupported ops (scatter indices, sort keys, dots, custom calls)
+        // always take the low word.
+        Demand d = kLow;
+        if (isa<func::ReturnOp>(op)) {
+          d = kAll;
+        } else if (Value to = forwardedTo(operand)) {
+          d = demand.lookup(to);
+        } else if (supported) {
+          d = operandDemand(op, operand.getOperandNumber(), resultDemand);
         }
+        demand[v] = std::max(demand.lookup(v), d);
       }
     }
   }
 
-  bool fitsOf(Value v) const {
-    auto it = fits.find(v);
-    return it != fits.end() && it->second;
-  }
-
-  bool computeFitsOf(Operation *op) {
+  bool computeFitsOf(Operation *op) const {
     auto allFit = [&](ValueRange values) {
       for (Value v : values) {
-        if (isNarrowI64(v.getType()) && !fitsOf(v)) {
+        if (isNarrowI64(v.getType()) && !fits.contains(v)) {
           return false;
         }
       }
@@ -398,22 +459,17 @@ private:
       if (!attr) {
         return false;
       }
-      for (const APInt &value : attr.getValues<APInt>()) {
-        if (!fitsInt32(value)) {
-          return false;
-        }
-      }
-      return true;
+      return attr.isSplat() ? fitsInt32(attr.getSplatValue<APInt>())
+                            : llvm::all_of(attr.getValues<APInt>(), fitsInt32);
     }
     if (auto convert = dyn_cast<shlo::ConvertOp>(op)) {
-      auto inType =
-          cast<RankedTensorType>(convert.getOperand().getType()).getElementType();
+      auto inType = cast<RankedTensorType>(convert.getOperand().getType())
+                        .getElementType();
       if (auto intType = dyn_cast<IntegerType>(inType)) {
         if (intType.getWidth() == 64) {
-          return fitsOf(convert.getOperand());
+          return fits.contains(convert.getOperand());
         }
-        return intType.getWidth() == 1 || !intType.isUnsigned() ||
-               intType.getWidth() <= 16;
+        return !intType.isUnsigned() || intType.getWidth() <= 16;
       }
       return false;
     }
@@ -428,8 +484,8 @@ private:
       return allFit(op->getOperands().take_front(1));
     }
     if (isa<shlo::ConcatenateOp, shlo::PadOp, shlo::AndOp, shlo::OrOp,
-            shlo::XorOp, shlo::NotOp, shlo::MinOp, shlo::MaxOp,
-            shlo::ClampOp>(op)) {
+            shlo::XorOp, shlo::NotOp, shlo::MinOp, shlo::MaxOp, shlo::ClampOp>(
+            op)) {
       return allFit(op->getOperands());
     }
     if (isa<shlo::DynamicUpdateSliceOp>(op)) {
@@ -444,7 +500,7 @@ private:
     if (isa<shlo::RemOp>(op)) {
       Value dividend = op->getOperand(0);
       Value divisor = op->getOperand(1);
-      return fitsOf(dividend) || fitsOf(divisor);
+      return fits.contains(dividend) || fits.contains(divisor);
     }
     if (isa<shlo::SignOp>(op)) {
       return true;
@@ -452,130 +508,51 @@ private:
     return false;
   }
 
-  void computeFits() {
-    bool changed = true;
-    while (changed) {
-      changed = false;
-      for (Operation *op : ops) {
-        if (isManualComputation(op)) {
-          auto pass = [&](Value from, Value to) {
-            if (!isNarrowI64(to.getType())) {
-              return;
-            }
-            const bool f = fitsOf(from);
-            auto it = fits.find(to);
-            if (it == fits.end() || it->second != f) {
-              fits[to] = f;
-              changed = true;
-            }
-          };
-          Block &body = manualBody(op);
-          for (unsigned i = 0; i < op->getNumOperands(); ++i) {
-            pass(op->getOperand(i), body.getArgument(i));
-          }
-          for (unsigned j = 0; j < op->getNumResults(); ++j) {
-            pass(body.getTerminator()->getOperand(j), op->getResult(j));
-          }
-          continue;
-        }
-        bool any = false;
-        for (Value result : op->getResults()) {
-          any |= isNarrowI64(result.getType());
-        }
-        if (!any) {
-          continue;
-        }
-        const bool f = computeFitsOf(op);
-        for (Value result : op->getResults()) {
-          if (!isNarrowI64(result.getType())) {
-            continue;
-          }
-          auto it = fits.find(result);
-          if (it == fits.end() || it->second != f) {
-            fits[result] = f;
-            changed = true;
-          }
-        }
-      }
-    }
-  }
-
   // Whether wide_int computes `op` (its operand and result types allowing).
   bool capable(Operation *op) const {
-    for (Type type : op->getOperandTypes()) {
-      if (!kernelType(type)) {
-        return false;
-      }
-    }
-    for (Type type : op->getResultTypes()) {
-      if (!kernelType(type)) {
-        return false;
-      }
-    }
-    if (op->getNumResults() != 1) {
-      return false;
-    }
-    if (binaryOpcode(op) || unaryOpcode(op) || isView(op) ||
-        isa<shlo::SelectOp, shlo::ClampOp, shlo::ConvertOp>(op) ||
-        halvesDataOperands(op)) {
-      return true;
-    }
-    return false;
+    return elementwiseOpcode(op) ||
+           (halvesDataOperands(op) && kernelType(op->getResult(0).getType()) &&
+            llvm::all_of(op->getOperandTypes(), kernelType));
   }
 
-  bool producesWide(Value v) const {
-    if (!isNarrowI64(v.getType()) || demandOf(v) != kAll || fitsOf(v)) {
-      return false;
-    }
-    if (auto arg = dyn_cast<BlockArgument>(v)) {
-      Operation *owner = arg.getOwner()->getParentOp();
-      if (isManualComputation(owner) && inScope(owner)) {
-        return producesWide(owner->getOperand(arg.getArgNumber()));
-      }
-      return owner == func.getOperation() && isEntry(func);
-    }
-    Operation *def = v.getDefiningOp();
-    if (isManualComputation(def)) {
-      return producesWide(manualBody(def).getTerminator()->getOperand(
-          cast<OpResult>(v).getResultNumber()));
-    }
-    if (auto constant = dyn_cast<shlo::ConstantOp>(def)) {
-      return isa<DenseIntElementsAttr>(constant.getValue());
-    }
-    return capable(def);
-  }
-
+  // With demand known, a single forward pass suffices for both the range
+  // analysis and the choice of wide values. A shard_map only forwards a
+  // wide value if its receiving side also needs all the bits.
   void chooseWide() {
-    for (BlockArgument arg : func.getArguments()) {
-      if (producesWide(arg)) {
-        wideValues.insert(arg);
-      }
-    }
-    for (Operation *op : ops) {
-      if (isManualComputation(op)) {
-        for (BlockArgument arg : manualBody(op).getArguments()) {
-          if (producesWide(arg)) {
-            wideValues.insert(arg);
-            carriers.push_back(arg);
-          }
-        }
-        for (Value result : op->getResults()) {
-          if (producesWide(result)) {
-            carriers.push_back(result);
-          }
+    if (isEntry(func)) {
+      for (BlockArgument arg : func.getArguments()) {
+        if (demand.lookup(arg) == kAll) {
+          wideValues.insert(arg);
+          carriers.push_back(arg);
         }
       }
     }
     for (Operation *op : ops) {
-      for (Value result : op->getResults()) {
-        if (producesWide(result)) {
+      if (isManualComputation(op) || isManualReturn(op)) {
+        for (OpOperand &operand : op->getOpOperands()) {
+          Value to = forwardedTo(operand);
+          if (fits.contains(operand.get())) {
+            fits.insert(to);
+          } else if (wideValues.contains(operand.get()) &&
+                     demand.lookup(to) == kAll) {
+            wideValues.insert(to);
+            carriers.push_back(to);
+          }
+        }
+        continue;
+      }
+      if (op->getNumResults() != 1) {
+        continue;
+      }
+      Value result = op->getResult(0);
+      if (isNarrowI64(result.getType()) && computeFitsOf(op)) {
+        fits.insert(result);
+      }
+      const bool needsWide =
+          demand.lookup(result) == kAll && !fits.contains(result);
+      if (auto constant = dyn_cast<shlo::ConstantOp>(op)) {
+        if (needsWide && isa<DenseIntElementsAttr>(constant.getValue())) {
           wideValues.insert(result);
-        }
-      }
-    }
-    for (Operation *op : ops) {
-      if (isa<shlo::ConstantOp>(op)) {
-        if (wideValues.contains(op->getResult(0))) {
           wide.insert(op);
         }
         continue;
@@ -583,14 +560,15 @@ private:
       if (!capable(op)) {
         continue;
       }
-      bool touches = false;
-      for (Value v : op->getOperands()) {
-        touches |= wideValues.contains(v);
-      }
-      for (Value v : op->getResults()) {
-        touches |= wideValues.contains(v);
-      }
-      if (touches) {
+      if (needsWide) {
+        wideValues.insert(result);
+        wide.insert(op);
+      } else if (!halvesDataOperands(op) &&
+                 llvm::any_of(op->getOperands(), [&](Value v) {
+                   return wideValues.contains(v);
+                 })) {
+        // E.g. a comparison or remainder can read all 64 bits but produce
+        // a narrow result. Narrow data movement just takes the low words.
         wide.insert(op);
       }
     }
@@ -604,187 +582,36 @@ private:
     }
     OpBuilder builder(func.getContext());
     builder.setInsertionPointAfterValue(wideValue);
-    auto shape = cast<RankedTensorType>(narrowType).getShape();
-    SmallVector<int64_t> offsets = {0};
-    SmallVector<int64_t> strides = contiguousStrides(shape);
-    Value result = builder.create<ttir::WideIntOp>(
-        wideValue.getLoc(), narrowType, ValueRange{wideValue}, kCopy,
-        /*is_signed=*/true, offsets, strides);
+    Value result = elementwise(builder, wideValue.getLoc(), narrowType,
+                               {wideValue}, Opcode::Copy, /*isSigned=*/true);
     narrowed[v] = result;
     return result;
   }
 
-  // The view strides (per output dim) and offset of operand `index` of `op`.
-  void view(Operation *op, unsigned index, int64_t &offset,
-            SmallVector<int64_t> &strides) {
-    auto resultType = cast<RankedTensorType>(op->getResult(0).getType());
-    auto operandType =
-        cast<RankedTensorType>(op->getOperand(index).getType());
-    ArrayRef<int64_t> outShape = resultType.getShape();
-    SmallVector<int64_t> inStrides = contiguousStrides(operandType.getShape());
-    offset = 0;
-    strides.assign(outShape.size(), 0);
-    if (operandType.getRank() == 0) {
-      return;  // a scalar operand (select's predicate) broadcasts
-    }
-    if (isa<shlo::ReshapeOp>(op)) {
-      strides = contiguousStrides(outShape);
-    } else if (auto broadcast = dyn_cast<shlo::BroadcastInDimOp>(op)) {
-      for (auto [inDim, outDim] :
-           llvm::enumerate(broadcast.getBroadcastDimensions())) {
-        if (operandType.getDimSize(inDim) == outShape[outDim]) {
-          strides[outDim] = inStrides[inDim];
-        }
-      }
-    } else if (auto transpose = dyn_cast<shlo::TransposeOp>(op)) {
-      for (auto [outDim, inDim] : llvm::enumerate(transpose.getPermutation())) {
-        strides[outDim] = inStrides[inDim];
-      }
-    } else if (auto slice = dyn_cast<shlo::SliceOp>(op)) {
-      for (size_t k = 0; k < outShape.size(); ++k) {
-        offset += slice.getStartIndices()[k] * inStrides[k];
-        strides[k] = slice.getStrides()[k] * inStrides[k];
-      }
-    } else {
-      strides = contiguousStrides(outShape);
-    }
-  }
-
-  // Data movement on wide values: the op runs on the low words (ui32) and on
-  // the high words (i32), which wide_int joins again; index operands and a
-  // narrow result take the low 32 bits.
-  void rewriteHalves(Operation *op, unsigned dataOperands) {
-    OpBuilder builder(op);
-    Location loc = op->getLoc();
-    MLIRContext *ctx = op->getContext();
-    Value oldResult = op->getResult(0);
-    auto lowOf = [&](Value v) {
-      auto it = wideOf.find(v);
-      return it == wideOf.end() ? v : narrowOf(v, it->second, v.getType());
-    };
-    if (!wideValues.contains(oldResult)) {
-      Operation *clone = builder.clone(*op);
-      for (OpOperand &operand : clone->getOpOperands()) {
-        operand.set(lowOf(operand.get()));
-      }
-      oldResult.replaceAllUsesWith(clone->getResult(0));
-      return;
-    }
-    auto u32 = IntegerType::get(ctx, 32, IntegerType::Unsigned);
-    auto i32 = IntegerType::get(ctx, 32);
-    Value thirtyTwo = builder.create<shlo::ConstantOp>(
-        loc, DenseElementsAttr::get(RankedTensorType::get({}, i32),
-                                    APInt(32, 32)));
-    SmallVector<Value> lo, hi;
-    for (unsigned i = 0; i < op->getNumOperands(); ++i) {
-      Value v = op->getOperand(i);
-      if (i >= dataOperands || !isNarrowI64(v.getType())) {
-        Value low = isNarrowI64(v.getType()) ? lowOf(v) : v;
-        lo.push_back(low);
-        hi.push_back(low);
-        continue;
-      }
-      auto it = wideOf.find(v);
-      Value full = it == wideOf.end() ? v : it->second;
-      lo.push_back(elementwise(builder, loc, withElementType(v, u32), {full},
-                               kCopy, /*isSigned=*/true));
-      hi.push_back(elementwise(builder, loc, withElementType(v, i32),
-                               {full, thirtyTwo}, kSar, /*isSigned=*/true));
-    }
-    auto onHalf = [&](ArrayRef<Value> operands, Type element) {
-      Operation *clone = builder.clone(*op);
-      clone->setOperands(operands);
-      clone->getResult(0).setType(withElementType(oldResult, element));
-      return clone->getResult(0);
-    };
-    Value loResult = onHalf(lo, u32);
-    Value hiResult = onHalf(hi, i32);
-    Type wideType = toWide(oldResult.getType());
-    Value high = elementwise(builder, loc, wideType, {hiResult, thirtyTwo},
-                             kShl, /*isSigned=*/true);
-    wideOf[oldResult] = elementwise(builder, loc, wideType, {high, loResult},
-                                    kOr, /*isSigned=*/true);
-  }
-
-  static RankedTensorType withElementType(Value v, Type element) {
-    auto tensor = cast<RankedTensorType>(v.getType());
-    return RankedTensorType::get(tensor.getShape(), element,
-                                 tensor.getEncoding());
-  }
-
   void rewriteOp(Operation *op) {
-    if (auto data = halvesDataOperands(op)) {
-      rewriteHalves(op, *data);
-      return;
-    }
-    OpBuilder builder(op);
-    Location loc = op->getLoc();
     Value oldResult = op->getResult(0);
     const bool resultWide = wideValues.contains(oldResult);
     Type resultType =
         resultWide ? Type(toWide(oldResult.getType())) : oldResult.getType();
     Value newResult;
     if (auto constant = dyn_cast<shlo::ConstantOp>(op)) {
-      // (hi << 32) | lo from 32-bit constants: a splat 64-bit constant would
-      // become a ttnn.full, which has no 64-bit kernel.
-      auto attr = cast<DenseIntElementsAttr>(constant.getValue());
-      auto type = cast<RankedTensorType>(oldResult.getType());
-      SmallVector<APInt> hi, lo;
-      for (const APInt &value : attr.getValues<APInt>()) {
-        hi.push_back(value.extractBits(32, 32));
-        lo.push_back(value.extractBits(32, 0));
-      }
-      auto hiType = RankedTensorType::get(type.getShape(), builder.getI32Type());
-      auto loType = RankedTensorType::get(
-          type.getShape(),
-          IntegerType::get(op->getContext(), 32, IntegerType::Unsigned));
-      Value hiValue = builder.create<shlo::ConstantOp>(
-          loc, DenseElementsAttr::get(hiType, hi));
-      Value loValue = builder.create<shlo::ConstantOp>(
-          loc, DenseElementsAttr::get(loType, lo));
-      Value shift = builder.create<shlo::ConstantOp>(
-          loc, DenseElementsAttr::get(hiType, APInt(32, 32)));
-      SmallVector<int64_t> identity = contiguousStrides(type.getShape());
-      SmallVector<int64_t> twoStrides(identity);
-      twoStrides.append(identity.begin(), identity.end());
-      SmallVector<int64_t> zeros = {0, 0};
-      Value high = builder.create<ttir::WideIntOp>(
-          loc, resultType, ValueRange{hiValue, shift}, kShl,
-          /*is_signed=*/true, zeros, twoStrides);
-      newResult = builder.create<ttir::WideIntOp>(
-          loc, resultType, ValueRange{high, loValue}, kOr,
-          /*is_signed=*/true, zeros, twoStrides);
+      newResult = lowerConstant(constant, resultType, /*isSigned=*/true);
     } else {
-      int32_t opcode = kCopy;
-      bool isSigned = true;
-      if (auto code = binaryOpcode(op)) {
-        opcode = *code;
-        if (auto compare = dyn_cast<shlo::CompareOp>(op)) {
-          isSigned = compare.getCompareType() !=
-                     shlo::ComparisonType::UNSIGNED;
-        }
-      } else if (auto code = unaryOpcode(op)) {
-        opcode = *code;
-      } else if (isa<shlo::SelectOp>(op)) {
-        opcode = kWhere;
-      } else if (isa<shlo::ClampOp>(op)) {
-        opcode = kClamp;
-      }
+      auto data = halvesDataOperands(op);
       SmallVector<Value> inputs;
-      SmallVector<int64_t> offsets;
-      SmallVector<int64_t> strides;
-      for (unsigned i = 0; i < op->getNumOperands(); ++i) {
-        Value operand = op->getOperand(i);
-        auto it = wideOf.find(operand);
-        inputs.push_back(it != wideOf.end() ? it->second : operand);
-        int64_t offset = 0;
-        SmallVector<int64_t> s;
-        view(op, i, offset, s);
-        offsets.push_back(offset);
-        strides.append(s.begin(), s.end());
+      for (auto [i, v] : llvm::enumerate(op->getOperands())) {
+        auto it = wideOf.find(v);
+        if (it == wideOf.end()) {
+          inputs.push_back(v);
+        } else if (data && i >= *data) {
+          inputs.push_back(narrowOf(v, it->second, v.getType()));
+        } else {
+          inputs.push_back(it->second);
+        }
       }
-      newResult = builder.create<ttir::WideIntOp>(
-          loc, resultType, inputs, opcode, isSigned, offsets, strides);
+      newResult = data ? moveHalves(op, resultType, inputs, *data)
+                       : lowerElementwise(op, resultType, inputs,
+                                          *elementwiseOpcode(op), true);
     }
     if (resultWide) {
       wideOf[oldResult] = newResult;
@@ -793,65 +620,20 @@ private:
     }
   }
 
-  // Whether `use` takes a wide value as it is: the entry function's return,
-  // and shard_map operands and results that are wide on the other side.
-  bool takesWide(OpOperand &use) const {
+  bool takesWide(OpOperand &use) {
     Operation *user = use.getOwner();
-    if (isa<func::ReturnOp>(user) &&
-        user->getParentOp() == func.getOperation() && isEntry(func)) {
-      return true;
+    if (isa<func::ReturnOp>(user)) {
+      return user->getParentOp() == func.getOperation() && isEntry(func);
     }
-    if (isManualComputation(user)) {
-      return wideValues.contains(
-          manualBody(user).getArgument(use.getOperandNumber()));
+    if (Value to = forwardedTo(use)) {
+      return wideValues.contains(to);
     }
-    if (isManualReturn(user)) {
-      return wideValues.contains(
-          user->getParentOp()->getResult(use.getOperandNumber()));
-    }
-    return false;
-  }
-
-  // Retypes `v` (an entry or shard_map argument, or a shard_map result) to
-  // si64; its narrow consumers get the low 32 bits.
-  void retype(Value v) {
-    Type narrowType = v.getType();
-    v.setType(toWide(narrowType));
-    SmallVector<OpOperand *> narrowUses;
-    for (OpOperand &use : v.getUses()) {
-      if (isa<ttir::WideIntOp, ttir::ConstantOp>(use.getOwner()) ||
-          takesWide(use)) {
-        continue;
-      }
-      narrowUses.push_back(&use);
-    }
-    if (narrowUses.empty()) {
-      return;
-    }
-    OpBuilder builder(func.getContext());
-    if (auto arg = dyn_cast<BlockArgument>(v)) {
-      builder.setInsertionPointToStart(arg.getOwner());
-    } else {
-      builder.setInsertionPointAfterValue(v);
-    }
-    auto shape = cast<RankedTensorType>(narrowType).getShape();
-    SmallVector<int64_t> offsets = {0};
-    Value narrow = builder.create<ttir::WideIntOp>(
-        v.getLoc(), narrowType, ValueRange{v}, kCopy,
-        /*is_signed=*/true, offsets, contiguousStrides(shape));
-    for (OpOperand *use : narrowUses) {
-      use->set(narrow);
-    }
+    return isa<ttir::WideIntOp, ttir::ConstantOp>(user);
   }
 
   void rewrite() {
     // Entry arguments that need 64 bits become si64, and so do the shard_map
     // arguments and results that carry wide values.
-    for (BlockArgument arg : func.getArguments()) {
-      if (wideValues.contains(arg)) {
-        wideOf[arg] = arg;
-      }
-    }
     for (Value carrier : carriers) {
       wideOf[carrier] = carrier;
     }
@@ -860,41 +642,24 @@ private:
         rewriteOp(op);
       }
     }
-    // Uses of wide values: wide ops were rebuilt on the si64 values; the entry
-    // function's return takes them as they are; every other consumer gets the
-    // low 32 bits.
+    // Retype carriers in place. Rebuilt ops and wide returns keep all the
+    // bits. Each other consumer shares a single low-word copy per value.
     for (auto &[oldValue, wideValue] : wideOf) {
       Type narrowType = oldValue.getType();
+      if (oldValue == wideValue) {
+        oldValue.setType(toWide(narrowType));
+      }
       for (OpOperand &use : llvm::make_early_inc_range(oldValue.getUses())) {
-        Operation *user = use.getOwner();
-        if (wide.contains(user)) {
-          continue;
+        if (!wide.contains(use.getOwner())) {
+          use.set(takesWide(use) ? wideValue
+                                 : narrowOf(oldValue, wideValue, narrowType));
         }
-        if (takesWide(use)) {
-          use.set(wideValue);
-          continue;
-        }
-        if (wideValue == oldValue) {
-          continue;  // an argument or carrier: retyped below, narrowed then
-        }
-        use.set(narrowOf(oldValue, wideValue, narrowType));
       }
     }
     for (Operation *op : llvm::reverse(ops)) {
       if (wide.contains(op)) {
-        op->dropAllUses();
         op->erase();
       }
-    }
-    // Retype the arguments and carriers, then give their narrow consumers the
-    // low 32 bits.
-    for (BlockArgument arg : func.getArguments()) {
-      if (wideValues.contains(arg)) {
-        retype(arg);
-      }
-    }
-    for (Value carrier : carriers) {
-      retype(carrier);
     }
     // The entry function's signature follows its arguments and results.
     SmallVector<Type> argTypes(func.getBody().front().getArgumentTypes());
@@ -909,11 +674,11 @@ private:
         FunctionType::get(func.getContext(), argTypes, resultTypes));
   }
 
-  mutable func::FuncOp func;
+  func::FuncOp func;
   SmallVector<Operation *> ops;
   llvm::DenseMap<Value, Demand> demand;
-  llvm::DenseMap<Value, bool> fits;
-  // shard_map arguments and results that carry wide values (retyped in place).
+  llvm::DenseSet<Value> fits;
+  // Entry arguments, shard_map arguments and results retyped in place.
   SmallVector<Value> carriers;
   llvm::DenseSet<Value> wideValues;
   llvm::DenseSet<Operation *> wide;
@@ -925,142 +690,59 @@ private:
 // uint64: ttnn UINT64 natively (pcmoritz/libtt#414).
 //===----------------------------------------------------------------------===//
 
-bool isU64(Type type) {
-  auto tensor = dyn_cast<RankedTensorType>(type);
-  if (!tensor) {
-    return false;
-  }
-  auto intType = dyn_cast<IntegerType>(tensor.getElementType());
-  return intType && intType.getWidth() == 64 && intType.isUnsigned();
-}
-
-RankedTensorType withElement(Type type, Type element) {
-  auto tensor = cast<RankedTensorType>(type);
-  return RankedTensorType::get(tensor.getShape(), element, tensor.getEncoding());
-}
-
-Type u32Type(MLIRContext *ctx) {
-  return IntegerType::get(ctx, 32, IntegerType::Unsigned);
-}
-
-// A wide_int op whose inputs all read the identity view of the result's shape.
-Value elementwise(OpBuilder &builder, Location loc, Type resultType,
-                  ValueRange inputs, int32_t opcode, bool isSigned) {
-  auto shape = cast<RankedTensorType>(resultType).getShape();
-  SmallVector<int64_t> identity = contiguousStrides(shape);
-  SmallVector<int64_t> offsets;
-  SmallVector<int64_t> strides;
-  for (Value input : inputs) {
-    offsets.push_back(0);
-    if (cast<RankedTensorType>(input.getType()).getRank() == 0) {
-      strides.append(identity.size(), 0);
-    } else {
-      strides.append(identity.begin(), identity.end());
-    }
-  }
-  return builder.create<ttir::WideIntOp>(loc, resultType, inputs, opcode,
-                                         isSigned, offsets, strides);
-}
-
 class UInt64Lowering {
 public:
   explicit UInt64Lowering(func::FuncOp func) : func(func) {}
 
   void run() {
-    // Ops in the function or a shard_map body: region bodies (sort
-    // comparators, reductions) follow their op's types.
     SmallVector<Operation *> ops;
-    func.walk([&](Operation *op) {
-      if (!op->getDialect() ||
-          op->getDialect()->getNamespace() !=
-              shlo::StablehloDialect::getDialectNamespace()) {
-        return;
+    walkInScope(func, [&](Operation *op) {
+      if (isa_and_nonnull<shlo::StablehloDialect>(op->getDialect()) &&
+          (llvm::any_of(op->getOperandTypes(), isU64) ||
+           llvm::any_of(op->getResultTypes(), isU64) ||
+           isa<shlo::RngBitGeneratorOp>(op))) {
+        ops.push_back(op);
       }
-      for (Operation *parent = op->getParentOp();
-           parent && parent != func.getOperation();
-           parent = parent->getParentOp()) {
-        if (!isManualComputation(parent)) {
-          return;
-        }
-      }
-      ops.push_back(op);
     });
     for (Operation *op : ops) {
-      bool touches = false;
-      for (Type type : op->getOperandTypes()) {
-        touches |= isU64(type);
-      }
-      for (Type type : op->getResultTypes()) {
-        touches |= isU64(type);
-      }
       if (auto rng = dyn_cast<shlo::RngBitGeneratorOp>(op)) {
         lowerRng(rng);
         continue;
       }
-      if (!touches) {
-        continue;
-      }
       if (auto constant = dyn_cast<shlo::ConstantOp>(op)) {
-        lowerConstant(constant);
+        if (isa<DenseIntElementsAttr>(constant.getValue())) {
+          Value result = lowerConstant(constant, constant.getType(),
+                                       /*isSigned=*/false);
+          constant.getResult().replaceAllUsesWith(result);
+          constant.erase();
+        }
       } else if (auto dus = dyn_cast<shlo::DynamicUpdateSliceOp>(op);
                  dus && lowerDynamicUpdateSlice(dus)) {
       } else if (auto bitcast = dyn_cast<shlo::BitcastConvertOp>(op);
                  bitcast && lowerBitcast(bitcast)) {
-      } else if (capableUnsigned(op)) {
-        lowerElementwise(op);
+      } else if (auto opcode = elementwiseOpcode(op)) {
+        Value result = lowerElementwise(op, op->getResult(0).getType(),
+                                        op->getOperands(), *opcode,
+                                        /*isSigned=*/false);
+        op->getResult(0).replaceAllUsesWith(result);
+        op->erase();
       } else if (auto composite = dyn_cast<shlo::CompositeOp>(op)) {
         lowerComposite(composite);
-      } else if (!lowerHalves(op)) {
+      } else if (auto data = halvesDataOperands(op);
+                 data && isU64(op->getResult(0).getType()) &&
+                 llvm::all_of(op->getOperands().take_front(*data),
+                              [](Value v) { return isU64(v.getType()); })) {
+        Value result = moveHalves(op, op->getResult(0).getType(),
+                                  op->getOperands(), *data);
+        op->getResult(0).replaceAllUsesWith(result);
+        op->erase();
+      } else {
         lowerLowWord(op);
       }
     }
   }
 
 private:
-  bool capableUnsigned(Operation *op) {
-    if (op->getNumResults() != 1) {
-      return false;
-    }
-    for (Type type : op->getOperandTypes()) {
-      if (!kernelType(type)) {
-        return false;
-      }
-    }
-    if (!kernelType(op->getResult(0).getType())) {
-      return false;
-    }
-    return binaryOpcode(op) || unaryOpcode(op) || isView(op) ||
-           isa<shlo::SelectOp, shlo::ClampOp, shlo::ConvertOp>(op);
-  }
-
-  void lowerConstant(shlo::ConstantOp op) {
-    auto attr = dyn_cast<DenseIntElementsAttr>(op.getValue());
-    if (!attr) {
-      return;
-    }
-    OpBuilder builder(op);
-    Location loc = op.getLoc();
-    auto type = cast<RankedTensorType>(op.getType());
-    SmallVector<APInt> hi, lo;
-    for (const APInt &value : attr.getValues<APInt>()) {
-      hi.push_back(value.extractBits(32, 32));
-      lo.push_back(value.extractBits(32, 0));
-    }
-    auto halfType = withElement(type, u32Type(op.getContext()));
-    Value hiValue = builder.create<shlo::ConstantOp>(
-        loc, DenseElementsAttr::get(halfType, hi));
-    Value loValue = builder.create<shlo::ConstantOp>(
-        loc, DenseElementsAttr::get(halfType, lo));
-    Value shift = builder.create<shlo::ConstantOp>(
-        loc, DenseElementsAttr::get(halfType, APInt(32, 32)));
-    Value high = elementwise(builder, loc, type, {hiValue, shift}, kShl,
-                             /*isSigned=*/false);
-    Value wide = elementwise(builder, loc, type, {high, loValue}, kOr,
-                             /*isSigned=*/false);
-    op.getResult().replaceAllUsesWith(wide);
-    op.erase();
-  }
-
   void lowerRng(shlo::RngBitGeneratorOp op) {
     auto stateType = cast<RankedTensorType>(op.getInitialState().getType());
     auto outType = cast<RankedTensorType>(op.getOutput().getType());
@@ -1110,7 +792,7 @@ private:
             loc, RankedTensorType::get({}, u32Type(op.getContext())), bits);
       }
       if (elementType.getWidth() == 64) {
-        bits = elementwise(builder, loc, outType, {bits}, kCopy,
+        bits = elementwise(builder, loc, outType, {bits}, Opcode::Copy,
                            /*isSigned=*/false);
       } else if (elementType.getWidth() < 32) {
         bits = builder.create<shlo::ConvertOp>(loc, outType, bits);
@@ -1138,9 +820,8 @@ private:
       // Clamped like stablehlo.dynamic_update_slice.
       int64_t start = (*attr.getValues<APInt>().begin()).getSExtValue();
       const int64_t dim = starts.size();
-      start = std::clamp<int64_t>(start, 0,
-                                  type.getDimSize(dim) -
-                                      updateType.getDimSize(dim));
+      start = std::clamp<int64_t>(
+          start, 0, type.getDimSize(dim) - updateType.getDimSize(dim));
       starts.push_back(start);
     }
     OpBuilder builder(op);
@@ -1155,8 +836,8 @@ private:
       bool inside = true;
       for (size_t k = 0; k < shape.size(); ++k) {
         const int64_t coord = i / outStrides[k] % shape[k];
-        inside &= coord >= starts[k] &&
-                  coord < starts[k] + updateType.getDimSize(k);
+        inside &=
+            coord >= starts[k] && coord < starts[k] + updateType.getDimSize(k);
       }
       mask[i] = inside;
     }
@@ -1173,7 +854,8 @@ private:
     strides.append(outStrides.begin(), outStrides.end());
     Value result = builder.create<ttir::WideIntOp>(
         loc, type, ValueRange{maskValue, op.getUpdate(), op.getOperand()},
-        kWhere, /*is_signed=*/false, offsets, strides);
+        static_cast<int32_t>(Opcode::Where), /*is_signed=*/false, offsets,
+        strides);
     op.getResult().replaceAllUsesWith(result);
     op.erase();
     return true;
@@ -1183,26 +865,22 @@ private:
   bool lowerBitcast(shlo::BitcastConvertOp op) {
     auto inType = cast<RankedTensorType>(op.getOperand().getType());
     auto outType = cast<RankedTensorType>(op.getType());
-    auto isU32 = [](RankedTensorType t) {
-      auto i = dyn_cast<IntegerType>(t.getElementType());
-      return i && i.getWidth() == 32;
-    };
+
     OpBuilder builder(op);
     Location loc = op.getLoc();
-    if (isU64(inType) && isU32(outType) &&
+    if (isU64(inType) && outType.getElementType().isInteger(32) &&
         outType.getRank() == inType.getRank() + 1 &&
         outType.getShape().back() == 2) {
       auto halfType = withElement(inType, outType.getElementType());
-      Value lo = elementwise(builder, loc, halfType, {op.getOperand()}, kCopy,
-                             /*isSigned=*/false);
-      Value thirtyTwo = builder.create<shlo::ConstantOp>(
-          loc, DenseElementsAttr::get(withElement(inType, u32Type(op.getContext())),
-                                      APInt(32, 32)));
-      Value hi = elementwise(builder, loc, halfType, {op.getOperand(), thirtyTwo},
-                             kShr, /*isSigned=*/false);
+      Value lo =
+          elementwise(builder, loc, halfType, {op.getOperand()}, Opcode::Copy,
+                      /*isSigned=*/false);
+      Value hi = elementwise(builder, loc, halfType, {op.getOperand()},
+                             Opcode::HighWord, /*isSigned=*/false);
       SmallVector<int64_t> columnShape(inType.getShape());
       columnShape.push_back(1);
-      auto columnType = RankedTensorType::get(columnShape, outType.getElementType());
+      auto columnType =
+          RankedTensorType::get(columnShape, outType.getElementType());
       Value loColumn = builder.create<shlo::ReshapeOp>(loc, columnType, lo);
       Value hiColumn = builder.create<shlo::ReshapeOp>(loc, columnType, hi);
       Value result = builder.create<shlo::ConcatenateOp>(
@@ -1215,16 +893,15 @@ private:
     // for shape.
     if (inType.getShape() == outType.getShape() &&
         (isU64(inType) || isU64(outType))) {
-      Type other = isU64(inType) ? outType.getElementType()
-                                 : inType.getElementType();
-      auto otherInt = dyn_cast<IntegerType>(other);
-      int32_t opcode;
+      Type other =
+          isU64(inType) ? outType.getElementType() : inType.getElementType();
+      Opcode opcode;
       bool isSigned = false;
       if (other.isF64()) {
-        opcode = isU64(inType) ? kBitcastToFloat64 : kFloat64Bits;
-      } else if (otherInt && otherInt.getWidth() == 64) {
-        opcode = kCopy;
-        isSigned = !isU64(inType);  // int64 holds 32 bits on device
+        opcode = isU64(inType) ? Opcode::BitcastToFloat64 : Opcode::Float64Bits;
+      } else if (other.isInteger(64)) {
+        opcode = Opcode::Copy;
+        isSigned = !isU64(inType);
       } else {
         return false;
       }
@@ -1234,29 +911,19 @@ private:
       op.erase();
       return true;
     }
-    if (isU32(inType) && isU64(outType) &&
+    if (inType.getElementType().isInteger(32) && isU64(outType) &&
         inType.getRank() == outType.getRank() + 1 &&
         inType.getShape().back() == 2) {
-      SmallVector<int64_t> pairStrides = contiguousStrides(outType.getShape());
-      for (int64_t &stride : pairStrides) {
+      auto strides = contiguousStrides(outType.getShape());
+      for (int64_t &stride : strides) {
         stride *= 2;
       }
-      SmallVector<int64_t> twoViews(pairStrides);
-      twoViews.append(pairStrides.begin(), pairStrides.end());
-      SmallVector<int64_t> identity = contiguousStrides(outType.getShape());
-      Value thirtyTwo = builder.create<shlo::ConstantOp>(
-          loc, DenseElementsAttr::get(withElement(outType, u32Type(op.getContext())),
-                                      APInt(32, 32)));
-      SmallVector<int64_t> shlStrides(pairStrides);
-      shlStrides.append(identity.begin(), identity.end());
-      Value high = builder.create<ttir::WideIntOp>(
-          loc, outType, ValueRange{op.getOperand(), thirtyTwo}, kShl,
-          /*is_signed=*/false, SmallVector<int64_t>{1, 0}, shlStrides);
-      SmallVector<int64_t> orStrides(identity);
-      orStrides.append(pairStrides.begin(), pairStrides.end());
+      SmallVector<int64_t> views(strides);
+      views.append(strides);
       Value result = builder.create<ttir::WideIntOp>(
-          loc, outType, ValueRange{high, op.getOperand()}, kOr,
-          /*is_signed=*/false, SmallVector<int64_t>{0, 0}, orStrides);
+          loc, outType, ValueRange{op.getOperand(), op.getOperand()},
+          static_cast<int32_t>(Opcode::JoinWords), /*is_signed=*/false,
+          ArrayRef<int64_t>{0, 1}, views);
       op.getResult().replaceAllUsesWith(result);
       op.erase();
       return true;
@@ -1264,132 +931,16 @@ private:
     return false;
   }
 
-  // An element-wise op or view: wide_int, unsigned.
-  void lowerElementwise(Operation *op) {
-    OpBuilder builder(op);
-    int32_t opcode = kCopy;
-    if (auto code = binaryOpcode(op)) {
-      opcode = *code;
-    } else if (auto code = unaryOpcode(op)) {
-      opcode = *code;
-    } else if (isa<shlo::SelectOp>(op)) {
-      opcode = kWhere;
-    } else if (isa<shlo::ClampOp>(op)) {
-      opcode = kClamp;
-    }
-    bool isSigned = false;
-    if (auto compare = dyn_cast<shlo::CompareOp>(op)) {
-      isSigned = compare.getCompareType() == shlo::ComparisonType::SIGNED;
-    }
-    auto resultType = cast<RankedTensorType>(op->getResult(0).getType());
-    ArrayRef<int64_t> outShape = resultType.getShape();
-    SmallVector<int64_t> offsets;
-    SmallVector<int64_t> strides;
-    for (unsigned i = 0; i < op->getNumOperands(); ++i) {
-      auto operandType = cast<RankedTensorType>(op->getOperand(i).getType());
-      SmallVector<int64_t> inStrides = contiguousStrides(operandType.getShape());
-      SmallVector<int64_t> s(outShape.size(), 0);
-      int64_t offset = 0;
-      if (operandType.getRank() == 0) {
-        // broadcast scalar
-      } else if (isa<shlo::ReshapeOp>(op)) {
-        s = contiguousStrides(outShape);
-      } else if (auto broadcast = dyn_cast<shlo::BroadcastInDimOp>(op)) {
-        for (auto [inDim, outDim] :
-             llvm::enumerate(broadcast.getBroadcastDimensions())) {
-          if (operandType.getDimSize(inDim) == outShape[outDim]) {
-            s[outDim] = inStrides[inDim];
-          }
-        }
-      } else if (auto transpose = dyn_cast<shlo::TransposeOp>(op)) {
-        for (auto [outDim, inDim] : llvm::enumerate(transpose.getPermutation())) {
-          s[outDim] = inStrides[inDim];
-        }
-      } else if (auto slice = dyn_cast<shlo::SliceOp>(op)) {
-        for (size_t k = 0; k < outShape.size(); ++k) {
-          offset += slice.getStartIndices()[k] * inStrides[k];
-          s[k] = slice.getStrides()[k] * inStrides[k];
-        }
-      } else {
-        s = contiguousStrides(outShape);
+  static void narrowRegion(Region &region, Type u32) {
+    auto narrow = [&](Value v) {
+      if (isU64(v.getType())) {
+        v.setType(withElement(v.getType(), u32));
       }
-      offsets.push_back(offset);
-      strides.append(s.begin(), s.end());
-    }
-    Value result = builder.create<ttir::WideIntOp>(
-        op->getLoc(), resultType, op->getOperands(), opcode, isSigned, offsets,
-        strides);
-    op->getResult(0).replaceAllUsesWith(result);
-    op->erase();
-  }
-
-  // Any other op runs on the low words, as before: uint64 operands narrow to
-  // uint32 and uint64 results widen back (zero-extended).
-  // Data movement on uint64 (dynamic slices and updates, gathers,
-  // concatenation, padding, reversal) runs on the low and the high words,
-  // which wide_int joins again. Index operands take their low words.
-  bool lowerHalves(Operation *op) {
-    if (op->getNumResults() != 1 || op->getNumRegions() != 0 ||
-        !isU64(op->getResult(0).getType())) {
-      return false;
-    }
-    unsigned dataOperands = 0;
-    if (isa<shlo::DynamicUpdateSliceOp, shlo::PadOp>(op)) {
-      dataOperands = 2;
-    } else if (isa<shlo::DynamicSliceOp, shlo::GatherOp, shlo::ReverseOp>(
-                   op)) {
-      dataOperands = 1;
-    } else if (isa<shlo::ConcatenateOp, shlo::AllGatherOp, shlo::AllToAllOp,
-                   shlo::CollectivePermuteOp>(op)) {
-      dataOperands = op->getNumOperands();
-    } else {
-      return false;
-    }
-    for (unsigned i = 0; i < dataOperands; ++i) {
-      if (!isU64(op->getOperand(i).getType())) {
-        return false;
-      }
-    }
-    OpBuilder builder(op);
-    Location loc = op->getLoc();
-    MLIRContext *ctx = op->getContext();
-    Value thirtyTwo = builder.create<shlo::ConstantOp>(
-        loc, DenseElementsAttr::get(RankedTensorType::get({}, u32Type(ctx)),
-                                    APInt(32, 32)));
-    SmallVector<Value> lo, hi;
-    for (unsigned i = 0; i < op->getNumOperands(); ++i) {
-      Value v = op->getOperand(i);
-      if (!isU64(v.getType())) {
-        lo.push_back(v);
-        hi.push_back(v);
-        continue;
-      }
-      Type half = withElement(v.getType(), u32Type(ctx));
-      Value low = elementwise(builder, loc, half, {v}, kCopy,
-                              /*isSigned=*/false);
-      lo.push_back(low);
-      hi.push_back(i < dataOperands
-                       ? elementwise(builder, loc, half, {v, thirtyTwo}, kShr,
-                                     /*isSigned=*/false)
-                       : low);
-    }
-    Type wideType = op->getResult(0).getType();
-    Type halfType = withElement(wideType, u32Type(ctx));
-    auto onHalf = [&](ArrayRef<Value> operands) {
-      Operation *clone = builder.clone(*op);
-      clone->setOperands(operands);
-      clone->getResult(0).setType(halfType);
-      return clone->getResult(0);
     };
-    Value loResult = onHalf(lo);
-    Value hiResult = onHalf(hi);
-    Value high = elementwise(builder, loc, wideType, {hiResult, thirtyTwo},
-                             kShl, /*isSigned=*/false);
-    Value result = elementwise(builder, loc, wideType, {high, loResult}, kOr,
-                               /*isSigned=*/false);
-    op->getResult(0).replaceAllUsesWith(result);
-    op->erase();
-    return true;
+    region.walk(
+        [&](Block *block) { llvm::for_each(block->getArguments(), narrow); });
+    region.walk(
+        [&](Operation *inner) { llvm::for_each(inner->getResults(), narrow); });
   }
 
   // Shardy's composites (all_slice, all_gather, reshard) only move data: they
@@ -1422,20 +973,7 @@ private:
       moduleBuilder.setInsertionPointAfter(decomposition);
       half = cast<func::FuncOp>(moduleBuilder.clone(*decomposition));
       half.setSymName(name);
-      half.walk([&](Block *block) {
-        for (BlockArgument arg : block->getArguments()) {
-          if (isU64(arg.getType())) {
-            arg.setType(withElement(arg.getType(), u32));
-          }
-        }
-      });
-      half.walk([&](Operation *inner) {
-        for (OpResult result : inner->getResults()) {
-          if (isU64(result.getType())) {
-            result.setType(withElement(result.getType(), u32));
-          }
-        }
-      });
+      narrowRegion(half.getBody(), u32);
       SmallVector<Type> results;
       for (Type t : half.getFunctionType().getResults()) {
         results.push_back(isU64(t) ? withElement(t, u32) : t);
@@ -1445,9 +983,6 @@ private:
     }
     OpBuilder builder(op);
     Location loc = op.getLoc();
-    Value thirtyTwo = builder.create<shlo::ConstantOp>(
-        loc, DenseElementsAttr::get(RankedTensorType::get({}, u32),
-                                    APInt(32, 32)));
     SmallVector<Value> lo, hi;
     for (Value v : op->getOperands()) {
       if (!isU64(v.getType())) {
@@ -1456,9 +991,9 @@ private:
         continue;
       }
       Type halfType = withElement(v.getType(), u32);
-      lo.push_back(elementwise(builder, loc, halfType, {v}, kCopy,
+      lo.push_back(elementwise(builder, loc, halfType, {v}, Opcode::Copy,
                                /*isSigned=*/false));
-      hi.push_back(elementwise(builder, loc, halfType, {v, thirtyTwo}, kShr,
+      hi.push_back(elementwise(builder, loc, halfType, {v}, Opcode::HighWord,
                                /*isSigned=*/false));
     }
     auto onHalf = [&](ArrayRef<Value> operands) {
@@ -1480,12 +1015,10 @@ private:
         result.replaceAllUsesWith(loOp->getResult(j));
         continue;
       }
-      Value high = elementwise(builder, loc, result.getType(),
-                               {hiOp->getResult(j), thirtyTwo}, kShl,
-                               /*isSigned=*/false);
-      result.replaceAllUsesWith(elementwise(builder, loc, result.getType(),
-                                            {high, loOp->getResult(j)}, kOr,
-                                            /*isSigned=*/false));
+      result.replaceAllUsesWith(
+          elementwise(builder, loc, result.getType(),
+                      {loOp->getResult(j), hiOp->getResult(j)},
+                      Opcode::JoinWords, /*isSigned=*/false));
     }
     op->erase();
   }
@@ -1508,20 +1041,7 @@ private:
       }
       Type u32 = u32Type(op->getContext());
       for (Region &region : op->getRegions()) {
-        region.walk([&](Block *block) {
-          for (BlockArgument arg : block->getArguments()) {
-            if (isU64(arg.getType())) {
-              arg.setType(withElement(arg.getType(), u32));
-            }
-          }
-        });
-        region.walk([&](Operation *inner) {
-          for (OpResult result : inner->getResults()) {
-            if (isU64(result.getType())) {
-              result.setType(withElement(result.getType(), u32));
-            }
-          }
-        });
+        narrowRegion(region, u32);
       }
     }
     OpBuilder builder(op);
@@ -1530,9 +1050,9 @@ private:
       if (!isU64(type)) {
         continue;
       }
-      Value narrow = elementwise(builder, op->getLoc(),
-                                 withElement(type, u32Type(op->getContext())),
-                                 {operand.get()}, kCopy, /*isSigned=*/false);
+      Value narrow = elementwise(
+          builder, op->getLoc(), withElement(type, u32Type(op->getContext())),
+          {operand.get()}, Opcode::Copy, /*isSigned=*/false);
       operand.set(narrow);
     }
     builder.setInsertionPointAfter(op);
@@ -1542,14 +1062,71 @@ private:
         continue;
       }
       result.setType(withElement(type, u32Type(op->getContext())));
-      Value wide = elementwise(builder, op->getLoc(), type, {result}, kCopy,
-                               /*isSigned=*/false);
+      Value wide =
+          elementwise(builder, op->getLoc(), type, {result}, Opcode::Copy,
+                      /*isSigned=*/false);
       result.replaceAllUsesExcept(wide, wide.getDefiningOp());
     }
   }
 
   func::FuncOp func;
 };
+
+// A wide_int reader already understands strided inputs. Fold single-use
+// views into the reader, keeping type conversions explicit.
+void foldViews(func::FuncOp func) {
+  func.walk([](ttir::WideIntOp view) {
+    if (view.getOpcode() != static_cast<uint32_t>(Opcode::Copy) ||
+        !view->hasOneUse()) {
+      return;
+    }
+    Value source = view.getInputs().front();
+    auto type = cast<RankedTensorType>(view.getType());
+    if (cast<RankedTensorType>(source.getType()).getElementType() !=
+        type.getElementType()) {
+      return;
+    }
+    OpOperand &use = *view->use_begin();
+    auto user = dyn_cast<ttir::WideIntOp>(use.getOwner());
+    unsigned i = use.getOperandNumber();
+    if (!user || user.getOffsets()[i] != 0) {
+      return;
+    }
+    auto shape = cast<RankedTensorType>(user.getType()).getShape();
+    SmallVector<int64_t> strides(user.getStrides());
+    auto read = llvm::MutableArrayRef<int64_t>(strides).slice(i * shape.size(),
+                                                              shape.size());
+    if (shape == type.getShape() &&
+        llvm::equal(read, contiguousStrides(shape))) {
+      // An identity read can take any view as it is.
+      llvm::copy(view.getStrides(), read.begin());
+    } else {
+      // Scalars and vectors (including [N,1] slices of a column) have a
+      // single step in flat storage, even across reshapes and broadcasts.
+      std::optional<int64_t> step;
+      for (auto [dim, stride] : llvm::zip(type.getShape(), view.getStrides())) {
+        if (dim != 1) {
+          if (step) {
+            return;
+          }
+          step = stride;
+        }
+      }
+      for (int64_t &stride : read) {
+        if (llvm::MulOverflow(stride, step.value_or(0), stride) ||
+            !llvm::isUInt<32>(stride)) {
+          return;
+        }
+      }
+    }
+    SmallVector<int64_t> offsets(user.getOffsets());
+    offsets[i] = view.getOffsets().front();
+    user.setOffsets(offsets);
+    user.setStrides(strides);
+    use.set(source);
+    view.erase();
+  });
+}
 
 class StableHLOWideIntegersPass
     : public PassWrapper<StableHLOWideIntegersPass, OperationPass<ModuleOp>> {
@@ -1561,8 +1138,8 @@ public:
     return "Exact 64-bit integers (ttir.wide_int) where values need them.";
   }
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<ttir::TTIRDialect, func::FuncDialect,
-                    shlo::StablehloDialect>();
+    registry
+        .insert<ttir::TTIRDialect, func::FuncDialect, shlo::StablehloDialect>();
   }
 
   void runOnOperation() override {
@@ -1592,6 +1169,7 @@ public:
         WideIntegers(func).run();
       }
       UInt64Lowering(func).run();
+      foldViews(func);
     }
     // LIBTT_WIDE_INTEGERS_REPORT=1 prints, per function, the ops that run on
     // 64-bit integers (each a wide_int program) and its 64-bit arguments and

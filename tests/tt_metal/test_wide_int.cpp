@@ -46,17 +46,14 @@ protected:
     std::shared_ptr<MeshDevice> mesh_device_;
 };
 
+constexpr int64_t kEdges[] = {0, 1, -1, std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::max(),
+                              int64_t{1} << 32, -(int64_t{1} << 32), 0xFFFFFFFFll};
+
 std::vector<int64_t> random_int64(size_t n, uint64_t seed) {
     std::mt19937_64 rng(seed);
     std::vector<int64_t> v(n);
-    for (auto& x : v) {
-        x = static_cast<int64_t>(rng());
-    }
-    // Edge values first.
-    const int64_t edges[] = {0, 1, -1, std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::max(),
-                             int64_t{1} << 32, -(int64_t{1} << 32), 0xFFFFFFFFll};
-    for (size_t i = 0; i < std::size(edges) && i < n; ++i) {
-        v[i] = edges[i];
+    for (size_t i = 0; i < n; ++i) {
+        v[i] = i < std::size(kEdges) ? kEdges[i] : static_cast<int64_t>(rng());
     }
     return v;
 }
@@ -105,42 +102,8 @@ TEST_F(WideIntTest, SignAndClamp) {
     }
 }
 
-int64_t reference(WideIntOp op, int64_t a, int64_t b) {
-    const uint64_t ua = a, ub = b;
-    switch (op) {
-        case WideIntOp::Add: return static_cast<int64_t>(ua + ub);
-        case WideIntOp::Sub: return static_cast<int64_t>(ua - ub);
-        case WideIntOp::Mul: return static_cast<int64_t>(ua * ub);
-        case WideIntOp::Div:
-            if (b == 0) {
-                return -1;
-            }
-            if (a == std::numeric_limits<int64_t>::min() && b == -1) {
-                return a;
-            }
-            return a / b;
-        case WideIntOp::Rem:
-            if (b == 0) {
-                return a;
-            }
-            if (b == -1) {
-                return 0;
-            }
-            return a % b;
-        case WideIntOp::BitwiseAnd: return a & b;
-        case WideIntOp::BitwiseOr: return a | b;
-        case WideIntOp::BitwiseXor: return a ^ b;
-        case WideIntOp::Min: return std::min(a, b);
-        case WideIntOp::Max: return std::max(a, b);
-        case WideIntOp::Lt: return a < b;
-        case WideIntOp::Eq: return a == b;
-        case WideIntOp::Ge: return a >= b;
-        default: ADD_FAILURE() << "no reference"; return 0;
-    }
-}
-
 // Every operation, signed and unsigned, as the scalar 64-bit code computes it.
-uint64_t reference_any(WideIntOp op, uint64_t a, uint64_t b, uint64_t c, bool is_signed) {
+uint64_t reference(WideIntOp op, uint64_t a, uint64_t b, uint64_t c, bool is_signed) {
     const int64_t sa = static_cast<int64_t>(a), sb = static_cast<int64_t>(b);
     auto lt = [&](uint64_t x, uint64_t y) {
         return is_signed ? static_cast<int64_t>(x) < static_cast<int64_t>(y) : x < y;
@@ -151,6 +114,8 @@ uint64_t reference_any(WideIntOp op, uint64_t a, uint64_t b, uint64_t c, bool is
         case WideIntOp::BitwiseNot: return ~a;
         case WideIntOp::Abs: return is_signed && sa < 0 ? 0 - a : a;
         case WideIntOp::Sign: return a == 0 ? 0 : (is_signed && sa < 0 ? ~0ull : 1);
+        case WideIntOp::HighWord: return a >> 32;
+        case WideIntOp::JoinWords: return (a & 0xFFFFFFFFull) | (b << 32);
         case WideIntOp::Add: return a + b;
         case WideIntOp::Sub: return a - b;
         case WideIntOp::Mul: return a * b;
@@ -200,11 +165,11 @@ TEST_F(WideIntTest, AllOpsAllShapes) {
     const std::vector<WideIntOp> ops = {
         WideIntOp::Copy, WideIntOp::Neg, WideIntOp::BitwiseNot, WideIntOp::Abs, WideIntOp::Sign, WideIntOp::Add,
         WideIntOp::Sub, WideIntOp::Mul, WideIntOp::Div, WideIntOp::Rem, WideIntOp::BitwiseAnd, WideIntOp::BitwiseOr,
-        WideIntOp::BitwiseXor,
+        WideIntOp::BitwiseXor, WideIntOp::HighWord, WideIntOp::JoinWords,
         WideIntOp::ShiftLeft, WideIntOp::ShiftRightArithmetic, WideIntOp::ShiftRightLogical, WideIntOp::Min,
         WideIntOp::Max, WideIntOp::Eq, WideIntOp::Ne, WideIntOp::Lt, WideIntOp::Le, WideIntOp::Gt, WideIntOp::Ge,
         WideIntOp::Where, WideIntOp::Clamp};
-    uint64_t seed = 100;
+    std::mt19937_64 rng(100);
     for (const auto& shape : shapes) {
         size_t n = 1;
         for (uint32_t d : shape) {
@@ -212,23 +177,19 @@ TEST_F(WideIntTest, AllOpsAllShapes) {
         }
         for (bool is_signed : {true, false}) {
             const DataType dtype = is_signed ? DataType::INT64 : DataType::UINT64;
-            auto values = [&](uint64_t s, bool shift_amounts) {
+            // Stagger the edge cases so they meet independent full-width values.
+            auto values = [&](size_t edge_slot) {
                 std::vector<uint64_t> v(n);
-                for (auto& x : v) {
-                    x = static_cast<uint64_t>(random_int64(1, s++)[0]);
-                }
-                const auto edges = random_int64(8, 0);
                 for (size_t i = 0; i < n; ++i) {
-                    if (i % 5 == 1) {
-                        v[i] = static_cast<uint64_t>(edges[i % 8]);
-                    }
-                    if (shift_amounts && i % 3 != 0) {
-                        v[i] %= 70;
-                    }
+                    v[i] = i % 5 == edge_slot ? static_cast<uint64_t>(kEdges[i % std::size(kEdges)]) : rng();
                 }
                 return v;
             };
-            const auto a = values(seed += 1000, false), b = values(seed += 1000, true), c = values(seed += 1000, false);
+            const auto a = values(1), c = values(3);
+            auto b = values(2);
+            for (size_t i = 0; i < n; i += 3) {
+                b[i] %= 70;  // Exercise shifts on both sides of 32 and 64.
+            }
             auto upload = [&](const std::vector<uint64_t>& v) {
                 if (is_signed) {
                     return put(std::vector<int64_t>(v.begin(), v.end()), shape);
@@ -239,7 +200,7 @@ TEST_F(WideIntTest, AllOpsAllShapes) {
             for (WideIntOp op : ops) {
                 const auto code = static_cast<uint32_t>(op);
                 std::vector<ttnn::Tensor> in = {ta};
-                if (code >= 10 && code < 50) {
+                if (op >= WideIntOp::Add && op < WideIntOp::BitcastToFloat64) {
                     in.push_back(tb);
                 }
                 if (op == WideIntOp::Where || op == WideIntOp::Clamp) {
@@ -254,7 +215,7 @@ TEST_F(WideIntTest, AllOpsAllShapes) {
                 ASSERT_EQ(got.size(), n);
                 size_t bad = 0;
                 for (size_t i = 0; i < n; ++i) {
-                    const uint64_t want = reference_any(op, a[i], b[i], c[i], is_signed);
+                    const uint64_t want = reference(op, a[i], b[i], c[i], is_signed);
                     if (got[i] != want && bad++ < 3) {
                         ADD_FAILURE() << "op " << code << (is_signed ? " signed" : " unsigned") << " shape rank "
                                       << shape.size() << " element " << i << ": " << got[i] << " vs " << want
@@ -284,7 +245,7 @@ TEST_F(WideIntTest, BinaryOpsBroadcast) {
         ASSERT_EQ(got.size(), a.size());
         size_t bad = 0;
         for (size_t i = 0; i < a.size(); ++i) {
-            const int64_t want = reference(op, a[i], b[i % 33]);
+            const int64_t want = static_cast<int64_t>(reference(op, a[i], b[i % 33], 0, /*is_signed=*/true));
             if (got[i] != want && bad++ < 4) {
                 ADD_FAILURE() << "op " << static_cast<int>(op) << " element " << i << ": " << got[i] << " vs " << want;
             }

@@ -16,6 +16,8 @@
 namespace ckernel::sfpu {
 namespace wide_int_sfpu {
 
+using Op = ttnn::experimental::WideIntOp;
+
 using sfpi::vInt;
 using sfpi::vUInt;
 
@@ -105,14 +107,14 @@ sfpi_inline void mul() {
 }
 
 // Shifts by b (a 64-bit lane): 64 or more gives 0 (or the sign, arithmetic right).
-template <uint32_t op>
+template <Op op>
 sfpi_inline U64 shift(const U64& a, const U64& b) {
     // n = b mod 32, and masks for b >= 32 and b >= 64.
     const vInt n = vInt(b.lo & vUInt(31));
     const vUInt ge32 = mask((b.lo >> 5) & vUInt(1));
     const vUInt big = mask(nonzero(b.hi | (b.lo >> 6)));
     const vInt back = n - vInt(31);  // -(31 - n): a right shift by 31 - n
-    if constexpr (op == 18) {
+    if constexpr (op == Op::ShiftLeft) {
         // Left: below 32, hi = hi << n | lo >> (32 - n); from 32, hi = lo << (n - 32).
         const vUInt lo_n = sfpi::shft(a.lo, n);
         const U64 small = {lo_n, sfpi::shft(a.hi, n) | sfpi::shft(a.lo >> 1, back)};
@@ -123,7 +125,7 @@ sfpi_inline U64 shift(const U64& a, const U64& b) {
         const vInt neg_n = vInt(0) - n;
         vUInt fill = vUInt(0);  // what shifts in from the top
         vUInt hi_n;
-        if constexpr (op == 19) {
+        if constexpr (op == Op::ShiftRightArithmetic) {
             fill = sfpi::as<vUInt>(sfpi::shft(sfpi::as<vInt>(a.hi), -31));
             hi_n = sfpi::as<vUInt>(sfpi::shft(sfpi::as<vInt>(a.hi), neg_n));
         } else {
@@ -152,7 +154,7 @@ sfpi_inline void put(vUInt v) {
     sfpi::dst_reg[row].mode<sfpi::DataLayout::U32>() = v;
 }
 
-template <uint32_t op, bool is_signed>
+template <Op op, bool is_signed>
 sfpi_inline void divide() {
     if constexpr (is_signed) {
         {
@@ -173,15 +175,15 @@ sfpi_inline void divide() {
     vUInt r_lo = vUInt(0), r_hi = vUInt(0);
 #pragma GCC unroll 0
     for (int i = 0; i < 64; ++i) {
-        // r = r << 1 | the dividend's top bit; the dividend shifts left. `over` is the bit leaving r: r >= b then.
-        const vUInt over = r_hi >> 31;
+        // Before step i, r is bounded by the i-bit prefix already consumed (i <= 63).
+        // Shifting in the next dividend bit always fits, even with a zero divisor.
         r_hi = (r_hi << 1) | (r_lo >> 31);
         {
             const vUInt n_hi = get<kA + 1>();
             r_lo = (r_lo << 1) | (n_hi >> 31);
             put<kA + 1>((n_hi << 1) | (get<kA>() >> 31));
         }
-        // take = r >= b: no borrow out of r - b, or `over`. Then r -= b where take, reusing the low word's borrow.
+        // Subtract b where r >= b, reusing the low word's borrow.
         vUInt low_borrow, take;
         {
             const vUInt b_lo = get<kB>();
@@ -189,14 +191,18 @@ sfpi_inline void divide() {
         }
         {
             const vUInt b_hi = get<kB + 1>();
-            take = (borrow(r_hi, b_hi, r_hi - b_hi - low_borrow) ^ vUInt(1)) | over;
+            take = borrow(r_hi, b_hi, r_hi - b_hi - low_borrow) ^ vUInt(1);
         }
         const vUInt m = mask(take);
         r_lo = r_lo - (get<kB>() & m);
         r_hi = r_hi - ((get<kB + 1>() + low_borrow) & m);
-        put<kA>((get<kA>() << 1) | take);
+        if constexpr (op == Op::Rem) {
+            put<kA>(get<kA>() << 1);
+        } else {
+            put<kA>((get<kA>() << 1) | take);
+        }
     }
-    if constexpr (op == 14) {
+    if constexpr (op == Op::Rem) {
         U64 r = {r_lo, r_hi};
         if constexpr (is_signed) {
             r = select(mask(get<kD + 1>() & vUInt(1)), neg(r), r);
@@ -213,23 +219,23 @@ sfpi_inline void divide() {
 
 // The 64-bit operation `op` (ttnn::experimental::WideIntOp) on the first n (of 4) lane pairs of the current face of
 // tiles 0, 1 and 2 into tile 0; ends at the face's last row.
-template <uint32_t op, bool is_signed>
+template <Op op, bool is_signed>
 inline void pairs(uint32_t n) {
 #pragma GCC unroll 0
     for (uint32_t d = 0; d < n; d++) {
-        if constexpr (op == 1) {
+        if constexpr (op == Op::Neg) {
             st(neg(ld<kA>()));
-        } else if constexpr (op == 2) {
+        } else if constexpr (op == Op::BitwiseNot) {
             const U64 a = ld<kA>();
             st({~a.lo, ~a.hi});
-        } else if constexpr (op == 3) {
+        } else if constexpr (op == Op::Abs) {
             const U64 a = ld<kA>();
             if constexpr (is_signed) {
                 st(select(mask(a.hi >> 31), neg(a), a));
             } else {
                 st(a);
             }
-        } else if constexpr (op == 4) {
+        } else if constexpr (op == Op::Sign) {
             const U64 a = ld<kA>();
             if constexpr (is_signed) {
                 const vUInt m = mask(a.hi >> 31);
@@ -237,57 +243,62 @@ inline void pairs(uint32_t n) {
             } else {
                 st({nonzero(a), vUInt(0)});
             }
-        } else if constexpr (op == 10) {
+        } else if constexpr (op == Op::HighWord) {
+            st({get<kA + 1>(), vUInt(0)});
+        } else if constexpr (op == Op::Add) {
             st(add(ld<kA>(), ld<kB>()));
-        } else if constexpr (op == 11) {
+        } else if constexpr (op == Op::Sub) {
             st(sub(ld<kA>(), ld<kB>()));
-        } else if constexpr (op == 12) {
+        } else if constexpr (op == Op::Mul) {
             mul();
-        } else if constexpr (op == 13 || op == 14) {
+        } else if constexpr (op == Op::Div || op == Op::Rem) {
             divide<op, is_signed>();
-        } else if constexpr (op == 15) {
+        } else if constexpr (op == Op::BitwiseAnd) {
             const U64 a = ld<kA>(), b = ld<kB>();
             st({a.lo & b.lo, a.hi & b.hi});
-        } else if constexpr (op == 16) {
+        } else if constexpr (op == Op::BitwiseOr) {
             const U64 a = ld<kA>(), b = ld<kB>();
             st({a.lo | b.lo, a.hi | b.hi});
-        } else if constexpr (op == 17) {
+        } else if constexpr (op == Op::BitwiseXor) {
             const U64 a = ld<kA>(), b = ld<kB>();
             st({a.lo ^ b.lo, a.hi ^ b.hi});
-        } else if constexpr (op >= 18 && op <= 20) {
+        } else if constexpr (op >= Op::ShiftLeft && op <= Op::ShiftRightLogical) {
             st(shift<op>(ld<kA>(), ld<kB>()));
-        } else if constexpr (op == 21 || op == 22) {
+        } else if constexpr (op == Op::Min || op == Op::Max) {
             const U64 a = ld<kA>(), b = ld<kB>();
             // min: a < b ? a : b; max: b < a ? a : b.
-            if constexpr (op == 21) {
+            if constexpr (op == Op::Min) {
                 st(select(mask(less<is_signed>(a, b)), a, b));
             } else {
                 st(select(mask(less<is_signed>(b, a)), a, b));
             }
-        } else if constexpr (op == 30 || op == 31) {
+        } else if constexpr (op == Op::JoinWords) {
+            // The low word is already in place.
+            put<kA + 1>(get<kB>());
+        } else if constexpr (op == Op::Eq || op == Op::Ne) {
             const U64 a = ld<kA>(), b = ld<kB>();
             const vUInt ne = nonzero((a.lo ^ b.lo) | (a.hi ^ b.hi));
-            if constexpr (op == 31) {
+            if constexpr (op == Op::Ne) {
                 st({ne, vUInt(0)});
             } else {
                 st({ne ^ vUInt(1), vUInt(0)});
             }
-        } else if constexpr (op >= 32 && op <= 35) {
+        } else if constexpr (op >= Op::Lt && op <= Op::Ge) {
             const U64 a = ld<kA>(), b = ld<kB>();
             // Lt: a < b, Le: !(b < a), Gt: b < a, Ge: !(a < b).
-            if constexpr (op == 32) {
+            if constexpr (op == Op::Lt) {
                 st({less<is_signed>(a, b), vUInt(0)});
-            } else if constexpr (op == 33) {
+            } else if constexpr (op == Op::Le) {
                 st({less<is_signed>(b, a) ^ vUInt(1), vUInt(0)});
-            } else if constexpr (op == 34) {
+            } else if constexpr (op == Op::Gt) {
                 st({less<is_signed>(b, a), vUInt(0)});
             } else {
                 st({less<is_signed>(a, b) ^ vUInt(1), vUInt(0)});
             }
-        } else if constexpr (op == 40) {
+        } else if constexpr (op == Op::Where) {
             const vUInt m = mask(nonzero(ld<kA>()));
             st(select(m, ld<kB>(), ld<kC>()));
-        } else if constexpr (op == 41) {
+        } else if constexpr (op == Op::Clamp) {
             // clamp(min = a, x = b, max = c) = min(max(x, min), max)
             U64 x = ld<kB>();
             {
@@ -297,7 +308,7 @@ inline void pairs(uint32_t n) {
             const U64 hi = ld<kC>();
             st(select(mask(less<is_signed>(hi, x)), hi, x));
         } else {
-            static_assert(op == ~0u, "wide_int: no SFPU code for this op (Copy and the bitcasts need none)");
+            static_assert(static_cast<uint32_t>(op) == ~0u, "wide_int: no SFPU code for this op");
         }
         sfpi::dst_reg += 2;
     }
@@ -311,7 +322,7 @@ inline void pairs(uint32_t n) {
 
 // The operation on the first `groups` 32-lane groups of a tile (lanes [0, 32 * groups)): the rest hold no
 // elements, and a division costs the same for them.
-template <uint32_t op, bool is_signed>
+template <wide_int_sfpu::Op op, bool is_signed>
 inline void wide_int_tile(uint32_t groups) {
     _llk_math_eltwise_sfpu_start_(0);
     for (uint32_t face = 0; face < 4; ++face) {

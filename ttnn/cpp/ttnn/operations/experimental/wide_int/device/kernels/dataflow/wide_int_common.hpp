@@ -16,7 +16,11 @@
 #include "api/tensor/noc_traits.h"
 #include "experimental/kernel_args.h"
 
+#include "ttnn/operations/experimental/wide_int/wide_int_op.hpp"
+
 namespace wide_int {
+
+using Op = ttnn::experimental::WideIntOp;
 
 constexpr uint32_t kInt64 = 0, kUInt64 = 1, kInt32 = 2, kUInt32 = 3, kUInt16 = 4, kUInt8 = 5, kInt8 = 6, kFloat32 = 7,
                    kBFloat16 = 8;
