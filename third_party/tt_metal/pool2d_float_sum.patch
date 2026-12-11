@@ -200,7 +200,7 @@ diff --git ttnn/cpp/ttnn/operations/pool/generic/device/kernels/dataflow/reader_
 diff --git ttnn/cpp/ttnn/operations/pool/generic/device/pool_multi_core_program_factory.cpp ttnn/cpp/ttnn/operations/pool/generic/device/pool_multi_core_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/pool/generic/device/pool_multi_core_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/pool/generic/device/pool_multi_core_program_factory.cpp
-@@ -326,6 +326,7 @@ static tt::tt_metal::ProgramDescriptor pool2d_multi_core_sharded_with_halo_v2_im
+@@ -327,6 +327,7 @@ static tt::tt_metal::ProgramDescriptor pool2d_multi_core_sharded_with_halo_v2_im
          "as uint16_t",
          max_in_nhw_per_core);
  
@@ -208,7 +208,7 @@ diff --git ttnn/cpp/ttnn/operations/pool/generic/device/pool_multi_core_program_
      const uint32_t bf16_scalar = get_bf16_pool_scalar(pool_type, kernel_h, kernel_w, divisor_override);
      const uint32_t bf16_init_value = get_bf16_pool_init_value(pool_type);
      FactoryParameters params = get_factory_parameters(
-@@ -376,7 +377,7 @@ static tt::tt_metal::ProgramDescriptor pool2d_multi_core_sharded_with_halo_v2_im
+@@ -379,7 +380,7 @@ static tt::tt_metal::ProgramDescriptor pool2d_multi_core_sharded_with_halo_v2_im
                                               ? (in_c - (in_c % shard_width)) / (num_shards_c - 1)
                                               : in_c / num_shards_c;
      const uint32_t in_nbytes_c = in_c_per_shard_ceil * params.nbytes;  // row of input (channels)
@@ -217,7 +217,7 @@ diff --git ttnn/cpp/ttnn/operations/pool/generic/device/pool_multi_core_program_
  
      TT_FATAL(
          input_shape[3] % num_shards_c == 0,
-@@ -461,7 +462,7 @@ static tt::tt_metal::ProgramDescriptor pool2d_multi_core_sharded_with_halo_v2_im
+@@ -464,7 +465,7 @@ static tt::tt_metal::ProgramDescriptor pool2d_multi_core_sharded_with_halo_v2_im
      // incoming data is the input cb instead of raw l1/dram addr
      // this input shard has halo and padding inserted.
      const uint32_t raw_in_cb_npages = input.shard_spec().value().shape[0];
@@ -226,7 +226,7 @@ diff --git ttnn/cpp/ttnn/operations/pool/generic/device/pool_multi_core_program_
      const uint32_t raw_in_cb_id = next_cb_index++;
      add_sharded_cb(raw_in_cb_id, raw_in_cb_pagesize, raw_in_cb_npages, params.data_format, input.buffer());
  
-@@ -521,9 +522,10 @@ static tt::tt_metal::ProgramDescriptor pool2d_multi_core_sharded_with_halo_v2_im
+@@ -524,9 +525,10 @@ static tt::tt_metal::ProgramDescriptor pool2d_multi_core_sharded_with_halo_v2_im
      const uint32_t in_cb_npages = cb_sizes.in_cb_npages;
  
      const uint32_t window_size_hw = kernel_h * kernel_w;
@@ -239,7 +239,7 @@ diff --git ttnn/cpp/ttnn/operations/pool/generic/device/pool_multi_core_program_
              ? 2u
              : 4u;
      const std::optional<FaceGeometry> input_face_geometry =
-@@ -840,6 +842,9 @@ static tt::tt_metal::ProgramDescriptor pool2d_multi_core_sharded_with_halo_v2_im
+@@ -843,6 +845,9 @@ static tt::tt_metal::ProgramDescriptor pool2d_multi_core_sharded_with_halo_v2_im
      reader0_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
      reader0_desc.core_ranges = all_cores;
      reader0_desc.compile_time_args = std::move(reader0_ct_args);
@@ -249,7 +249,7 @@ diff --git ttnn/cpp/ttnn/operations/pool/generic/device/pool_multi_core_program_
      reader0_desc.config = DataMovementConfigDescriptor{
          .processor = tt::tt_metal::DataMovementProcessor::RISCV_0,
          .noc = tt::tt_metal::NOC::RISCV_0_default,
-@@ -852,6 +857,7 @@ static tt::tt_metal::ProgramDescriptor pool2d_multi_core_sharded_with_halo_v2_im
+@@ -855,6 +860,7 @@ static tt::tt_metal::ProgramDescriptor pool2d_multi_core_sharded_with_halo_v2_im
          rd.source_type = KernelDescriptor::SourceType::FILE_PATH;
          rd.core_ranges = all_cores;
          rd.compile_time_args = std::move(reader1_ct_args);
@@ -257,15 +257,16 @@ diff --git ttnn/cpp/ttnn/operations/pool/generic/device/pool_multi_core_program_
          rd.config = DataMovementConfigDescriptor{
              .processor = tt::tt_metal::DataMovementProcessor::RISCV_1,
              .noc = tt::tt_metal::NOC::RISCV_1_default,
-@@ -917,13 +923,16 @@ static tt::tt_metal::ProgramDescriptor pool2d_multi_core_sharded_with_halo_v2_im
-         compute_kernel_config,
-         tt::tt_metal::MathFidelity::HiFi4,
-         false,                                                             // math_approx_mode
--        (params.is_avg_pool && params.is_large_kernel) || indexes_32_bit,  // fp32_dest_acc_en
-+        sfpu_sum || (params.is_avg_pool && params.is_large_kernel) || indexes_32_bit,  // fp32_dest_acc_en
-         false,                                                             // packer_l1_acc
-         (params.is_large_kernel && return_indices) || indexes_32_bit       // dst_full_sync_en
-     );
+@@ -914,7 +920,7 @@ static tt::tt_metal::ProgramDescriptor pool2d_multi_core_sharded_with_halo_v2_im
+     // Get device arch for compute kernel config initialization
+     auto device_arch = input.device()->arch();
+ 
+-    const bool default_fp32_acc = (params.is_avg_pool && params.is_large_kernel) || indexes_32_bit;
++    const bool default_fp32_acc = sfpu_sum || (params.is_avg_pool && params.is_large_kernel) || indexes_32_bit;
+     // Due to hardware bug (#38306), HiFi4 + fp32_dest_acc_en can sometime produce incorrect results on Wormhole.
+     // Use HiFi3 when fp32_dest_acc_en is True on Wormhole (less likely to give bad results).
+     // Only avg pool multiplies (by the scalar); max pool ignores fidelity, so its default is left unchanged.
+@@ -936,6 +942,9 @@ static tt::tt_metal::ProgramDescriptor pool2d_multi_core_sharded_with_halo_v2_im
  
      const auto pool_defines_map = get_defines(pool_type);
      KernelDescriptor::Defines compute_defines(pool_defines_map.begin(), pool_defines_map.end());
@@ -275,7 +276,7 @@ diff --git ttnn/cpp/ttnn/operations/pool/generic/device/pool_multi_core_program_
  
      std::string compute_kernel_fname =
          return_indices ? "ttnn/cpp/ttnn/operations/pool/generic/device/kernels/compute/compute_mpwi.cpp"
-@@ -935,13 +944,23 @@ static tt::tt_metal::ProgramDescriptor pool2d_multi_core_sharded_with_halo_v2_im
+@@ -947,13 +956,23 @@ static tt::tt_metal::ProgramDescriptor pool2d_multi_core_sharded_with_halo_v2_im
      compute_desc.core_ranges = all_cores;
      compute_desc.compile_time_args = std::move(compute_ct_args);
      compute_desc.defines = std::move(compute_defines);
@@ -303,7 +304,7 @@ diff --git ttnn/cpp/ttnn/operations/pool/generic/device/pool_multi_core_program_
 diff --git ttnn/cpp/ttnn/operations/pool/generic/device/pool_op.cpp ttnn/cpp/ttnn/operations/pool/generic/device/pool_op.cpp
 --- ttnn/cpp/ttnn/operations/pool/generic/device/pool_op.cpp
 +++ ttnn/cpp/ttnn/operations/pool/generic/device/pool_op.cpp
-@@ -21,13 +21,16 @@ void validate_pool2d(
+@@ -23,13 +23,16 @@ void validate_pool2d(
      const Pool2DType pool_type,
      const sliding_window::SlidingWindowConfig& sliding_window_config,
      const MemoryConfig& out_mem_config,
@@ -322,7 +323,7 @@ diff --git ttnn/cpp/ttnn/operations/pool/generic/device/pool_op.cpp ttnn/cpp/ttn
      TT_FATAL(input.layout() == Layout::ROW_MAJOR, "Only ROW_MAJOR supported for now. Tracked by issue #23338");
  
      TT_FATAL(input.memory_config().is_sharded(), "Input needs to be sharded");
-@@ -72,6 +75,9 @@ void validate_pool2d(
+@@ -74,6 +77,9 @@ void validate_pool2d(
  // Validation is the same for both cache hit and miss
  static void validate_pool2d_operation(
      const Pool2D::operation_attributes_t& op_attr, const Pool2D::tensor_args_t& tensor) {
@@ -335,7 +336,7 @@ diff --git ttnn/cpp/ttnn/operations/pool/generic/device/pool_op.cpp ttnn/cpp/ttn
 diff --git ttnn/cpp/ttnn/operations/pool/generic/generic_pools.cpp ttnn/cpp/ttnn/operations/pool/generic/generic_pools.cpp
 --- ttnn/cpp/ttnn/operations/pool/generic/generic_pools.cpp
 +++ ttnn/cpp/ttnn/operations/pool/generic/generic_pools.cpp
-@@ -149,9 +149,9 @@ static std::vector<Tensor> pool2d_L1(
+@@ -152,9 +152,9 @@ static std::vector<Tensor> pool2d_L1(
      std::array<uint32_t, 4> padding_4d = sliding_window::get_pair_n4_padding(padding);
      bool is_out_tiled = output_layout == Layout::TILE;
      bool is_in_tiled = input_tensor.layout() == ttnn::TILE_LAYOUT;
@@ -348,7 +349,7 @@ diff --git ttnn/cpp/ttnn/operations/pool/generic/generic_pools.cpp ttnn/cpp/ttnn
      TT_FATAL(
          !((dtype == DataType::BFLOAT8_B || dtype == DataType::BFLOAT4_B) && output_layout == Layout::ROW_MAJOR),
          "BFLOAT8_B/BFLOAT4_B output data format is not supported with ROW_MAJOR layout");
-@@ -1088,7 +1088,8 @@ static std::vector<Tensor> pool2d(
+@@ -1095,7 +1095,8 @@ static std::vector<Tensor> pool2d(
          (kernel_size[0] == input_h && kernel_size[1] == input_w) &&
          (padding_check[0] == 0 && padding_check[1] == 0 && padding_check[2] == 0 && padding_check[3] == 0) &&
          (dilation_h == 1 && dilation_w == 1) && !applied_shard_scheme.has_value() && batch_divisible_for_fast_path &&
@@ -358,7 +359,7 @@ diff --git ttnn/cpp/ttnn/operations/pool/generic/generic_pools.cpp ttnn/cpp/ttnn
  
      if (is_global_pool && pool_type == Pool2DType::AVG_POOL2D) {
          // Reduction needs interleaved input/output. The output is a tiny (1×1 spatial) tensor;
-@@ -1332,7 +1333,8 @@ Tensor avg_pool2d(
+@@ -1339,7 +1340,8 @@ Tensor avg_pool2d(
      bool reallocate_halo_output,
      const DataType dtype,
      const Layout output_layout,
@@ -368,7 +369,7 @@ diff --git ttnn/cpp/ttnn/operations/pool/generic/generic_pools.cpp ttnn/cpp/ttnn
      auto result = pool2d(
          input_tensor,
          Pool2DType::AVG_POOL2D,
-@@ -1343,7 +1345,7 @@ Tensor avg_pool2d(
+@@ -1350,7 +1352,7 @@ Tensor avg_pool2d(
          kernel_size,
          stride,
          padding,
@@ -393,7 +394,7 @@ diff --git ttnn/cpp/ttnn/operations/pool/generic/generic_pools.hpp ttnn/cpp/ttnn
 diff --git ttnn/cpp/ttnn/operations/pool/pool_utils.cpp ttnn/cpp/ttnn/operations/pool/pool_utils.cpp
 --- ttnn/cpp/ttnn/operations/pool/pool_utils.cpp
 +++ ttnn/cpp/ttnn/operations/pool/pool_utils.cpp
-@@ -155,6 +155,12 @@ FactoryParameters get_factory_parameters(
+@@ -159,6 +159,12 @@ FactoryParameters get_factory_parameters(
      tt::DataFormat index_format = datatype_to_dataformat_converter(index_dtype);
      tt::DataFormat output_data_format = datatype_to_dataformat_converter(output_dtype);
  
@@ -406,7 +407,7 @@ diff --git ttnn/cpp/ttnn/operations/pool/pool_utils.cpp ttnn/cpp/ttnn/operations
      uint32_t nbytes = datum_size(data_format);
      uint32_t index_nbytes = datum_size(index_format);
  
-@@ -163,7 +169,7 @@ FactoryParameters get_factory_parameters(
+@@ -167,7 +173,7 @@ FactoryParameters get_factory_parameters(
      // so the in_cb height must be equal to the TILE_HEIGHT, but for kernels spanning only one face we set the
      // face_r_dim to only tilize the necessary number of rows, thus we can make the in_cb height smaller
      uint32_t num_tilized_rows =
@@ -415,7 +416,7 @@ diff --git ttnn/cpp/ttnn/operations/pool/pool_utils.cpp ttnn/cpp/ttnn/operations
      uint32_t in_ntiles_c = (uint32_t)std::ceil((float)in_channels / num_shards_c / tt::constants::TILE_WIDTH);
      // Use ceiling division so WIDTH/BLOCK sharding with non-integer channels/core is handled
      // correctly — avoids false partial-tile detection when floor(channels/cores) < FACE_WIDTH.
-@@ -184,12 +190,13 @@ FactoryParameters get_factory_parameters(
+@@ -188,12 +194,13 @@ FactoryParameters get_factory_parameters(
          (in_channels / num_shards_c) % tt::constants::TILE_WIDTH != 0 &&
          (in_channels / num_shards_c) % tt::constants::TILE_WIDTH <= tt::constants::FACE_WIDTH;
      const uint32_t max_rows_for_reduction =

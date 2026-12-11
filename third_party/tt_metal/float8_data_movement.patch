@@ -23,15 +23,15 @@ diff --git tt_metal/api/tt-metalium/memory/tensor/tensor_types.hpp tt_metal/api/
 diff --git ttnn/cpp/ttnn/operations/core/to_layout/to_layout_op.cpp ttnn/cpp/ttnn/operations/core/to_layout/to_layout_op.cpp
 --- ttnn/cpp/ttnn/operations/core/to_layout/to_layout_op.cpp
 +++ ttnn/cpp/ttnn/operations/core/to_layout/to_layout_op.cpp
-@@ -19,6 +19,7 @@
- #include "ttnn/operations/core/core.hpp"
+@@ -20,6 +20,7 @@
  #include "ttnn/tensor/tensor_ops.hpp"
  #include "ttnn/types.hpp"
+ #include <tt-metalium/memory/tensor/tensor_types.hpp>
 +#include "ttnn/operations/data_movement/common/float8.hpp"
  
  namespace ttnn::operations::core::CMAKE_UNIQUE_NAMESPACE {
  namespace {
-@@ -96,6 +97,20 @@ Tensor to_layout_impl(
+@@ -99,6 +100,20 @@ Tensor to_layout_impl(
              raw, layout, DataType::UINT16, memory_config, sub_core_grids, static_cast<float>(pad_bits));
          return unchecked_reinterpret_dtype(converted, float_dtype);
      }
@@ -87,7 +87,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/common/common.cpp ttnn/cpp/ttn
  
  #include <algorithm>
  #include <array>
-@@ -757,9 +758,10 @@ uint32_t pack_scalar_into_uint32(DataType dtype, float value) {
+@@ -758,9 +759,10 @@ uint32_t pack_scalar_into_uint32(DataType dtype, float value) {
          case DataType::UINT32: return saturating_float_to_int<uint32_t>(std::trunc(value));
          // UINT8 truncates like the 32-bit integers and fills all four bytes.
          case DataType::UINT8: return saturating_float_to_int<uint8_t>(std::trunc(value)) * 0x01010101u;
@@ -195,8 +195,8 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/copy/device/copy_device_operat
 +        "ttnn.copy only supports float, bfloat, fp8_e4m3, fp8_e5m2, int32, uint32, uint16 and uint8 output tensors but "
 +        "got {}",
          operation_attributes.output_dtype);
-     TT_FATAL(input_tensor_a.storage_type() == StorageType::DEVICE, "Operands to copy need to be on device!");
-     TT_FATAL(input_tensor_a.is_allocated(), "Operands to copy need to be allocated in buffers on device!");
+     TT_FATAL(
+         ttnn::operations::data_movement::is_datacopy_safe_dtype_conversion(
 diff --git ttnn/cpp/ttnn/operations/data_movement/fill_pad/fill_pad.cpp ttnn/cpp/ttnn/operations/data_movement/fill_pad/fill_pad.cpp
 --- ttnn/cpp/ttnn/operations/data_movement/fill_pad/fill_pad.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/fill_pad/fill_pad.cpp
@@ -228,7 +228,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/pad/device/pad_device_operatio
 --- ttnn/cpp/ttnn/operations/data_movement/pad/device/pad_device_operation.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/pad/device/pad_device_operation.cpp
 @@ -6,6 +6,7 @@
- #include <tt-metalium/discovery/hal.hpp>
+ #include <tt-metalium/experimental/mesh_device_properties.hpp>
  #include <tt-metalium/utils/math.hpp>
  #include "pad_device_operation.hpp"
 +#include "ttnn/operations/data_movement/common/float8.hpp"
@@ -243,7 +243,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/pad/device/pad_device_operatio
  using ttnn::operations::data_movement::common_tm_bw_model;
  
  namespace {
-@@ -71,6 +73,13 @@ tt::tt_metal::operation::OpPerformanceModelGeneral<std::vector<Tensor>> PadDevic
+@@ -76,6 +78,13 @@ tt::tt_metal::operation::OpPerformanceModelGeneral<std::vector<Tensor>> PadDevic
  PadDeviceOperation::program_factory_t PadDeviceOperation::select_program_factory(
      const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
      const auto& input_tensor = tensor_args.input;
@@ -257,7 +257,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/pad/device/pad_device_operatio
      if (input_tensor.layout() == Layout::ROW_MAJOR) {
          if (input_tensor.is_sharded()) {
              if (can_use_sharded_optimized_factory(operation_attributes, input_tensor)) {
-@@ -159,13 +168,14 @@ void PadDeviceOperation::validate_on_program_cache_miss(
+@@ -164,13 +173,14 @@ void PadDeviceOperation::validate_on_program_cache_miss(
              input_tensor.dtype() == DataType::FLOAT32 || input_tensor.dtype() == DataType::BFLOAT16 ||
                  input_tensor.dtype() == DataType::INT32 || input_tensor.dtype() == DataType::UINT32 ||
                  input_tensor.dtype() == DataType::UINT16 || input_tensor.dtype() == DataType::FLOAT16 ||
@@ -285,7 +285,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/pad/device/pad_rm_reader_write
  using ttnn::operations::data_movement::pack_scalar_into_uint32;
  
  namespace {
-@@ -78,7 +79,7 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreDefaultProgra
+@@ -79,7 +80,7 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreDefaultProgra
          num_output_pages_in_row = tt::div_up(W_padded, output_shard_width);
      }
  
@@ -328,7 +328,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/repeat/repeat.cpp ttnn/cpp/ttn
  #include "ttnn/tensor/tensor_utils.hpp"
  #include "device/repeat_device_operation.hpp"
  #include "device/repeat_utils.hpp"
-@@ -671,6 +673,19 @@ ttnn::Tensor repeat(
+@@ -679,6 +681,19 @@ ttnn::Tensor repeat(
      namespace detail = operations::data_movement::detail;
      namespace repeat_codegen = operations::data_movement::repeat_codegen;
  
@@ -392,7 +392,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_program_facto
  
      uint32_t predicate_single_tile_size = tt::tile_size(predicate_data_format);
      uint32_t value_true_single_tile_size = tt::tile_size(value_true_data_format);
-@@ -1547,7 +1561,7 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
+@@ -1546,7 +1560,7 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
      auto is_32bit_format = [](tt::DataFormat format) {
          return format == tt::DataFormat::UInt32 || format == tt::DataFormat::Int32 || format == tt::DataFormat::Float32;
      };
@@ -401,7 +401,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_program_facto
  
      // A 32-bit DFB (Float32, Int32 or UInt32) unpacks straight to Dest (UnpackToDest).  Every other DFB
      // has no entry and takes the default path through SrcA / SrcB.
-@@ -1632,6 +1646,9 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
+@@ -1634,6 +1648,9 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
          (is_floating_point(predicate_tensor.dtype()) || operation_attributes.ternary_op_type == TernaryOpType::WHERE)) {
          sfpu_dtype = DataType::FLOAT32;
      }
@@ -414,15 +414,15 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_program_facto
 diff --git ttnn/cpp/ttnn/operations/eltwise/ternary/ternary.cpp ttnn/cpp/ttnn/operations/eltwise/ternary/ternary.cpp
 --- ttnn/cpp/ttnn/operations/eltwise/ternary/ternary.cpp
 +++ ttnn/cpp/ttnn/operations/eltwise/ternary/ternary.cpp
-@@ -6,6 +6,7 @@
- 
+@@ -10,6 +10,7 @@
+ #include <span>
  #include <utility>
  #include <variant>
 +#include <vector>
  #include <cstdint>
+ #include <mutex>
  
- #include "ttnn/operations/eltwise/binary/binary.hpp"
-@@ -16,6 +17,8 @@
+@@ -24,6 +25,8 @@
  #include "device/ternary_op_utils.hpp"
  #include "ttnn/operations/copy/typecast/typecast.hpp"
  #include "ttnn/operations/core/core.hpp"
@@ -431,8 +431,17 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/ternary/ternary.cpp ttnn/cpp/ttnn/op
  #include "ttnn/operations/data_movement/unsqueeze/unsqueeze.hpp"
  #include "ternary_composite_op.hpp"
  
-@@ -110,14 +113,27 @@ void validate_where_scalar_for_integer_tensor(float scalar, DataType tensor_dtyp
-         tensor_dtype);
+@@ -110,7 +113,7 @@ inline bool is_integer_dtype(DataType dtype) {
+ std::span<const DataType> supported_dtypes(TernaryOpType op_type) {
+     using enum DataType;
+     static constexpr std::array where_dtypes{
+-        BFLOAT16, FLOAT32, BFLOAT8_B, BFLOAT4_B, INT32, UINT32, UINT16, UINT8, FLOAT16};
++        BFLOAT16, FLOAT32, BFLOAT8_B, BFLOAT4_B, INT32, UINT32, UINT16, UINT8, FLOAT16, FP8_E4M3, FP8_E5M2};
+     // The LERP kernel has no UINT32 path: a UINT32 dispatch compiles but returns zeros.
+     static constexpr std::array lerp_dtypes{BFLOAT16, FLOAT32, BFLOAT8_B, BFLOAT4_B, INT32, UINT16, UINT8};
+     static constexpr std::array addcmul_dtypes{BFLOAT16, FLOAT32, BFLOAT8_B, INT32, UINT32};
+@@ -195,14 +198,27 @@ Tensor select_in_float32_then_cast(
+     return ttnn::typecast(selected, output.dtype(), output.memory_config(), output, sub_core_grids);
  }
  
 +// Float8 values are selected as bytes (ternary_program_factory.cpp), which the reader's broadcast helpers don't
@@ -458,6 +467,6 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/ternary/ternary.cpp ttnn/cpp/ttnn/op
      const std::optional<CoreRangeSet>& sub_core_grids) {
 +    const Tensor t_true = broadcast_float8_value(value_true, predicate, value_true, value_false);
 +    const Tensor t_false = broadcast_float8_value(value_false, predicate, value_true, value_false);
+     validate_dtypes(TernaryOpType::WHERE, {predicate.dtype(), t_true.dtype(), t_false.dtype()}, output);
      Tensor condition = predicate;
      auto broadcast_type = ttnn::operations::ternary::get_broadcast_type(
-         condition.logical_shape(), t_true.logical_shape(), t_false.logical_shape());

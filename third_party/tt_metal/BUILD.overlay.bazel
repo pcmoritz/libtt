@@ -147,9 +147,9 @@ genrule(
     name = "tt_metal_version_hpp",
     srcs = ["cmake/tt_metal_version.hpp.in"],
     outs = ["tt_metal/impl/version.hpp"],
-    cmd = "sed -e 's/@VERSION_SHA@/eaaac823501204d16ebc0149602ae53c21468600/' " +
-          "-e 's/@VERSION_HASH@/eaaac823/' " +
-          "-e 's/@VERSION_FULL@/eaaac823/' " +
+    cmd = "sed -e 's/@VERSION_SHA@/82a5752861fbc23ca6aa158ac23c9024e857d154/' " +
+          "-e 's/@VERSION_HASH@/82a57528/' " +
+          "-e 's/@VERSION_FULL@/82a57528/' " +
           "-e 's/@VERSION_DIRTY_CPP@/false/' $< > $@",
 )
 
@@ -433,6 +433,8 @@ genrule(
           "'    template <typename... Args> static void mesh_buffer_deallocated(Args&&...) noexcept {}' " +
           "'    template <typename... Args> static void global_semaphore_created(Args&&...) noexcept {}' " +
           "'    template <typename... Args> static void global_semaphore_reset(Args&&...) noexcept {}' " +
+          "'    template <typename... Args> static void mesh_socket_created(Args&&...) noexcept {}' " +
+          "'    template <typename... Args> static void host_socket_created(Args&&...) noexcept {}' " +
           "'    template <typename... Args> static void mesh_workload_created(Args&&...) noexcept {}' " +
           "'    template <typename... Args> static void mesh_workload_destroyed(Args&&...) noexcept {}' " +
           "'    template <typename... Args> static void mesh_workload_add_program(Args&&...) noexcept {}' " +
@@ -772,6 +774,8 @@ TT_METAL_RUNTIME_HDRS = glob(
         "tt_metal/impl/dispatch/**/*.h",
         "tt_metal/impl/dispatch/**/*.hpp",
         "tt_metal/impl/dispatch/**/*.tpp",
+        "tt_metal/impl/drisc_service/**/*.h",
+        "tt_metal/impl/drisc_service/**/*.hpp",
         "tt_metal/impl/event/**/*.h",
         "tt_metal/impl/event/**/*.hpp",
         "tt_metal/impl/event/**/*.tpp",
@@ -1209,6 +1213,8 @@ TT_FABRIC_SRCS = [
     "tt_metal/fabric/fabric_switch_manager.cpp",
     "tt_metal/fabric/fabric_telemetry_reader.cpp",
     "tt_metal/fabric/fabric_context.cpp",
+    "tt_metal/fabric/inter_domain.cpp",
+    "tt_metal/fabric/inter_domain_mesh.cpp",
     "tt_metal/fabric/fabric_builder_context.cpp",
     "tt_metal/fabric/fabric_mux_config.cpp",
     "tt_metal/fabric/fabric_mux_program_local_l1.cpp",
@@ -1285,8 +1291,9 @@ cc_library(
         "tt_metal/distributed/shm_resource_tracker.cpp",
         "tt_metal/distributed/system_mesh.cpp",
         "tt_metal/distributed/system_mesh_translation_map.cpp",
-        "tt_metal/distributed/experimental/command_list.cpp",
+        "tt_metal/distributed/command_list.cpp",
         "tt_metal/distributed/experimental/internal_cluster.cpp",
+        "tt_metal/distributed/experimental/mesh_device_ownership.cpp",
         "tt_metal/distributed/experimental/mesh_device_properties.cpp",
         "@//third_party/tt_xla:tt_metal_runtime_cold_stubs.cc",
         ":tt_metal_inspector_stub_source",
@@ -1386,6 +1393,11 @@ cc_library(
         "tt_metal/impl/dispatch/simple_trace_allocator.cpp",
         "tt_metal/impl/dispatch/system_memory_cq_interface.cpp",
         "tt_metal/impl/dispatch/system_memory_manager.cpp",
+        "tt_metal/impl/dispatch/cq_backing.cpp",
+        "tt_metal/impl/dispatch/host_cq.cpp",
+        "tt_metal/impl/drisc_service/drisc_core.cpp",
+        "tt_metal/impl/drisc_service/seat_lock.cpp",
+        "tt_metal/impl/drisc_service/service.cpp",
         "tt_metal/impl/dispatch/topology.cpp",
         "tt_metal/impl/dispatch/util/dispatch_settings.cpp",
         "tt_metal/impl/dispatch/worker_config_buffer.cpp",
@@ -1419,6 +1431,7 @@ cc_library(
         "tt_metal/impl/metal2_host_api/program_spec/validation/placement/work_unit.cpp",
         "tt_metal/impl/metal2_host_api/program_spec/validation/program_spec.cpp",
         "tt_metal/impl/metal2_host_api/program_spec/validation/resource/dfb.cpp",
+        "tt_metal/impl/metal2_host_api/program_spec/validation/resource/fabric_connection.cpp",
         "tt_metal/impl/metal2_host_api/program_spec/validation/resource/prefetcher_pipe.cpp",
         "tt_metal/impl/metal2_host_api/program_spec/validation/resource/resource.cpp",
         "tt_metal/impl/metal2_host_api/program_spec/validation/resource/scratchpad.cpp",
@@ -1428,6 +1441,7 @@ cc_library(
         "tt_metal/impl/metal2_host_api/program_spec/construction/construct_program.cpp",
         "tt_metal/impl/metal2_host_api/program_spec/construction/kernel_lowering.cpp",
         "tt_metal/impl/metal2_host_api/program_spec/construction/resource/dfb.cpp",
+        "tt_metal/impl/metal2_host_api/program_spec/construction/resource/fabric_connection.cpp",
         "tt_metal/impl/metal2_host_api/program_spec/construction/resource/prefetcher_pipe.cpp",
         "tt_metal/impl/metal2_host_api/program_spec/construction/resource/resource.cpp",
         "tt_metal/impl/metal2_host_api/program_spec/construction/resource/scratchpad.cpp",
@@ -1443,12 +1457,17 @@ cc_library(
         "tt_metal/impl/range_lockstep_allocation/memory_config.cpp",
         "tt_metal/impl/per_core_allocation/mesh_buffer.cpp",
         "tt_metal/impl/profiler/profiler.cpp",
+        "tt_metal/impl/profiler/dram_counters.cpp",
+        "tt_metal/impl/profiler/eth_counters.cpp",
+        "tt_metal/impl/profiler/eth_counters_blackhole_firmware.cpp",
+        "tt_metal/impl/profiler/host_capture.cpp",
         "tt_metal/impl/profiler/profiler_analysis.cpp",
         "tt_metal/impl/profiler/profiler_state_manager.cpp",
         "tt_metal/impl/profiler/tt_metal_profiler.cpp",
         "tt_metal/impl/program/dispatch.cpp",
         "tt_metal/impl/program/kernel_compile_utils.cpp",
         "tt_metal/impl/program/program.cpp",
+        "tt_metal/impl/program/kernel_config_buffer.cpp",
         "tt_metal/impl/program/program_allocation_support.cpp",
         "tt_metal/impl/program/slow_dispatch.cpp",
         "tt_metal/impl/program/program_descriptor_patching.cpp",
@@ -1460,6 +1479,7 @@ cc_library(
         "tt_metal/impl/tensor/byte_based_data_transfer_apis.cpp",
         "tt_metal/impl/tensor/distributed_tensor_apis.cpp",
         "tt_metal/impl/tensor/host_pad_apis.cpp",
+        "tt_metal/impl/tensor/host_to_tensor_spec_apis.cpp",
         # Encodes BFP tiles through impl/data_format/bfp_tile_encode.hpp, which needs MetalContext.
         "tt_metal/impl/tensor/host_tensor_factory.cpp",
         "tt_metal/impl/tensor/mesh_tensor.cpp",

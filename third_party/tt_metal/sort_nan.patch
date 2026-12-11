@@ -1,13 +1,14 @@
 diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h
 --- tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h
 +++ tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h
-@@ -788,19 +788,42 @@ inline void bitonic_topk_inc_x4_dest(std::uint32_t inc, bool cr) {
+@@ -787,19 +787,44 @@ inline void bitonic_topk_inc_x4_dest(std::uint32_t inc, bool cr) {
  // fused packed keys never take the comparator-stable path (their bf16 slab is widened into
  // 32-bit DEST by the same SrcA datacopy, which canonicalizes +-0 before the fuse -- silicon-probed).
  // Predicate: (x & 0x7FFFFFFF) == 0 (zero magnitude); action: x &= 0x7FFFFFFF (-> +0.0).
-+// With CANONICALIZE_NAN, every NaN except 0x7FFFFFFF also becomes the quiet NaN 0x7FC00000, so
-+// all NaNs form one tie class above +inf, as in stablehlo's sort comparators. Sort pads with
-+// 0x7FFFFFFF, which therefore stays above every canonical value. In 16-bit DEST (bfloat16 values) the
++// With CANONICALIZE_NAN, every NaN except 0x7FFFFFFF and 0xFFFFFFFF also becomes the quiet NaN 0x7FC00000,
++// so all NaNs form one tie class above +inf, as in stablehlo's sort comparators. Sort pads with
++// 0x7FFFFFFF (and a descending float32 sort with 0xFFFFFFFF), which therefore stays outside every
++// canonical value. In 16-bit DEST (bfloat16 values) the
 +// values go through the default float load and store, which widen them to and narrow them from fp32.
 +template <bool CANONICALIZE_NAN = false, bool IS_32BIT_DEST = true>
  inline void _topk_canonicalize_negzero_value_tiles_() {
@@ -34,9 +35,10 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_to
 -        TT_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_7, off);
 +        if constexpr (CANONICALIZE_NAN)
 +        {
-+            // NaN lanes: inf - |x| < 0. Of those, skip the padding word (x ^ 0x7FFFFFFF == 0).
++            // NaN lanes: inf - |x| < 0. Of those, skip the padding words (|x| ^ 0x7FFFFFFF == 0).
 +            TTI_SFPIADD(0, p_sfpu::LREG4, p_sfpu::LREG1, sfpi::SFPIADD_MOD1_ARG_2SCOMP_LREG_DST | sfpi::SFPIADD_MOD1_CC_LT0);
 +            TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG2, 0);
++            TTI_SFPAND(0, p_sfpu::LREG12, p_sfpu::LREG2, 0);
 +            TTI_SFPXOR(0, p_sfpu::LREG12, p_sfpu::LREG2, 0);
 +            TTI_SFPSETCC(0, p_sfpu::LREG2, 0, sfpi::SFPSETCC_MOD1_LREG_NE0);
 +            TTI_SFPMOV(0, p_sfpu::LREG5, p_sfpu::LREG0, 0);
@@ -46,7 +48,7 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_to
      }
      set_dst_write_addr(0);
      TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
-@@ -1549,10 +1572,12 @@ inline void calculate_topk_stamp_tile_rank_range(std::uint32_t dst_tile_index, s
+@@ -1558,10 +1583,12 @@ inline void calculate_topk_stamp_tile_rank_range(std::uint32_t dst_tile_index, s
      _topk_stamp_tile_rank_range_<largest, TAG_BITS>(dst_tile_index, rank_base);
  }
  
@@ -76,13 +78,14 @@ diff --git tt_metal/hw/ckernels/quasar/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.
 diff --git tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h
 --- tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h
 +++ tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h
-@@ -804,19 +804,42 @@ inline void bitonic_topk_inc_x4_dest(std::uint32_t inc, bool cr) {
+@@ -827,19 +827,44 @@ inline void bitonic_topk_inc_x4_dest(std::uint32_t inc, bool cr) {
  // fused packed keys never take the comparator-stable path (their bf16 slab is widened into
  // 32-bit DEST by the same SrcA datacopy, which canonicalizes +-0 before the fuse -- silicon-probed).
  // Predicate: (x & 0x7FFFFFFF) == 0 (zero magnitude); action: x &= 0x7FFFFFFF (-> +0.0).
-+// With CANONICALIZE_NAN, every NaN except 0x7FFFFFFF also becomes the quiet NaN 0x7FC00000, so
-+// all NaNs form one tie class above +inf, as in stablehlo's sort comparators. Sort pads with
-+// 0x7FFFFFFF, which therefore stays above every canonical value. In 16-bit DEST (bfloat16 values) the
++// With CANONICALIZE_NAN, every NaN except 0x7FFFFFFF and 0xFFFFFFFF also becomes the quiet NaN 0x7FC00000,
++// so all NaNs form one tie class above +inf, as in stablehlo's sort comparators. Sort pads with
++// 0x7FFFFFFF (and a descending float32 sort with 0xFFFFFFFF), which therefore stays outside every
++// canonical value. In 16-bit DEST (bfloat16 values) the
 +// values go through the default float load and store, which widen them to and narrow them from fp32.
 +template <bool CANONICALIZE_NAN = false, bool IS_32BIT_DEST = true>
  inline void _topk_canonicalize_negzero_value_tiles_() {
@@ -109,9 +112,10 @@ diff --git tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_
 -        TT_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_3, off);
 +        if constexpr (CANONICALIZE_NAN)
 +        {
-+            // NaN lanes: inf - |x| < 0. Of those, skip the padding word (x ^ 0x7FFFFFFF == 0).
++            // NaN lanes: inf - |x| < 0. Of those, skip the padding words (|x| ^ 0x7FFFFFFF == 0).
 +            TTI_SFPIADD(0, p_sfpu::LREG4, p_sfpu::LREG1, sfpi::SFPIADD_MOD1_ARG_2SCOMP_LREG_DST | sfpi::SFPIADD_MOD1_CC_LT0);
 +            TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG2, 0);
++            TTI_SFPAND(0, p_sfpu::LREG12, p_sfpu::LREG2, 0);
 +            TTI_SFPXOR(0, p_sfpu::LREG12, p_sfpu::LREG2, 0);
 +            TTI_SFPSETCC(0, p_sfpu::LREG2, 0, sfpi::SFPSETCC_MOD1_LREG_NE0);
 +            TTI_SFPMOV(0, p_sfpu::LREG5, p_sfpu::LREG0, 0);
@@ -121,7 +125,7 @@ diff --git tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_
      }
      set_dst_write_addr(0);
      TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
-@@ -1531,10 +1554,12 @@ inline void calculate_topk_stamp_tile_rank_range(std::uint32_t dst_tile_index, s
+@@ -1822,10 +1847,12 @@ inline void calculate_topk_stamp_tile_rank_range(std::uint32_t dst_tile_index, s
      _topk_stamp_tile_rank_range_<largest, TAG_BITS>(dst_tile_index, rank_base);
  }
  
@@ -195,28 +199,27 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/sort/device/kernels/compute/so
 diff --git ttnn/cpp/ttnn/operations/data_movement/sort/sort.cpp ttnn/cpp/ttnn/operations/data_movement/sort/sort.cpp
 --- ttnn/cpp/ttnn/operations/data_movement/sort/sort.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/sort/sort.cpp
-@@ -18,6 +18,7 @@
- #include "ttnn/tensor/tensor_utils.hpp"
- #include "ttnn/operations/data_movement/transpose/transpose.hpp"
+@@ -44,14 +44,16 @@ uint32_t next_power_of_two(uint32_t n) {
+     return power;
+ }
  
-+#include <bit>
- #include <numeric>
+-// Pad sentinel outranks every real value; FLOAT32 uses a max-magnitude NaN, UINT16 uses 0/65535, else ±inf.
+-// A real value equal to it (uint16 0/65535, fp32 0x7FFFFFFF/0xFFFFFFFF) can still tie and leak on unstable SingleCore.
++// Pad sentinel outranks every real value; FLOAT32 uses a max-magnitude NaN, UINT16 uses 0/65535, else the NaN
++// 0x7FFFFFFF ascending and -inf descending. The kernel folds every other NaN into 0x7FC00000, so ascending padding
++// sorts after NaNs, which sort after +inf. A real value equal to it (uint16 0/65535, fp32 0x7FFFFFFF/0xFFFFFFFF) can
++// still tie and leak on unstable SingleCore.
+ float sort_pad_value(DataType dtype, bool descending) {
+     switch (dtype) {
+         case DataType::UINT16: return descending ? 0.0f : 65535.0f;
+         case DataType::FLOAT32:
+             return descending ? std::bit_cast<float>(0xFFFFFFFFU) : std::bit_cast<float>(0x7FFFFFFFU);
+-        default: return descending ? -std::numeric_limits<float>::infinity() : std::numeric_limits<float>::infinity();
++        default: return descending ? -std::numeric_limits<float>::infinity() : std::bit_cast<float>(0x7FFFFFFFU);
+     }
+ }
  
- namespace ttnn::operations::data_movement {
-@@ -80,8 +81,11 @@ Tensor pre_sort_transform_tensor(
-     // sort dimension.  In practice the primary use case (position indices
-     // bounded well below 65535) is not affected, but full-range UINT16 inputs
-     // may see incorrect indices for tied values at the boundary.
-+    //
-+    // Ascending float padding is the NaN 0x7FFFFFFF rather than +inf: the kernel folds every other
-+    // NaN into 0x7FC00000, so padding sorts after NaNs, which sort after +inf.
-     const bool is_uint16_input = (input_tensor.dtype() == DataType::UINT16);
--    const float pad_ascending = is_uint16_input ? 65535.0f : std::numeric_limits<float>::infinity();
-+    const float pad_ascending = is_uint16_input ? 65535.0f : std::bit_cast<float>(0x7FFFFFFFu);
-     const float pad_descending = is_uint16_input ? 0.0f : -std::numeric_limits<float>::infinity();
-     const float pad_fill = descending ? pad_descending : pad_ascending;
- 
-@@ -380,14 +384,25 @@ std::vector<Tensor> sort(
+@@ -389,14 +391,25 @@ std::vector<Tensor> sort(
                                         ? ttnn::to_memory_config(input_tensor, ttnn::DRAM_MEMORY_CONFIG)
                                         : input_tensor;
  
@@ -249,7 +252,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/sort/sort.cpp ttnn/cpp/ttnn/op
  
      Tensor padded_input_tensor =
          dm::pre_sort_transform_tensor(transform_input, dim, is_dim_last_idx, is_rank_le_4d, descending);
-@@ -408,7 +423,7 @@ std::vector<Tensor> sort(
+@@ -417,7 +430,7 @@ std::vector<Tensor> sort(
          const auto& out1 = std::get<1>(*optional_output_tensors);
          const bool values_layout_match = (out0.layout() == padded_input_tensor.layout());
          const bool indices_layout_match = (out1.layout() == padded_input_tensor.layout());
@@ -258,7 +261,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/sort/sort.cpp ttnn/cpp/ttnn/op
          if (!preallocated_layout_mismatch) {
              const auto canonicalize_output = [&](const Tensor& t) {
                  return dm::pre_sort_transform_tensor(t, dim, is_dim_last_idx, is_rank_le_4d, descending);
-@@ -421,13 +436,20 @@ std::vector<Tensor> sort(
+@@ -430,13 +443,20 @@ std::vector<Tensor> sort(
      // pre_sort_transform_tensor always moves the sort dimension to position -1,
      // so the device op always sorts along the last dimension.
      auto sorted_tensors = ttnn::prim::sort(

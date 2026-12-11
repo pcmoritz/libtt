@@ -65,7 +65,7 @@ diff --git tt_metal/hw/inc/api/compute/eltwise_unary/bitwise_not.h tt_metal/hw/i
 diff --git ttnn/cpp/ttnn/operations/eltwise/unary/common/unary_op_utils.cpp ttnn/cpp/ttnn/operations/eltwise/unary/common/unary_op_utils.cpp
 --- ttnn/cpp/ttnn/operations/eltwise/unary/common/unary_op_utils.cpp
 +++ ttnn/cpp/ttnn/operations/eltwise/unary/common/unary_op_utils.cpp
-@@ -761,7 +761,12 @@ std::pair<std::string, std::string> get_op_init_and_func_parameterized(
+@@ -892,7 +892,12 @@ std::pair<std::string, std::string> get_op_init_and_func_parameterized(
  std::pair<std::string, std::string> get_op_init_and_func_default(
      UnaryOpType op_type, std::string idst, std::optional<DataType> input_dtype) {
      switch (op_type) {
@@ -77,12 +77,12 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/unary/common/unary_op_utils.cpp ttnn
 +            }
 +            return {"bitwise_not_tile_init();", fmt::format("bitwise_not_tile({});", idst)};
          case UnaryOpType::RECIP: return {"recip_tile_init();", fmt::format("recip_tile({});", idst)};
-         case UnaryOpType::GELU: return {"gelu_tile_init();", fmt::format("gelu_tile({});", idst)};
+         case UnaryOpType::GELU: return {"gelu_tile_init<0u>();", fmt::format("gelu_tile<0u>({});", idst)};
          case UnaryOpType::GELU_TANH: return {"gelu_tanh_tile_init();", fmt::format("gelu_tanh_tile({});", idst)};
 diff --git ttnn/cpp/ttnn/operations/eltwise/unary/device/unary_device_operation.cpp ttnn/cpp/ttnn/operations/eltwise/unary/device/unary_device_operation.cpp
 --- ttnn/cpp/ttnn/operations/eltwise/unary/device/unary_device_operation.cpp
 +++ ttnn/cpp/ttnn/operations/eltwise/unary/device/unary_device_operation.cpp
-@@ -73,7 +73,8 @@ bool unary_op_supports_integer_dtype(UnaryOpType op_type, DataType dtype) {
+@@ -80,7 +80,8 @@ bool unary_op_supports_integer_dtype(UnaryOpType op_type, DataType dtype) {
          case UnaryOpType::RIGHT_SHIFT:
          case UnaryOpType::SQUARE: return is_int32_uint32_uint16(dtype);
  

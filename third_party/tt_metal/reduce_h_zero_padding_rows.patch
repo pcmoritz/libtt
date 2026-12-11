@@ -132,7 +132,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/welford_reduce_prog
 diff --git ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp
 --- ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp
 +++ ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp
-@@ -711,6 +711,18 @@ Tensor reduce(
+@@ -795,13 +795,26 @@ Tensor reduce(
                                                    is_bitwise_reduce_type(reduce_type)
                                                ? ttnn::PadValue{std::bit_cast<uint32_t>(pad_value)}
                                                : ttnn::PadValue{pad_value};
@@ -149,9 +149,8 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp ttn
 +        dim.size() == 1 && dim[0] == in_rank - 1 &&
 +        input_tensor_arg.logical_shape()[-1] % input_tensor_arg.tensor_spec().tile().get_width() == 0;
      auto input_tensor = input_tensor_arg;
-     // MX (Quasar) inputs run the tiled H / W reduce kernels like bf16 (the unpacker expands MX to Float16_b).
-     // What is not wired for MX tiles is rejected here: fill_implicit_tile_padding (the fill kernel does not know
-@@ -732,7 +744,8 @@ Tensor reduce(
+     // MX inputs never get here: the MX block at the top of this function returns for every MX TILE input, and MX
+     // tensors cannot exist in ROW_MAJOR.
      // Tile padding only reaches valid outputs when H or W is reduced, or through a block-float shared exponent.
      const bool reduces_h_or_w =
          dim.empty() || std::any_of(dim.begin(), dim.end(), [&](int d) { return d >= rank - 2; });

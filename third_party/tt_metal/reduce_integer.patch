@@ -24,10 +24,10 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_re
 +    }
 +}
 +
- // Tile-layout address tables for the manual column MAX/MIN reduce path (calculate_reduce_max_min_uint16).
+ // Tile-layout address tables shared by both manual column MAX/MIN reduce paths
+ // (calculate_reduce_max_min_uint16 and calculate_reduce_max_min_int32_col).
  // Hoisted to file scope alongside the other reduce kernels for consistency.
- //   COL_REDUCE_ODD_COLUMNS:    dest-word offset between the even- and odd-column halves of a face.
-@@ -288,7 +307,7 @@ inline void perform_reduce_col_sum_avg() {
+@@ -289,7 +308,7 @@ inline void perform_reduce_col_sum_avg() {
  
              // Step 2: Cross-face addition. Unlike the old approach where only position 0 of the
              // cross-face sum was meaningful, here ALL 4 positions carry useful partial sums.
@@ -36,7 +36,7 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_re
  
              // Result of column reduction now stored in LREG0 as 4 partial sums
              // Step 3: Transpose to rearrange the 4 partial sums for final reduction
-@@ -557,10 +576,28 @@ enum class RowFold {
+@@ -703,10 +722,28 @@ enum class RowFold {
      FloatAdd,
      IntAdd,
      MinMax,
@@ -66,7 +66,7 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_re
   */
  template <RowFold fold, std::uint32_t dst, std::uint32_t src>
  inline void row_fold() {
-@@ -568,6 +605,12 @@ inline void row_fold() {
+@@ -714,6 +751,12 @@ inline void row_fold() {
          TTI_SFPADD(dst, p_sfpu::LCONST_1, src, dst, 0);
      } else if constexpr (fold == RowFold::IntAdd) {
          TTI_SFPIADD(0, src, dst, sfpi::SFPIADD_MOD1_CC_NONE);
@@ -79,7 +79,7 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_re
      } else {
          TTI_SFPSWAP(0, dst, src, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
      }
-@@ -1046,7 +1089,12 @@ inline void perform_reduce_row_max_min(std::uint32_t block_ct_dim, std::uint32_t
+@@ -1257,7 +1300,12 @@ inline void perform_reduce_row_max_min(std::uint32_t block_ct_dim, std::uint32_t
   * @param tile_row_base Base address of the first tile in this row of tiles
   * @param block_ct_dim Number of tiles along x axis of tensor (column tiles)
   */
@@ -93,7 +93,7 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_re
  inline void sum_first_columns_across_tiles(
      std::uint32_t tile_row_base, std::uint32_t block_ct_dim, RowAvgReciprocal recip = {}) {
      constexpr bool is_integer_mode =
-@@ -1084,10 +1132,10 @@ inline void sum_first_columns_across_tiles(
+@@ -1295,10 +1343,10 @@ inline void sum_first_columns_across_tiles(
  
              // Add LREG4-7 into LREG0-3
              if constexpr (is_integer_mode) {
@@ -108,7 +108,7 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_re
              } else {
                  TTI_SFPADD(p_sfpu::LREG0, p_sfpu::LCONST_1, p_sfpu::LREG4, p_sfpu::LREG0, 0);
                  TTI_SFPADD(p_sfpu::LREG1, p_sfpu::LCONST_1, p_sfpu::LREG5, p_sfpu::LREG1, 0);
-@@ -1125,15 +1173,15 @@ inline void sum_first_columns_across_tiles(
+@@ -1336,15 +1384,15 @@ inline void sum_first_columns_across_tiles(
  template <PoolType pool_type, InstrModLoadStore INSTRUCTION_MODE, bool clear_high_bits, bool pack_low16>
  inline void perform_reduce_row_sum_avg(std::uint32_t block_ct_dim, std::uint32_t block_rt_dim) {
      static_assert(
@@ -127,16 +127,16 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_re
      const RowAvgReciprocal recip = is_avg ? make_row_avg_reciprocal(32u * block_ct_dim) : RowAvgReciprocal{};
  
      // When there is a single column tile, the per-tile store is the final packer-visible result and must
-@@ -1160,7 +1208,7 @@ inline void perform_reduce_row_sum_avg(std::uint32_t block_ct_dim, std::uint32_t
- 
-         // Step 2: Sum column 0 from all tiles in this row into tile 0's column 0
-         if (block_ct_dim > 1) {
--            sum_first_columns_across_tiles<INSTRUCTION_MODE, clear_high_bits, pack_low16, is_avg>(
-+            sum_first_columns_across_tiles<INSTRUCTION_MODE, clear_high_bits, pack_low16, is_avg, pool_type>(
-                 tile_row_offset, block_ct_dim, recip);
-         }
+@@ -1380,7 +1428,7 @@ inline void perform_reduce_row_sum_avg(std::uint32_t block_ct_dim, std::uint32_t
      }
-@@ -1324,17 +1372,17 @@ inline void init_reduce_sum_avg() {
+ 
+     for (std::uint32_t i = 0; i < block_rt_dim; i++) {
+-        sum_first_columns_across_tiles<INSTRUCTION_MODE, clear_high_bits, pack_low16, is_avg>(
++        sum_first_columns_across_tiles<INSTRUCTION_MODE, clear_high_bits, pack_low16, is_avg, pool_type>(
+             ROWS_PER_TILE * block_ct_dim * i, block_ct_dim, recip);
+     }
+ }
+@@ -1548,17 +1596,17 @@ inline void init_reduce_sum_avg() {
      if constexpr (is_integer_mode) {
          load_replay_buf(0, 9, [] {
              // Full reduce (positions 0-5): interleaved upper/lower face summation
@@ -163,7 +163,7 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_re
          });
      } else {
          load_replay_buf(0, 9, [] {
-@@ -1590,11 +1638,13 @@ inline void calculate_reduce_sum_avg(std::uint32_t block_ct_dim, std::uint32_t b
+@@ -1984,11 +2032,13 @@ inline void calculate_reduce_sum_avg(std::uint32_t block_ct_dim, std::uint32_t b
      static_assert(
          reduce_dim == ReduceDim::REDUCE_COL ||
              (reduce_dim == ReduceDim::REDUCE_ROW &&
@@ -181,7 +181,7 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_re
  
      // Supported instruction modes for SFPU reduce sum/avg (integer and float)
      constexpr bool is_supported_reduce_instr_mode =
-@@ -1926,7 +1976,7 @@ inline void init_reduce(std::uint32_t block_ct_dim = 1) {
+@@ -2325,7 +2375,7 @@ inline void init_reduce(std::uint32_t block_ct_dim = 1) {
              // above, for both column and row reduce.
              init_reduce_max_min<INSTRUCTION_MODE, pool_type, false>(block_ct_dim);
          }
@@ -190,7 +190,7 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_re
          init_reduce_sum_avg<INSTRUCTION_MODE, pool_type>();
      } else {
          static_assert(
-@@ -1973,8 +2023,8 @@ inline void calculate_reduce(
+@@ -2372,8 +2422,8 @@ inline void calculate_reduce(
          reduce_dim == ReduceDim::REDUCE_COL ||
              (reduce_dim == ReduceDim::REDUCE_ROW &&
               (pool_type == PoolType::SUM || pool_type == PoolType::MAX || pool_type == PoolType::MIN ||
@@ -201,7 +201,7 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_re
      static_assert(
          is_supported_reduce_format(format),
          "Unsupported data format. Supported formats: Int32, UInt32, UInt16, Float32, Float16_b");
-@@ -2062,7 +2112,7 @@ inline void calculate_reduce(
+@@ -2457,7 +2507,7 @@ inline void calculate_reduce(
              calculate_reduce_max_min<pool_type, reduce_dim, INSTRUCTION_MODE, false, pack_low16>(block_rt_dim);
  #endif
          }
@@ -213,7 +213,7 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_re
 diff --git tt_metal/hw/inc/api/compute/compute_kernel_api.h tt_metal/hw/inc/api/compute/compute_kernel_api.h
 --- tt_metal/hw/inc/api/compute/compute_kernel_api.h
 +++ tt_metal/hw/inc/api/compute/compute_kernel_api.h
-@@ -818,16 +818,24 @@ ALWI void sfpu_reduce(uint32_t idst, uint32_t ct_dim = 1, uint32_t rt_dim = 1) {
+@@ -824,16 +824,24 @@ ALWI void sfpu_reduce(uint32_t idst, uint32_t ct_dim = 1, uint32_t rt_dim = 1) {
      static_assert(
          reduce_dim == ReduceDim::REDUCE_COL ||
              (reduce_dim == ReduceDim::REDUCE_ROW &&
@@ -242,7 +242,7 @@ diff --git tt_metal/hw/inc/api/compute/compute_kernel_api.h tt_metal/hw/inc/api/
  
      // This kernel is optimized for 32x32 tiles and uses RC_custom vector mode for custom reduction
  #ifdef ARCH_QUASAR
-@@ -867,8 +875,12 @@ template <PoolType pool_type, DataFormat format, bool is_fp32_dest_acc_en = DST_
+@@ -873,8 +881,12 @@ template <PoolType pool_type, DataFormat format, bool is_fp32_dest_acc_en = DST_
  ALWI void sfpu_reduce_init() {
      static_assert(
          pool_type == PoolType::SUM || pool_type == PoolType::AVG || pool_type == PoolType::MAX ||
@@ -407,7 +407,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op.cpp ttnn/
              case tt::tt_metal::ReduceOpMath::MIN: return ttnn::PadValue{uint32_t{0x7FFFFFFF}};  // INT32_MAX
              default: return ttnn::PadValue{uint32_t{0}};
          }
-@@ -333,7 +339,7 @@ Tensor reduce(
+@@ -340,7 +346,7 @@ Tensor reduce(
          ((ttnn::prim::is_int_reduce_dtype(prepared_input.dtype()) &&
            (reduce_math == tt::tt_metal::ReduceOpMath::MAX || reduce_math == tt::tt_metal::ReduceOpMath::SUM ||
             reduce_math == tt::tt_metal::ReduceOpMath::MIN)) ||
@@ -419,7 +419,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op.cpp ttnn/
 diff --git ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp
 --- ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp
 +++ ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp
-@@ -96,20 +96,36 @@ std::pair<ttsl::SmallVector<int>, ttsl::SmallVector<int>> split_height_width_dim
+@@ -126,20 +126,36 @@ std::pair<ttsl::SmallVector<int>, ttsl::SmallVector<int>> split_height_width_dim
      return {non_height_width_dims, height_width_dims};
  }
  
@@ -459,7 +459,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp ttn
          }
          if (reduce_type == reduction_common::ReduceType::Min) {
              return std::bit_cast<float>(static_cast<uint32_t>(0x7FFFFFFFu));  // INT32_MAX
-@@ -226,10 +242,12 @@ static Tensor reduce_impl(
+@@ -270,10 +286,12 @@ static Tensor reduce_impl(
                      if (transpose) {
                          output_tensor = ttnn::transpose(output_tensor, i_dim, -2, memory_config, transpose_pad_value);
                          reduce_dim = rank - 2;
@@ -474,7 +474,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp ttn
                              // A ROW_MAJOR tensor has no tile padding yet. The reduce tilizes it with UINT32_MAX.
                              output_tensor = ttnn::fill_implicit_tile_padding(
                                  output_tensor, ttnn::PadValue{std::bit_cast<uint32_t>(pad_value)});
-@@ -273,7 +291,8 @@ static Tensor reduce_impl(
+@@ -318,7 +336,8 @@ static Tensor reduce_impl(
          };
          constexpr bool linear_type = reduce_type == reduction_common::ReduceType::Sum ||
                                       reduce_type == reduction_common::ReduceType::Max ||
@@ -484,10 +484,10 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp ttn
          if (dim.size() == 1 || linear_type) {
              output_tensor = reduce_nd_loop(/*use_reduce_type=*/true, scalar);
          } else if constexpr (reduce_type == reduction_common::ReduceType::Mean) {
-@@ -364,6 +383,16 @@ static Tensor reduce_impl(
-                 sub_core_grids,
+@@ -411,6 +430,16 @@ static Tensor reduce_impl(
                  /*negate=*/false,
-                 /*fast_and_approximate_mode=*/fast_and_approximate_mode);
+                 /*fast_and_approximate_mode=*/fast_and_approximate_mode,
+                 output_layout);
 +        } else if constexpr (is_bitwise_reduce_type(reduce_type)) {
 +            output_tensor = ttnn::operations::reduction::generic::detail::reduce(
 +                input_tensor,
@@ -501,7 +501,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp ttn
          } else {
              TT_THROW("Unsupported reduction operation");
          }
-@@ -675,7 +704,8 @@ Tensor reduce(
+@@ -762,7 +791,8 @@ Tensor reduce(
      bool is_tiled = input_tensor_arg.layout() == TILE_LAYOUT;
      // For INT32/UINT32 the pad sentinel is carried as a raw bit pattern (see get_pad_value); pass it through
      // PadValue's integer arm so fill_pad reinterprets the bits rather than decoding numerically.
@@ -511,8 +511,8 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp ttn
                                                ? ttnn::PadValue{std::bit_cast<uint32_t>(pad_value)}
                                                : ttnn::PadValue{pad_value};
      auto input_tensor = input_tensor_arg;
-@@ -943,6 +973,36 @@ Tensor min(
-         fast_and_approximate_mode);
+@@ -1083,6 +1113,36 @@ Tensor min(
+         output_layout);
  }
  
 +Tensor reduce_bitwise_and(
@@ -551,9 +551,9 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp ttn
 diff --git ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.hpp ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.hpp
 --- ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.hpp
 +++ ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.hpp
-@@ -78,6 +78,28 @@ Tensor min(
-     // When false (default), fp32 min runs on the accurate SFPU path; true selects the faster tf32 FPU path.
-     bool fast_and_approximate_mode = false);
+@@ -85,6 +85,28 @@ Tensor min(
+     // See ttnn::sum above.
+     const std::optional<Layout>& output_layout = std::nullopt);
  
 +// Bitwise and, or and xor reductions of INT32 and UINT32 tensors (Blackhole).
 +Tensor reduce_bitwise_and(

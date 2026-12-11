@@ -832,8 +832,8 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/
 +        cb_r2c_w2.reserve_back(w2_tiles_per_block);
 +    }
      cb_r2c_w2.push_back(w2_tiles_per_block);
- }
  
+     // The custom VC programmed into the read cmd buf's NOC_CTRL persists across kernel launches; restore the
 diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/dm1.cpp ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/dm1.cpp
 --- ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/dm1.cpp
 +++ ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/dm1.cpp
@@ -3869,7 +3869,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_comp
  
          const auto& combine_core_range_set = std::get<combine_core_range_set_return_index>(core_ret);
  
-@@ -385,17 +399,30 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+@@ -387,17 +401,30 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
           all_worker_cores_range_set,
           combine_cores,
           tilize_bounding_box,
@@ -3902,7 +3902,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_comp
  
      // FullCcl/SingleDevice build the fused combine kernels. SingleCluster builds none and dm1 writes
      // the final output itself. ComputeOnly builds none and stops at the matmul output.
-@@ -413,12 +440,25 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+@@ -415,12 +442,25 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
          expected_matmul_n,
          matmul_num_cores);
      const uint32_t a2a_cb_pages = moe_ring::a2a_exchange_tiles(intermediate_tiles, matmul_num_cores);
@@ -3928,7 +3928,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_comp
  
      const uint32_t tilize_bounding_box_num_cores = tilize_bounding_box.size();
      const uint32_t matmul_bounding_box_num_cores = matmul_bounding_box.size();
-@@ -486,12 +526,7 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+@@ -488,12 +528,7 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
      // Drain-sync core then signals to non-drain-sync core that they can begin sending the next chunk.
      auto tilize_chunk_ready_semaphore_id = add_semaphore_descriptor(desc, tilize_core_range_set, INVALID);
  
@@ -3942,7 +3942,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_comp
      auto initial_gather_semaphore_id = add_semaphore_descriptor(desc, tilize_core_range_set, INVALID);
  
      //-------------------------------------------------------------------------
-@@ -501,7 +536,9 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+@@ -503,7 +538,9 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
      // Create semaphores for ring synchronization between cores
      // Each core will have a semaphore that its predecessor will signal
      // reuse the same semaphore location for signaling combine cores that per expert data is available
@@ -3953,7 +3953,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_comp
  
      //-------------------------------------------------------------------------
      // Tilize and Matmul semaphores
-@@ -511,13 +548,28 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+@@ -513,13 +550,28 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
      // Tilize drain-sync core signals to matmul cores that final metadata results are ready
      auto metadata_ready_semaphore_id = add_semaphore_descriptor(desc, tilize_matmul_core_range_set, INVALID);
  
@@ -3986,7 +3986,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_comp
      //-------------------------------------------------------------------------
      // Tilize/MatMul and Combine sync semaphore
      //-------------------------------------------------------------------------
-@@ -532,14 +584,14 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+@@ -534,14 +586,14 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
      // tilize_reader still calls get_semaphore() on it (a local L1 address lookup), so we still need
      // it to be allocated on at least the matmul core range set.
      const auto tilize_combine_sync_semaphore_id = add_semaphore_descriptor(
@@ -4003,7 +4003,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_comp
  
      //-------------------------------------------------------------------------
      // Tilize work split
-@@ -580,6 +632,12 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+@@ -582,6 +634,12 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
      // All cores (not just Tilize and Matmul)
      const CoreRangeSet shard_cores = tilize_output_tensor.memory_config().shard_spec()->grid;
      const uint32_t shared_cb_num_pages = output_pages / shard_cores.num_cores();
@@ -4016,7 +4016,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_comp
  
      push_cb(
          desc,
-@@ -660,16 +718,37 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+@@ -662,16 +720,37 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
          std::max(tilize_units_per_core_work_group_1, tilize_units_per_core_work_group_2) *
          tilize_subtoken_bytes_aligned;
  
@@ -4063,7 +4063,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_comp
  
      // Assume indices tensor is sharded in L1
      push_cb(
-@@ -703,8 +782,7 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+@@ -705,8 +784,7 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
  
      // Tilize input buffer: holds subtokens for tokens_per_chunk tokens
      // Each tilize core reads its subtoken portion of incoming tokens
@@ -4073,7 +4073,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_comp
      push_cb(
          desc,
          tilize_input_cb_id,
-@@ -713,26 +791,6 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+@@ -715,26 +793,6 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
          tokens_per_chunk,
          tilize_input_data_format);
  
@@ -4100,7 +4100,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_comp
      // BRISC's per-expert token counts to communicate to NCRISC
      // Single page containing counts for all experts
      push_cb(
-@@ -743,32 +801,72 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+@@ -745,32 +803,72 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
          1,
          tt::DataFormat::UInt32);
  
@@ -4197,7 +4197,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_comp
      push_cb(
          desc,
          remote_counts_cb_id,
-@@ -803,9 +901,10 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+@@ -805,9 +903,10 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
          ----------------------------------------------------------------------------------------------------------
          | cb_s2c_in      | CBIndex::c_0 | Float16_b | true  | (shared)  | 448 | 180 | Shared output buf          |
          | cb_r2c_w0      | CBIndex::c_3 | Bfp4_b    | true  | slots*2*t |  84 |  84 | 3 blocks W0/W1 + W2 (txn=  |
@@ -4210,7 +4210,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_comp
          | cb_s2c_in2     | CBIndex::c_6 | Float16_b | true  | a2a*cores |  72 |  96 | Ring A2A activation        |
          | cb_w2c_md      | CBIndex::c_7 | UInt32    | false | 2         |   — |   — | Metadata (token counts)    |
          ----------------------------------------------------------------------------------------------------------
-@@ -813,19 +912,115 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+@@ -815,19 +914,115 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
          so LLK fifo_* fields (16 B words; circular_buffer_constants.h) are non-zero on compute push/pop.
      */
  
@@ -4335,7 +4335,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_comp
          {"cb_w2c_md", tt::CBIndex::c_7, tt::DataFormat::UInt32, false, 2},
      };
      if (args.has_bias) {
-@@ -837,23 +1032,53 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+@@ -839,23 +1034,53 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
      for (const auto& [name, index, data_format, is_tile, tiles_per_cb] : matmul_cb_specs0) {
          const uint32_t bytes_per_tile =
              is_tile ? tt::tile_size(data_format) : non_tile_cb_page_size(data_format, l1_alignment);
@@ -4394,7 +4394,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_comp
      //-------------------------------------------------------------------------
      // Tilize kernels
      //-------------------------------------------------------------------------
-@@ -918,6 +1143,7 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+@@ -920,6 +1145,7 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
          {"mapping_pages", tilize_mapping_pages},
          {"scores_pages", tilize_input_scores_pages},
          {"shared_cb_num_pages", shared_cb_num_pages},
@@ -4402,7 +4402,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_comp
  
          // Page sizes
          {"input_page_size", tilize_input_page_size},
-@@ -995,11 +1221,26 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+@@ -997,11 +1223,26 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
          // Semaphores
          {"partial_metadata_ready_semaphore_id", tilize_partial_metadata_ready_semaphore_id},
          {"metadata_ready_semaphore_id", metadata_ready_semaphore_id},
@@ -4431,7 +4431,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_comp
          // Tilize -> combine: drain core signals combine when metadata is ready.
          // In ComputeOnly mode the increment is gated off in the kernel via the compute_only CT arg.
          // combine_cores is still computed in ComputeOnly mode so combine_cores[0] is valid here.
-@@ -1009,9 +1250,11 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+@@ -1011,9 +1252,11 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
  
          // Bypass selective_reduce_combine path entirely (1=skip combine semaphore inc/wait/set).
          {"compute_only", args.path == MoEComputePath::ComputeOnly ? 1u : 0u},
@@ -4446,7 +4446,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_comp
  
      std::vector<uint32_t> tilize_compile_time_args = {};
      tt::tt_metal::TensorAccessorArgs(tilize_input_tensor.buffer()).append_to(tilize_compile_time_args);
-@@ -1024,6 +1267,80 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+@@ -1026,6 +1269,80 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
          .append_to(tilize_compile_time_args);
      tt::tt_metal::TensorAccessorArgs(tilize_e_t_output_tensor.buffer()).append_to(tilize_compile_time_args);
  
@@ -4527,7 +4527,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_comp
      // kTilizeReaderKernelIdx, then kTilizeWriterKernelIdx.
      TT_FATAL(desc.kernels.size() == kTilizeReaderKernelIdx, "tilize reader kernel index drifted");
      desc.kernels.push_back(tt::tt_metal::KernelDescriptor{
-@@ -1031,6 +1348,7 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+@@ -1033,6 +1350,7 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
          .core_ranges = tilize_core_range_set,
          .compile_time_args = tilize_compile_time_args,
          .named_compile_time_args = tilize_named_compile_time_args,
@@ -4535,7 +4535,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_comp
          .opt_level = tt::tt_metal::KernelBuildOptLevel::O2,
          .config =
              tt::tt_metal::DataMovementConfigDescriptor{
-@@ -1046,6 +1364,7 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+@@ -1048,6 +1366,7 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
          .core_ranges = tilize_core_range_set,
          .compile_time_args = tilize_compile_time_args,
          .named_compile_time_args = tilize_named_compile_time_args,
@@ -4543,7 +4543,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_comp
          .opt_level = tt::tt_metal::KernelBuildOptLevel::O2,
          .config =
              tt::tt_metal::DataMovementConfigDescriptor{
-@@ -1063,6 +1382,7 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+@@ -1065,6 +1384,7 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
          {"tokens_per_chunk", tokens_per_chunk},
          {"max_tiles_per_local_chunk", max_tiles_per_local_chunk},
          {"shared_cb_num_pages", shared_cb_num_pages},
@@ -4551,7 +4551,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_comp
      };
  
      // kTilizeComputeKernelIdx. Reader and writer are pushed before compute.
-@@ -1071,6 +1391,7 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+@@ -1073,6 +1393,7 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
          .kernel_source = "ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/tilize_compute.cpp",
          .core_ranges = tilize_core_range_set,
          .named_compile_time_args = std::move(compute_tilize_named_compile_time_args),
@@ -4559,7 +4559,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_comp
          .config = tt::tt_metal::ComputeConfigDescriptor{},
      });
  
-@@ -1168,7 +1489,8 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+@@ -1170,7 +1491,8 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
      for (uint32_t i = 0; i < tilize_num_cores; i++) {
          // First tilize core is the drain tilize core (has indices/scores sharded to it)
          tilize_runtime_args[is_drain_tilize_core_idx] = (i == 0) ? 1 : 0;
@@ -4569,7 +4569,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_comp
  
          // Initial split mcast cores
          CoreCoord initial_mcast_gather_core_physical =
-@@ -1354,12 +1676,19 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+@@ -1356,12 +1678,19 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
          {"has_bias", args.has_bias ? 1u : 0u},
          {"num_cores", static_cast<uint32_t>(matmul_num_cores)},
          {"num_banks", num_dram_banks},
@@ -4590,7 +4590,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_comp
          {"per_expert_total_tokens_cb_id", per_expert_total_tokens_cb_id},
          {"tokens_per_chunk", tokens_per_chunk},
          {"tilize_drain_core_noc_x", (uint32_t)tilize_drain_core_physical.x},
-@@ -1374,26 +1703,37 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+@@ -1376,26 +1705,37 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
          {"width_shard_dim", combine_data_parallel_cores},
          {"hidden_tiles", hidden_tiles},
          {"tiles_per_txn", weight_tiles_per_txn},
@@ -4630,7 +4630,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_comp
          .config =
              tt::tt_metal::DataMovementConfigDescriptor{
                  .processor = tt::tt_metal::DataMovementProcessor::RISCV_1,
-@@ -1401,13 +1741,13 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+@@ -1403,13 +1743,13 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
              },
      });
  
@@ -4647,7 +4647,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_comp
          .compile_time_args = matmul_compile_time_args,
          .named_compile_time_args = matmul_named_compile_time_args,
          .defines = std::move(dm1_defines),
-@@ -1421,9 +1761,10 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+@@ -1423,9 +1763,10 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
      TT_FATAL(desc.kernels.size() == kMatmulComputeKernelIdx, "matmul compute kernel index drifted");
      desc.kernels.push_back(tt::tt_metal::KernelDescriptor{
          .kernel_source = "ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/compute.cpp",
@@ -4659,7 +4659,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_comp
          .config =
              tt::tt_metal::ComputeConfigDescriptor{
                  .math_fidelity = args.math_fidelity,
-@@ -1438,35 +1779,11 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+@@ -1440,35 +1781,11 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
      // ring ordering
      //-------------------------------------------------------------------------
  
@@ -4698,7 +4698,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_comp
      matmul_runtime_args.push_back(0);  // DRAM Bank ID placeholder
      matmul_runtime_args.push_back(0);  // VChannel placeholder
      // Slots 2..4 are w0_w1, w2, and tilize-output Buffer* bindings, filled at emplace.
-@@ -1478,6 +1795,9 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+@@ -1480,6 +1797,9 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
      matmul_runtime_args.push_back(0);                  // Ring core ID placeholder
      matmul_runtime_args.push_back(0);                  // Neighbor physical x
      matmul_runtime_args.push_back(0);                  // Neighbor physical y
@@ -4708,7 +4708,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_comp
  
      // Append shard_to_bank table: shard_to_bank[i] = chip bank id holding shard i.
      //
-@@ -1516,7 +1836,7 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+@@ -1518,7 +1838,7 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
      //
      // The kernel's bank-run loop computes `shard_idx = gp / pages_per_bank_total`. To find
      // the actual chip bank, it needs `bank = shard_to_bank[shard_idx]`. We pass this table
@@ -4717,7 +4717,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_comp
      // live bank count, so shard_idx and ring_pos are the same (12 on WH, 7/8 on BH).
      //
      // Sanity-check the divisibility invariants the bank-run kernel relies on. The Python
-@@ -1544,39 +1864,39 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+@@ -1546,39 +1866,39 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
  
      // matmul cores ordered by core ID, this will be used by selective combine to direct semaphore signaling
      std::vector<CoreCoord> ring_pos2core(matmul_num_cores);

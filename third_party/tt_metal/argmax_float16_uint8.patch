@@ -1,7 +1,7 @@
 diff --git ttnn/cpp/ttnn/operations/reduction/argmax/device/argmax_device_operation.cpp ttnn/cpp/ttnn/operations/reduction/argmax/device/argmax_device_operation.cpp
 --- ttnn/cpp/ttnn/operations/reduction/argmax/device/argmax_device_operation.cpp
 +++ ttnn/cpp/ttnn/operations/reduction/argmax/device/argmax_device_operation.cpp
-@@ -93,10 +93,12 @@ void ArgMaxDeviceOperation::validate_on_program_cache_miss(
+@@ -97,10 +97,12 @@ void ArgMaxDeviceOperation::validate_on_program_cache_miss(
  
      if (input_layout == Layout::ROW_MAJOR) {
          TT_FATAL(
@@ -21,13 +21,14 @@ diff --git ttnn/cpp/ttnn/operations/reduction/argmax/device/argmax_device_operat
 diff --git ttnn/cpp/ttnn/operations/reduction/argmax/device/argmax_multi_core_program_factory.cpp ttnn/cpp/ttnn/operations/reduction/argmax/device/argmax_multi_core_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/reduction/argmax/device/argmax_multi_core_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/reduction/argmax/device/argmax_multi_core_program_factory.cpp
-@@ -220,9 +220,9 @@ ttnn::device_operation::ProgramArtifacts ArgMaxMultiCoreProgramFactory::create_p
+@@ -217,10 +217,10 @@ ttnn::device_operation::ProgramArtifacts ArgMaxMultiCoreProgramFactory::create_p
  
      // NOC transactions need to be aligned.
      // So, for bfloat16 dtype, we need at least 16/32 units per core (depending on alignment) to avoid unaligned
 -    // accesses.
 +    // accesses, and twice as many for one-byte dtypes.
-     const auto alignment = src_is_dram ? hal::get_dram_alignment() : hal::get_l1_alignment();
+     const auto props = tt::tt_metal::experimental::get_device_properties(device);
+     const auto alignment = src_is_dram ? props.dram_alignment() : props.node_local_mem_alignment();
 -    const auto min_red_dim_units_per_core = alignment / sizeof(bfloat16);
 +    const auto min_red_dim_units_per_core = alignment / std::min<uint32_t>(input_unit_size, sizeof(bfloat16));
  

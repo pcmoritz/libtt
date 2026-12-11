@@ -1,7 +1,7 @@
 diff --git ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/device/kernels/compute/rotary_embedding.cpp ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/device/kernels/compute/rotary_embedding.cpp
 --- ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/device/kernels/compute/rotary_embedding.cpp
 +++ ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/device/kernels/compute/rotary_embedding.cpp
-@@ -43,8 +43,15 @@ ALWI void mul_tiles_chain(DFB0& cb_in0, DFB1& cb_in1, DFB2& cb_out, uint32_t in1
+@@ -44,8 +44,15 @@ ALWI void mul_tiles_chain(DFB0& cb_in0, DFB1& cb_in1, DFB2& cb_out, uint32_t in1
                  cb_out});
      } else {
          (void)in1_idx;
@@ -21,61 +21,61 @@ diff --git ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/de
 diff --git ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/device/kernels/dataflow/reader_rotary_embedding_interleaved_start_id.cpp ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/device/kernels/dataflow/reader_rotary_embedding_interleaved_start_id.cpp
 --- ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/device/kernels/dataflow/reader_rotary_embedding_interleaved_start_id.cpp
 +++ ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/device/kernels/dataflow/reader_rotary_embedding_interleaved_start_id.cpp
-@@ -84,41 +84,32 @@ void kernel_main() {
-     // read a ublock of tiles from src to CB, and then push the ublock to unpacker
+@@ -74,41 +74,32 @@ void kernel_main() {
+     // read a ublock of tiles from src to DFB, and then push the ublock to unpacker
      for (uint32_t i = 0; i < num_rows; ++i) {
          for (uint32_t j = 0; j < Wt; ++j) {
 +            // The tile's reads (rotated input, input and, streamed, its sin and cos tiles) share one barrier.
-             cb_rotated_input.reserve_back(onetile);
--            uint32_t rotated_input_l1_write_addr = cb_rotated_input.get_write_ptr();
-+            cb_input.reserve_back(onetile);
+             dfb_rotated_input.reserve_back(onetile);
+-            uint32_t rotated_input_l1_write_addr = dfb_rotated_input.get_write_ptr();
++            dfb_input.reserve_back(onetile);
              noc.async_read(
                  s0,
 -                CoreLocalMem<uint32_t>(rotated_input_l1_write_addr),
-+                CoreLocalMem<uint32_t>(cb_rotated_input.get_write_ptr()),
++                CoreLocalMem<uint32_t>(dfb_rotated_input.get_write_ptr()),
                  input_tile_bytes,
                  {.page_id = rotated_input_curr_id},
                  {});
 -            noc.async_read_barrier();
--            cb_rotated_input.push_back(onetile);
+-            dfb_rotated_input.push_back(onetile);
 -            rotated_input_curr_id++;
 -
 +            noc.async_read(
-+                s0, CoreLocalMem<uint32_t>(cb_input.get_write_ptr()), input_tile_bytes, {.page_id = input_curr_id}, {});
++                s0, CoreLocalMem<uint32_t>(dfb_input.get_write_ptr()), input_tile_bytes, {.page_id = input_curr_id}, {});
  #ifndef DECODE_MODE
-             cb_sin.reserve_back(onetile);
--            uint32_t sin_l1_write_addr = cb_sin.get_write_ptr();
-+            cb_cos.reserve_back(onetile);
+             dfb_sin.reserve_back(onetile);
+-            uint32_t sin_l1_write_addr = dfb_sin.get_write_ptr();
++            dfb_cos.reserve_back(onetile);
              noc.async_read(
 -                s2, CoreLocalMem<uint32_t>(sin_l1_write_addr), sin_tile_bytes, {.page_id = cos_sin_curr_id}, {});
 -            noc.async_read_barrier();
--            cb_sin.push_back(onetile);
+-            dfb_sin.push_back(onetile);
 -#endif
 -
--            cb_input.reserve_back(onetile);
--            uint32_t input_l1_write_addr = cb_input.get_write_ptr();
-+                s2, CoreLocalMem<uint32_t>(cb_sin.get_write_ptr()), sin_tile_bytes, {.page_id = cos_sin_curr_id}, {});
+-            dfb_input.reserve_back(onetile);
+-            uint32_t input_l1_write_addr = dfb_input.get_write_ptr();
++                s2, CoreLocalMem<uint32_t>(dfb_sin.get_write_ptr()), sin_tile_bytes, {.page_id = cos_sin_curr_id}, {});
              noc.async_read(
 -                s0, CoreLocalMem<uint32_t>(input_l1_write_addr), input_tile_bytes, {.page_id = input_curr_id}, {});
-+                s1, CoreLocalMem<uint32_t>(cb_cos.get_write_ptr()), cos_tile_bytes, {.page_id = cos_sin_curr_id}, {});
++                s1, CoreLocalMem<uint32_t>(dfb_cos.get_write_ptr()), cos_tile_bytes, {.page_id = cos_sin_curr_id}, {});
 +#endif
              noc.async_read_barrier();
-+            cb_rotated_input.push_back(onetile);
-             cb_input.push_back(onetile);
++            dfb_rotated_input.push_back(onetile);
+             dfb_input.push_back(onetile);
 +            rotated_input_curr_id++;
              input_curr_id++;
 -
  #ifndef DECODE_MODE
--            cb_cos.reserve_back(onetile);
--            uint32_t cos_l1_write_addr = cb_cos.get_write_ptr();
+-            dfb_cos.reserve_back(onetile);
+-            uint32_t cos_l1_write_addr = dfb_cos.get_write_ptr();
 -            noc.async_read(
 -                s1, CoreLocalMem<uint32_t>(cos_l1_write_addr), cos_tile_bytes, {.page_id = cos_sin_curr_id}, {});
 -            noc.async_read_barrier();
-+            cb_sin.push_back(onetile);
-             cb_cos.push_back(onetile);
++            dfb_sin.push_back(onetile);
+             dfb_cos.push_back(onetile);
              cos_sin_curr_id++;
  #endif
-@@ -128,7 +119,15 @@ void kernel_main() {
+@@ -118,7 +109,15 @@ void kernel_main() {
              }
          }
          rotated_input_curr_id += Wt;
@@ -131,7 +131,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/de
 diff --git ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/device/rotary_embedding_program_factory.cpp ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/device/rotary_embedding_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/device/rotary_embedding_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/device/rotary_embedding_program_factory.cpp
-@@ -478,6 +478,10 @@ ProgramDescriptor create_multi_tile_descriptor(
+@@ -651,6 +651,10 @@ ttnn::device_operation::ProgramArtifacts create_multi_tile_artifacts(
      const auto& sin = tensor_args.sin;
      auto& output = tensor_return_value;
      const auto& token_idx = operation_attributes.token_idx;
@@ -140,19 +140,19 @@ diff --git ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding/de
 +    // broadcasts.
 +    const bool batched = !token_idx.has_value() && cos.padded_shape()[1] > 1;
  
-     tt::DataFormat input_cb_data_format = tt::tt_metal::datatype_to_dataformat_converter(input.dtype());
-     uint32_t input_single_tile_size = tt::tile_size(input_cb_data_format);
-@@ -687,6 +691,9 @@ ProgramDescriptor create_multi_tile_descriptor(
-         reader_kernel_defines.emplace_back("DECODE_MODE", "1");
-         writer_kernel_defines.emplace_back("DECODE_MODE", "1");
-         compute_kernel_defines.emplace_back("DECODE_MODE", "1");
+     const auto& input_mesh_tensor = input.mesh_tensor();
+     const auto& cos_mesh_tensor = cos.mesh_tensor();
+@@ -814,6 +818,9 @@ ttnn::device_operation::ProgramArtifacts create_multi_tile_artifacts(
+         reader_kernel_defines.emplace("DECODE_MODE", "1");
+         writer_kernel_defines.emplace("DECODE_MODE", "1");
+         compute_kernel_defines.emplace("DECODE_MODE", "1");
 +    } else if (batched) {
-+        reader_kernel_defines.emplace_back("BATCHED_DECODE", "1");
-+        compute_kernel_defines.emplace_back("BATCHED_DECODE", "1");
++        reader_kernel_defines.emplace("BATCHED_DECODE", "1");
++        compute_kernel_defines.emplace("BATCHED_DECODE", "1");
      }
  
      const uint16_t bfloat16_scalar = std::bit_cast<uint16_t>(bfloat16(-1.0f));
-@@ -847,7 +854,9 @@ ProgramDescriptor create_multi_tile_descriptor(
+@@ -1122,7 +1129,9 @@ ttnn::device_operation::ProgramArtifacts create_multi_tile_artifacts(
              num_rows_per_core = num_rows_per_core_group_2;
          }
  

@@ -23,7 +23,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/tilize/device/kernels/dataflow
 diff --git ttnn/cpp/ttnn/operations/data_movement/tilize/device/tilize_device_operation.cpp ttnn/cpp/ttnn/operations/data_movement/tilize/device/tilize_device_operation.cpp
 --- ttnn/cpp/ttnn/operations/data_movement/tilize/device/tilize_device_operation.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/tilize/device/tilize_device_operation.cpp
-@@ -368,7 +368,13 @@ TilizeDeviceOperation::program_factory_t TilizeDeviceOperation::select_program_f
+@@ -440,7 +440,13 @@ TilizeDeviceOperation::program_factory_t TilizeDeviceOperation::select_program_f
      size_t grid_area = available_grid.num_cores();
      auto [ncores, nblocks_per_core] = compute_ncores(grid_area, nblocks);
      constexpr uint32_t threshold_row_block = WIDE_ROW_TILE_THRESHOLD;
@@ -65,13 +65,14 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/tilize/device/tilize_device_op
 diff --git ttnn/cpp/ttnn/operations/data_movement/tilize/device/tilize_multi_core_default_program_factory.cpp ttnn/cpp/ttnn/operations/data_movement/tilize/device/tilize_multi_core_default_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/data_movement/tilize/device/tilize_multi_core_default_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/tilize/device/tilize_multi_core_default_program_factory.cpp
-@@ -53,13 +53,22 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreDefaultProgramFactory::c
+@@ -104,13 +104,23 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreDefaultProgramFactory::c
      CoreRangeSet default_grid(default_cores);
      CoreRangeSet available_grid = sub_core_grids.has_value() ? sub_core_grids.value() : default_grid;
  
 +    // With fewer tile rows than cores, an interleaved input's tile rows are split by width too. There are then at
-+    // most as many slices as cores, so each core tilizes exactly one slice of one tile row.
-+    const uint32_t slices = !a.is_sharded() && logical_width % tile_width == 0
++    // most as many slices as cores, so each core tilizes exactly one slice of one tile row. Quasar's threaded reader
++    // and batched writer work in whole tile rows.
++    const uint32_t slices = device->arch() != tt::ARCH::QUASAR && !a.is_sharded() && logical_width % tile_width == 0
 +                                ? tilize_width_slices(ntiles_per_block, nblocks, available_grid.num_cores())
 +                                : 1;
 +    const uint32_t slice_tiles = ntiles_per_block / slices;
@@ -90,15 +91,16 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/tilize/device/tilize_multi_cor
      if (a.is_sharded()) {
          uint32_t shard_width =
              a.shard_spec().has_value() ? a.shard_spec().value().shape[1] : a.nd_shard_spec().value().shard_shape[-1];
-@@ -85,14 +94,14 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreDefaultProgramFactory::c
+@@ -156,7 +166,7 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreDefaultProgramFactory::c
      DataflowBufferSpec input_dfb{
          .unique_id = INPUT_DFB,
          .entry_size = input_single_tile_size,
--        .num_entries = ntiles_per_block,
-+        .num_entries = slice_tiles,
+-        .num_entries = ntiles_per_block * reader_threads,
++        .num_entries = slice_tiles * reader_threads,
          .data_format_metadata = input_data_format,
          .tile_format_metadata = operation_attributes.tile,
      };
+@@ -165,7 +175,7 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreDefaultProgramFactory::c
      DataflowBufferSpec output_dfb{
          .unique_id = OUTPUT_DFB,
          .entry_size = output_single_tile_size,
@@ -107,7 +109,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/tilize/device/tilize_multi_cor
          .data_format_metadata = output_data_format,
          .tile_format_metadata = operation_attributes.tile,
      };
-@@ -120,7 +129,12 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreDefaultProgramFactory::c
+@@ -197,7 +207,12 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreDefaultProgramFactory::c
               {"size_of_valid_data_in_last_page_in_row", size_of_valid_data_in_last_page_in_row}},
          .runtime_arg_schema =
              {.runtime_arg_names =
@@ -121,7 +123,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/tilize/device/tilize_multi_cor
          .hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
      };
  
-@@ -173,7 +187,7 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreDefaultProgramFactory::c
+@@ -258,7 +273,7 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreDefaultProgramFactory::c
                       .endpoint_type = DFBEndpointType::PRODUCER,
                   }},
              .compile_time_args =
@@ -130,7 +132,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/tilize/device/tilize_multi_cor
              .hw_config = std::move(compute_hw),
          };
      };
-@@ -222,43 +236,29 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreDefaultProgramFactory::c
+@@ -307,43 +322,29 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreDefaultProgramFactory::c
      KernelRunArgs reader_ra{.kernel = READER};
      KernelRunArgs writer_ra{.kernel = WRITER};
  
