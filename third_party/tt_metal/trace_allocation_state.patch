@@ -1,6 +1,6 @@
-diff --git tt_metal/api/tt-metalium/mesh_device.hpp tt_metal/api/tt-metalium/mesh_device.hpp
---- tt_metal/api/tt-metalium/mesh_device.hpp
-+++ tt_metal/api/tt-metalium/mesh_device.hpp
+diff --git tt_metal/api/tt-metalium/mesh/mesh_device.hpp tt_metal/api/tt-metalium/mesh/mesh_device.hpp
+--- tt_metal/api/tt-metalium/mesh/mesh_device.hpp
++++ tt_metal/api/tt-metalium/mesh/mesh_device.hpp
 @@ -189,6 +189,7 @@ public:
      void replay_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id, bool blocking);
      void release_mesh_trace(const MeshTraceId& trace_id);
@@ -20,7 +20,7 @@ diff --git tt_metal/distributed/mesh_device.cpp tt_metal/distributed/mesh_device
  #include <utility>
  
  #include "impl/allocator/allocator.hpp"
-@@ -364,6 +365,25 @@ void pop_corruptible_allocation_scope(MeshDevice* device) { device->impl().pop_c
+@@ -376,6 +377,25 @@ void pop_corruptible_allocation_scope(MeshDevice* device) { device->impl().pop_c
  
  }  // namespace trace_allocation_tracker
  
@@ -46,7 +46,7 @@ diff --git tt_metal/distributed/mesh_device.cpp tt_metal/distributed/mesh_device
  MeshDeviceImpl::MeshDeviceImpl(
      std::shared_ptr<ScopedDevices> mesh_handle,
      std::unique_ptr<MeshDeviceView> mesh_device_view,
-@@ -1701,6 +1721,18 @@ std::shared_ptr<MeshTraceBuffer> MeshDeviceImpl::get_mesh_trace(const MeshTraceI
+@@ -1721,6 +1741,18 @@ std::shared_ptr<MeshTraceBuffer> MeshDeviceImpl::get_mesh_trace(const MeshTraceI
      return sub_device_manager_tracker_->get_active_sub_device_manager()->get_trace(trace_id);
  }
  
@@ -65,7 +65,7 @@ diff --git tt_metal/distributed/mesh_device.cpp tt_metal/distributed/mesh_device
  MeshTraceId MeshDeviceImpl::begin_mesh_trace(uint8_t cq_id) {
      auto trace_id = MeshTrace::next_id();
      this->begin_mesh_trace(cq_id, trace_id);
-@@ -1731,14 +1763,14 @@ void MeshDeviceImpl::begin_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id
+@@ -1751,14 +1783,14 @@ void MeshDeviceImpl::begin_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id
              *trace_id,
              this->mesh_id_,
              active_sub_device_manager->id());
@@ -86,7 +86,7 @@ diff --git tt_metal/distributed/mesh_device.cpp tt_metal/distributed/mesh_device
      this->mesh_command_queues_[cq_id]->record_begin(trace_id, trace_desc);
  }
  
-@@ -1764,15 +1796,19 @@ void MeshDeviceImpl::end_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id)
+@@ -1784,15 +1816,19 @@ void MeshDeviceImpl::end_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id)
          active_sub_device_manager->id());
      this->mesh_command_queues_[cq_id]->record_end();
  
@@ -112,7 +112,7 @@ diff --git tt_metal/distributed/mesh_device.cpp tt_metal/distributed/mesh_device
  
      const DeviceAddr max_live_trace_high_water_mark = sub_device_manager_tracker_->get_max_trace_high_water_mark();
      MeshTrace::populate_mesh_buffer(
-@@ -2287,6 +2323,9 @@ void MeshDevice::release_mesh_trace(const MeshTraceId& trace_id) { pimpl_->relea
+@@ -2290,6 +2326,9 @@ void MeshDevice::release_mesh_trace(const MeshTraceId& trace_id) { pimpl_->relea
  std::shared_ptr<MeshTraceBuffer> MeshDevice::get_mesh_trace(const MeshTraceId& trace_id) {
      return pimpl_->get_mesh_trace(trace_id);
  }
@@ -125,7 +125,7 @@ diff --git tt_metal/distributed/mesh_device.cpp tt_metal/distributed/mesh_device
 diff --git tt_metal/distributed/mesh_device_impl.hpp tt_metal/distributed/mesh_device_impl.hpp
 --- tt_metal/distributed/mesh_device_impl.hpp
 +++ tt_metal/distributed/mesh_device_impl.hpp
-@@ -236,6 +236,8 @@ private:
+@@ -242,6 +242,8 @@ private:
      // Check if the mesh device or any of its children have a CQ in use, and returns one of the child mesh IDs if found.
      std::optional<int> get_child_mesh_id_with_in_use_cq(uint32_t cq_id) const;
  
@@ -134,7 +134,7 @@ diff --git tt_metal/distributed/mesh_device_impl.hpp tt_metal/distributed/mesh_d
      std::shared_ptr<MeshTraceBuffer>& create_mesh_trace(const MeshTraceId& trace_id);
  
      std::lock_guard<std::mutex> lock_api() { return std::lock_guard<std::mutex>(api_mutex_); }
-@@ -367,6 +369,7 @@ public:
+@@ -373,6 +375,7 @@ public:
      void replay_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id, bool blocking);
      void release_mesh_trace(const MeshTraceId& trace_id);
      std::shared_ptr<MeshTraceBuffer> get_mesh_trace(const MeshTraceId& trace_id);
@@ -147,13 +147,13 @@ diff --git tt_metal/distributed/mesh_trace.hpp tt_metal/distributed/mesh_trace.h
 +++ tt_metal/distributed/mesh_trace.hpp
 @@ -6,6 +6,7 @@
  
- #include <tt-metalium/mesh_buffer.hpp>
- #include <tt-metalium/mesh_trace_id.hpp>
+ #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+ #include <tt-metalium/vocabulary/mesh_trace_id.hpp>
 +#include "impl/allocator/allocator.hpp"
  #include "trace/trace_buffer.hpp"
  
  namespace tt::tt_metal::distributed {
-@@ -47,6 +48,8 @@ struct MeshTraceBuffer {
+@@ -54,6 +55,8 @@ struct MeshTraceBuffer {
      std::shared_ptr<MeshBuffer> mesh_buffer = nullptr;
      // Highest DRAM address that may be accessed when this trace is replayed.
      DeviceAddr dram_high_water_mark = 0;
@@ -165,7 +165,7 @@ diff --git tt_metal/distributed/mesh_trace.hpp tt_metal/distributed/mesh_trace.h
 diff --git tt_metal/impl/allocator/allocator.cpp tt_metal/impl/allocator/allocator.cpp
 --- tt_metal/impl/allocator/allocator.cpp
 +++ tt_metal/impl/allocator/allocator.cpp
-@@ -669,6 +669,32 @@ DeviceAddr AllocatorImpl::get_dram_deletion_high_water_mark() const {
+@@ -649,6 +649,32 @@ DeviceAddr AllocatorImpl::get_dram_deletion_high_water_mark() const {
      return dram_manager_->get_deletion_high_water_mark();
  }
  
@@ -232,14 +232,14 @@ diff --git tt_metal/impl/allocator/bank_manager.cpp tt_metal/impl/allocator/bank
 --- tt_metal/impl/allocator/bank_manager.cpp
 +++ tt_metal/impl/allocator/bank_manager.cpp
 @@ -8,6 +8,7 @@
- #include <tt-metalium/allocator.hpp>
+ #include <tt-metalium/mesh/allocator.hpp>
  #include "allocator_state.hpp"
  #include <string>
 +#include <tuple>
  #include <utility>
  #include <algorithm>
  
-@@ -520,6 +521,7 @@ uint64_t BankManager::allocate_buffer(
+@@ -399,6 +400,7 @@ uint64_t BankManager::allocate_buffer(
              DeviceAddr end_address = address.value() + size_per_bank;
              allocation_high_water_mark_ = std::max(allocation_high_water_mark_, end_address);
          }
@@ -247,7 +247,7 @@ diff --git tt_metal/impl/allocator/bank_manager.cpp tt_metal/impl/allocator/bank
  
          // No neighbors, nothing to invalidate
          return address.value();
-@@ -606,6 +608,7 @@ uint64_t BankManager::allocate_buffer(
+@@ -464,6 +466,7 @@ uint64_t BankManager::allocate_buffer(
          DeviceAddr end_address = address.value() + size_per_bank;
          allocation_high_water_mark_ = std::max(allocation_high_water_mark_, end_address);
      }
@@ -255,7 +255,7 @@ diff --git tt_metal/impl/allocator/bank_manager.cpp tt_metal/impl/allocator/bank
  
      // Allocation in this allocator invalidates caches in allocators that depend on this allocator
      this->invalidate_allocated_ranges_cache_for_dependent_allocators(allocator_id);
-@@ -623,6 +626,7 @@ void BankManager::deallocate_buffer(DeviceAddr address, BankManager::AllocatorDe
+@@ -481,6 +484,7 @@ void BankManager::deallocate_buffer(DeviceAddr address, BankManager::AllocatorDe
              // Update deletion high water mark with the end address of the buffer being deallocated
              DeviceAddr end_address = address + size_opt.value();
              deletion_high_water_mark_ = std::max(deletion_high_water_mark_, end_address);
@@ -263,7 +263,7 @@ diff --git tt_metal/impl/allocator/bank_manager.cpp tt_metal/impl/allocator/bank
          }
      }
  
-@@ -637,6 +641,9 @@ void BankManager::deallocate_all() {
+@@ -495,6 +499,9 @@ void BankManager::deallocate_all() {
          auto* alloc = this->get_allocator_from_id(allocator_id);
          TT_FATAL(alloc, "Allocator not initialized!");
          for (DeviceAddr addr : allocated_buffers_[allocator_id.get()]) {
@@ -273,7 +273,7 @@ diff --git tt_metal/impl/allocator/bank_manager.cpp tt_metal/impl/allocator/bank
              alloc->deallocate(addr);
          }
          allocated_buffers_[allocator_id.get()].clear();
-@@ -663,6 +670,10 @@ BankManager& BankManager::operator=(BankManager&& that) noexcept {
+@@ -521,6 +528,10 @@ BankManager& BankManager::operator=(BankManager&& that) noexcept {
      alignment_bytes_ = that.alignment_bytes_;
      allocator_dependencies_ = std::move(that.allocator_dependencies_);
      allocated_ranges_cache_ = std::move(that.allocated_ranges_cache_);
@@ -284,7 +284,7 @@ diff --git tt_metal/impl/allocator/bank_manager.cpp tt_metal/impl/allocator/bank
      return *this;
  }
  
-@@ -689,10 +700,28 @@ void BankManager::begin_high_water_mark_tracking() {
+@@ -547,10 +558,28 @@ void BankManager::begin_high_water_mark_tracking() {
      tracking_high_water_mark_ = true;
      allocation_high_water_mark_ = 0;
      deletion_high_water_mark_ = 0;
@@ -313,7 +313,7 @@ diff --git tt_metal/impl/allocator/bank_manager.cpp tt_metal/impl/allocator/bank
      return std::max(allocation_high_water_mark_, deletion_high_water_mark_);
  }
  
-@@ -704,6 +733,48 @@ DeviceAddr BankManager::get_allocation_high_water_mark() const { return allocati
+@@ -562,6 +591,48 @@ DeviceAddr BankManager::get_allocation_high_water_mark() const { return allocati
  
  DeviceAddr BankManager::get_deletion_high_water_mark() const { return deletion_high_water_mark_; }
  
@@ -362,7 +362,7 @@ diff --git tt_metal/impl/allocator/bank_manager.cpp tt_metal/impl/allocator/bank
  void BankManager::dump_blocks(std::ostream& out, BankManager::AllocatorDependencies::AllocatorID allocator_id) const {
      const auto* alloc = this->get_allocator_from_id(allocator_id);
      if (alloc) {
-@@ -855,6 +926,7 @@ void BankManager::mark_allocated(AllocatorDependencies::AllocatorID allocator_id
+@@ -694,6 +765,7 @@ void BankManager::mark_allocated(AllocatorDependencies::AllocatorID allocator_id
          stats.total_free_bytes,
          stats.largest_free_block_bytes);
      allocated_buffers_[allocator_id.get()].insert(address);
@@ -370,7 +370,7 @@ diff --git tt_metal/impl/allocator/bank_manager.cpp tt_metal/impl/allocator/bank
      invalidate_allocated_ranges_cache_for_dependent_allocators(allocator_id);
  }
  
-@@ -865,6 +937,9 @@ void BankManager::mark_deallocated(AllocatorDependencies::AllocatorID allocator_
+@@ -704,6 +776,9 @@ void BankManager::mark_deallocated(AllocatorDependencies::AllocatorID allocator_
      if (!allocated_buffers_[allocator_id.get()].contains(address)) {
          return;
      }
@@ -406,7 +406,7 @@ diff --git tt_metal/impl/allocator/bank_manager.hpp tt_metal/impl/allocator/bank
  
      // Cross-allocator mirroring: mark a region as allocated/deallocated in a specific sub-allocator.
      // Used to mirror lockstep allocations from the mesh-level allocator into per-device allocators.
-@@ -194,12 +203,15 @@ private:
+@@ -186,12 +195,15 @@ private:
      bool tracking_high_water_mark_ = false;
      DeviceAddr allocation_high_water_mark_ = 0;
      DeviceAddr deletion_high_water_mark_ = 0;

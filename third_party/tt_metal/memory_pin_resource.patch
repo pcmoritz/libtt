@@ -1,6 +1,6 @@
-diff --git tt_metal/api/tt-metalium/memory_pin.hpp tt_metal/api/tt-metalium/memory_pin.hpp
---- tt_metal/api/tt-metalium/memory_pin.hpp
-+++ tt_metal/api/tt-metalium/memory_pin.hpp
+diff --git tt_metal/api/tt-metalium/memory/utils/memory_pin.hpp tt_metal/api/tt-metalium/memory/utils/memory_pin.hpp
+--- tt_metal/api/tt-metalium/memory/utils/memory_pin.hpp
++++ tt_metal/api/tt-metalium/memory/utils/memory_pin.hpp
 @@ -30,6 +30,9 @@ public:
      const MemoryPinImpl& impl() const;
      MemoryPinImpl& impl();

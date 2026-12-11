@@ -265,10 +265,10 @@ new file mode 100644
 +#include <algorithm>
 +#include <utility>
 +
-+#include <tt-metalium/buffer.hpp>
-+#include <tt-metalium/program_descriptors.hpp>
-+#include <tt-metalium/tensor_accessor_args.hpp>
-+#include <tt-metalium/work_split.hpp>
++#include <tt-metalium/memory/buffer/buffer.hpp>
++#include <tt-metalium/workload/legacy/program_descriptors.hpp>
++#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
++#include <tt-metalium/utils/work_split.hpp>
 +#include "ttnn/device.hpp"
 +#include "ttnn/device_operation.hpp"
 +#include "ttnn/tensor/tensor_ops.hpp"
@@ -1725,10 +1725,10 @@ new file mode 100644
 +#include <tuple>
 +#include <utility>
 +
-+#include <tt-metalium/buffer.hpp>
-+#include <tt-metalium/program_descriptors.hpp>
-+#include <tt-metalium/tensor_accessor_args.hpp>
-+#include <tt-metalium/work_split.hpp>
++#include <tt-metalium/memory/buffer/buffer.hpp>
++#include <tt-metalium/workload/legacy/program_descriptors.hpp>
++#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
++#include <tt-metalium/utils/work_split.hpp>
 +#include "ttnn/device.hpp"
 +#include "ttnn/device_operation.hpp"
 +#include "ttnn/tensor/tensor_ops.hpp"
@@ -2098,9 +2098,9 @@ new file mode 100644
 +#include <algorithm>
 +#include <utility>
 +
-+#include <tt-metalium/program_descriptors.hpp>
-+#include <tt-metalium/tensor_accessor_args.hpp>
-+#include <tt-metalium/work_split.hpp>
++#include <tt-metalium/workload/legacy/program_descriptors.hpp>
++#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
++#include <tt-metalium/utils/work_split.hpp>
 +#include "ttnn/device.hpp"
 +#include "ttnn/device_operation.hpp"
 +

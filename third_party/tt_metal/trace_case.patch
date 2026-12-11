@@ -1,6 +1,6 @@
-diff --git tt_metal/api/tt-metalium/mesh_command_queue.hpp tt_metal/api/tt-metalium/mesh_command_queue.hpp
---- tt_metal/api/tt-metalium/mesh_command_queue.hpp
-+++ tt_metal/api/tt-metalium/mesh_command_queue.hpp
+diff --git tt_metal/api/tt-metalium/execution/mesh_command_queue.hpp tt_metal/api/tt-metalium/execution/mesh_command_queue.hpp
+--- tt_metal/api/tt-metalium/execution/mesh_command_queue.hpp
++++ tt_metal/api/tt-metalium/execution/mesh_command_queue.hpp
 @@ -4,6 +4,7 @@
  
  #pragma once
@@ -46,7 +46,7 @@ diff --git tt_metal/api/tt-metalium/mesh_command_queue.hpp tt_metal/api/tt-metal
 diff --git tt_metal/distributed/distributed.cpp tt_metal/distributed/distributed.cpp
 --- tt_metal/distributed/distributed.cpp
 +++ tt_metal/distributed/distributed.cpp
-@@ -131,6 +131,11 @@ void EnqueueMeshWorkload(MeshCommandQueue& mesh_cq, MeshWorkload& mesh_workload,
+@@ -133,6 +133,11 @@ void EnqueueMeshWorkload(MeshCommandQueue& mesh_cq, MeshWorkload& mesh_workload,
          mesh_workload.impl().compile(mesh_cq.device());
          mesh_workload.impl().load_binaries(mesh_cq);
          mesh_workload.impl().generate_dispatch_commands(mesh_cq);

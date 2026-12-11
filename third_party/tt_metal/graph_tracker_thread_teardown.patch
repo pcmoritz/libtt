@@ -1,6 +1,6 @@
-diff --git tt_metal/api/tt-metalium/graph_tracking.hpp tt_metal/api/tt-metalium/graph_tracking.hpp
---- tt_metal/api/tt-metalium/graph_tracking.hpp
-+++ tt_metal/api/tt-metalium/graph_tracking.hpp
+diff --git tt_metal/api/tt-metalium/observability/capture_hooks.hpp tt_metal/api/tt-metalium/observability/capture_hooks.hpp
+--- tt_metal/api/tt-metalium/observability/capture_hooks.hpp
++++ tt_metal/api/tt-metalium/observability/capture_hooks.hpp
 @@ -165,6 +165,7 @@ public:
      // NOLINTBEGIN(cppcoreguidelines-missing-std-forward)
      template <class... Args>
@@ -42,7 +42,7 @@ diff --git tt_metal/api/tt-metalium/graph_tracking.hpp tt_metal/api/tt-metalium/
 diff --git tt_metal/impl/graph/graph_tracking.cpp tt_metal/impl/graph/graph_tracking.cpp
 --- tt_metal/impl/graph/graph_tracking.cpp
 +++ tt_metal/impl/graph/graph_tracking.cpp
-@@ -20,8 +20,28 @@
+@@ -19,8 +19,28 @@
  
  namespace tt::tt_metal {
  
@@ -73,7 +73,7 @@ diff --git tt_metal/impl/graph/graph_tracking.cpp tt_metal/impl/graph/graph_trac
  
  nlohmann::json IGraphProcessor::end_capture() { return nullptr; }
  
-@@ -31,19 +51,23 @@ GraphTracker& GraphTracker::instance() {
+@@ -30,19 +50,23 @@ GraphTracker& GraphTracker::instance() {
  }
  
  bool GraphTracker::is_enabled() const {
@@ -97,7 +97,7 @@ diff --git tt_metal/impl/graph/graph_tracking.cpp tt_metal/impl/graph/graph_trac
      if (hook) {
          return false;
      }
-@@ -52,6 +76,7 @@ bool GraphTracker::add_hook(const std::shared_ptr<IGraphHooks>& new_hook) {
+@@ -51,6 +75,7 @@ bool GraphTracker::add_hook(const std::shared_ptr<IGraphHooks>& new_hook) {
  }
  
  void GraphTracker::track_allocate(const Buffer* buffer) {
@@ -105,7 +105,7 @@ diff --git tt_metal/impl/graph/graph_tracking.cpp tt_metal/impl/graph/graph_trac
      if (processors.empty()) {
          return;
      }
-@@ -61,6 +86,7 @@ void GraphTracker::track_allocate(const Buffer* buffer) {
+@@ -60,6 +85,7 @@ void GraphTracker::track_allocate(const Buffer* buffer) {
  }
  
  void GraphTracker::track_deallocate(Buffer* buffer) {
@@ -113,7 +113,7 @@ diff --git tt_metal/impl/graph/graph_tracking.cpp tt_metal/impl/graph/graph_trac
      if (processors.empty()) {
          return;
      }
-@@ -75,6 +101,7 @@ void GraphTracker::track_allocate_cb(
+@@ -74,6 +100,7 @@ void GraphTracker::track_allocate_cb(
      uint64_t size,
      bool is_globally_allocated,
      const IDevice* device) {
@@ -121,7 +121,7 @@ diff --git tt_metal/impl/graph/graph_tracking.cpp tt_metal/impl/graph/graph_trac
      if (processors.empty()) {
          return;
      }
-@@ -85,6 +112,7 @@ void GraphTracker::track_allocate_cb(
+@@ -84,6 +111,7 @@ void GraphTracker::track_allocate_cb(
  
  void GraphTracker::track_allocate_dataflow_buffer(
      const CoreRangeSet& core_range_set, uint64_t addr, uint64_t size, bool borrows_memory, const IDevice* device) {
@@ -129,7 +129,7 @@ diff --git tt_metal/impl/graph/graph_tracking.cpp tt_metal/impl/graph/graph_trac
      if (processors.empty()) {
          return;
      }
-@@ -95,6 +123,7 @@ void GraphTracker::track_allocate_dataflow_buffer(
+@@ -94,6 +122,7 @@ void GraphTracker::track_allocate_dataflow_buffer(
  
  void GraphTracker::track_allocate_scratchpad(
      const CoreRangeSet& core_range_set, uint64_t addr, uint64_t size, const IDevice* device) {
@@ -137,7 +137,7 @@ diff --git tt_metal/impl/graph/graph_tracking.cpp tt_metal/impl/graph/graph_trac
      if (processors.empty()) {
          return;
      }
-@@ -104,6 +133,7 @@ void GraphTracker::track_allocate_scratchpad(
+@@ -103,6 +132,7 @@ void GraphTracker::track_allocate_scratchpad(
  }
  
  void GraphTracker::track_deallocate_cb(const IDevice* device) {
@@ -145,7 +145,7 @@ diff --git tt_metal/impl/graph/graph_tracking.cpp tt_metal/impl/graph/graph_trac
      if (processors.empty()) {
          return;
      }
-@@ -142,6 +172,7 @@ void track_program_l1(GraphTracker& tracker, detail::ProgramImpl& program, const
+@@ -141,6 +171,7 @@ void track_program_l1(GraphTracker& tracker, detail::ProgramImpl& program, const
  }  // namespace
  
  void GraphTracker::track_program(Program* program, const IDevice* device) {
@@ -153,7 +153,7 @@ diff --git tt_metal/impl/graph/graph_tracking.cpp tt_metal/impl/graph/graph_trac
      TT_ASSERT(program);
      TT_ASSERT(device);
      if (processors.empty()) {
-@@ -158,6 +189,7 @@ void GraphTracker::track_program(Program* program, const IDevice* device) {
+@@ -157,6 +188,7 @@ void GraphTracker::track_program(Program* program, const IDevice* device) {
  }
  
  bool GraphTracker::hook_allocate(const Buffer* buffer) {
@@ -161,7 +161,7 @@ diff --git tt_metal/impl/graph/graph_tracking.cpp tt_metal/impl/graph/graph_trac
      if (hook == nullptr) {
          return false;
      }
-@@ -172,6 +204,7 @@ bool GraphTracker::hook_allocate(const Buffer* buffer) {
+@@ -171,6 +203,7 @@ bool GraphTracker::hook_allocate(const Buffer* buffer) {
  }
  
  bool GraphTracker::hook_deallocate(Buffer* buffer) {
@@ -169,7 +169,7 @@ diff --git tt_metal/impl/graph/graph_tracking.cpp tt_metal/impl/graph/graph_trac
      if (hook == nullptr) {
          return false;
      }
-@@ -190,6 +223,7 @@ bool GraphTracker::hook_deallocate(Buffer* buffer) {
+@@ -189,6 +222,7 @@ bool GraphTracker::hook_deallocate(Buffer* buffer) {
  }
  
  bool GraphTracker::hook_write_to_device(const tt::tt_metal::Buffer* buffer) {
@@ -177,7 +177,7 @@ diff --git tt_metal/impl/graph/graph_tracking.cpp tt_metal/impl/graph/graph_trac
      if (hook == nullptr) {
          return false;
      }
-@@ -197,6 +231,7 @@ bool GraphTracker::hook_write_to_device(const tt::tt_metal::Buffer* buffer) {
+@@ -196,6 +230,7 @@ bool GraphTracker::hook_write_to_device(const tt::tt_metal::Buffer* buffer) {
  }
  
  bool GraphTracker::hook_write_to_device(const tt::tt_metal::distributed::MeshBuffer* mesh_buffer) {
@@ -185,7 +185,7 @@ diff --git tt_metal/impl/graph/graph_tracking.cpp tt_metal/impl/graph/graph_trac
      if (hook == nullptr) {
          return false;
      }
-@@ -204,6 +239,7 @@ bool GraphTracker::hook_write_to_device(const tt::tt_metal::distributed::MeshBuf
+@@ -203,6 +238,7 @@ bool GraphTracker::hook_write_to_device(const tt::tt_metal::distributed::MeshBuf
  }
  
  bool GraphTracker::hook_read_from_device(tt::tt_metal::Buffer* buffer) {
@@ -193,7 +193,7 @@ diff --git tt_metal/impl/graph/graph_tracking.cpp tt_metal/impl/graph/graph_trac
      if (hook == nullptr) {
          return false;
      }
-@@ -211,6 +247,7 @@ bool GraphTracker::hook_read_from_device(tt::tt_metal::Buffer* buffer) {
+@@ -210,6 +246,7 @@ bool GraphTracker::hook_read_from_device(tt::tt_metal::Buffer* buffer) {
  }
  
  bool GraphTracker::hook_read_from_device(const tt::tt_metal::distributed::MeshBuffer* mesh_buffer) {
@@ -201,7 +201,7 @@ diff --git tt_metal/impl/graph/graph_tracking.cpp tt_metal/impl/graph/graph_trac
      if (hook == nullptr) {
          return false;
      }
-@@ -218,22 +255,27 @@ bool GraphTracker::hook_read_from_device(const tt::tt_metal::distributed::MeshBu
+@@ -217,22 +254,27 @@ bool GraphTracker::hook_read_from_device(const tt::tt_metal::distributed::MeshBu
  }
  
  bool GraphTracker::hook_program(tt::tt_metal::Program* program) {

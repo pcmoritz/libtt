@@ -215,14 +215,14 @@ diff --git ttnn/cpp/ttnn/operations/experimental/paged_cache/device/update_cache
 diff --git ttnn/cpp/ttnn/operations/experimental/paged_cache/device/update_cache/paged_update_cache_program_factory.cpp ttnn/cpp/ttnn/operations/experimental/paged_cache/device/update_cache/paged_update_cache_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/experimental/paged_cache/device/update_cache/paged_update_cache_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/experimental/paged_cache/device/update_cache/paged_update_cache_program_factory.cpp
-@@ -10,6 +10,7 @@
- #include <tt-metalium/buffer.hpp>
- #include <tt-metalium/constants.hpp>
- #include <tt-metalium/host_api.hpp>
-+#include <tt-metalium/tt_align.hpp>
- #include <tt-metalium/work_split.hpp>
+@@ -11,6 +11,7 @@
+ #include <tt-metalium/data_formats/tile_constants.hpp>
+ #include <tt-metalium/workload/legacy/host_api.hpp>
+ #include <tt-metalium/utils/work_split.hpp>
++#include <tt-metalium/utils/math.hpp>
  #include <tt-metalium/workload/run_args/program_run_args.hpp>
  #include <tt-metalium/workload/specification/program_spec.hpp>
+ 
 @@ -210,6 +211,22 @@ ttnn::device_operation::ProgramArtifacts build_paged_update_cache_artifacts(
      const std::optional<ShardSpec>& shard_spec = input_tensor.shard_spec();
      CoreRangeSet all_cores = shard_spec.value().grid;

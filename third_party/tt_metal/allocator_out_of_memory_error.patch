@@ -40,7 +40,7 @@ diff --git tt_metal/impl/allocator/bank_manager.cpp tt_metal/impl/allocator/bank
 +++ tt_metal/impl/allocator/bank_manager.cpp
 @@ -7,6 +7,7 @@
  #include <enchantum/enchantum.hpp>
- #include <tt-metalium/allocator.hpp>
+ #include <tt-metalium/mesh/allocator.hpp>
  #include "allocator_state.hpp"
 +#include "out_of_memory.hpp"
  #include <string>

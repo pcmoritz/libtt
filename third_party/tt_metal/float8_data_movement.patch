@@ -1,14 +1,14 @@
-diff --git tt_metal/api/tt-metalium/tensor/tensor_types.hpp tt_metal/api/tt-metalium/tensor/tensor_types.hpp
---- tt_metal/api/tt-metalium/tensor/tensor_types.hpp
-+++ tt_metal/api/tt-metalium/tensor/tensor_types.hpp
-@@ -10,6 +10,7 @@
- #include <utility>
+diff --git tt_metal/api/tt-metalium/memory/tensor/tensor_types.hpp tt_metal/api/tt-metalium/memory/tensor/tensor_types.hpp
+--- tt_metal/api/tt-metalium/memory/tensor/tensor_types.hpp
++++ tt_metal/api/tt-metalium/memory/tensor/tensor_types.hpp
+@@ -14,6 +14,7 @@
+ #include <tt-metalium/data_formats/data_format.hpp>
+ #include <tt-metalium/vocabulary/shape.hpp>
+ #include <tt-metalium/memory/buffer/buffer_types.hpp>
++#include <tt-metalium/data_formats/float8.hpp>
+ #include <fmt/base.h>
  
- #include <tt-metalium/bfloat16.hpp>
-+#include <tt-metalium/float8.hpp>
- #include <tt-metalium/core_coord.hpp>
- #include <tt-metalium/tt_backend_api_types.hpp>
- #include <tt-metalium/shape.hpp>
+ namespace tt::tt_metal {
 @@ -75,6 +76,10 @@ consteval DataType convert_to_data_type() {
          return DataType::BFLOAT16;
      } else if constexpr (std::is_same_v<T, float16>) {
@@ -59,7 +59,7 @@ diff --git ttnn/cpp/ttnn/operations/creation/creation.cpp ttnn/cpp/ttnn/operatio
  #include <cstddef>
  #include <cstdint>
  #include <vector>
-+#include <tt-metalium/float8.hpp>
++#include <tt-metalium/data_formats/float8.hpp>
  
  #include "ttnn/operations/eltwise/unary/unary.hpp"
  
@@ -112,7 +112,7 @@ new file mode 100644
 +
 +#include <cstdint>
 +
-+#include <tt-metalium/float8.hpp>
++#include <tt-metalium/data_formats/float8.hpp>
 +
 +#include "ttnn/tensor/types.hpp"
 +
@@ -200,15 +200,15 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/copy/device/copy_device_operat
 diff --git ttnn/cpp/ttnn/operations/data_movement/fill_pad/fill_pad.cpp ttnn/cpp/ttnn/operations/data_movement/fill_pad/fill_pad.cpp
 --- ttnn/cpp/ttnn/operations/data_movement/fill_pad/fill_pad.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/fill_pad/fill_pad.cpp
-@@ -9,6 +9,8 @@
- #include <utility>
+@@ -10,6 +10,8 @@
  #include "ttnn/operations/copy/typecast/typecast.hpp"
  #include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
+ #include <tt-metalium/utils/math.hpp>
 +#include "ttnn/operations/data_movement/common/float8.hpp"
 +#include "ttnn/tensor/tensor_ops.hpp"
- #include <tt-metalium/math.hpp>
  
  namespace ttnn {
+ 
 @@ -26,6 +28,14 @@ Tensor fill_implicit_tile_padding(
      if (padded_width == input_tensor.logical_shape()[-1] && padded_height == input_tensor.logical_shape()[-2]) {
          return input_tensor;
@@ -228,8 +228,8 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/pad/device/pad_device_operatio
 --- ttnn/cpp/ttnn/operations/data_movement/pad/device/pad_device_operation.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/pad/device/pad_device_operation.cpp
 @@ -6,6 +6,7 @@
- #include <tt-metalium/hal.hpp>
- #include <tt-metalium/math.hpp>
+ #include <tt-metalium/discovery/hal.hpp>
+ #include <tt-metalium/utils/math.hpp>
  #include "pad_device_operation.hpp"
 +#include "ttnn/operations/data_movement/common/float8.hpp"
  #include "ttnn/device_operation.hpp"
@@ -370,7 +370,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_program_facto
  #include "ttnn/operations/eltwise/binary/common/binary_op_utils.hpp"
 +#include "ttnn/operations/data_movement/common/float8.hpp"
  #include "ttnn/operations/eltwise/binary_ng/device/binary_ng_utils.hpp"
- #include <tt-metalium/bfloat16.hpp>
+ #include <tt-metalium/data_formats/bfloat16.hpp>
  
 @@ -1200,6 +1201,19 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
          value_false_data_format = DataFormat::UInt16;

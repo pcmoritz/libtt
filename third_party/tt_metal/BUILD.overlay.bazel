@@ -147,9 +147,9 @@ genrule(
     name = "tt_metal_version_hpp",
     srcs = ["cmake/tt_metal_version.hpp.in"],
     outs = ["tt_metal/impl/version.hpp"],
-    cmd = "sed -e 's/@VERSION_SHA@/172b03088d3863f18dbfa2ab4a62ac52aa554fa7/' " +
-          "-e 's/@VERSION_HASH@/172b0308/' " +
-          "-e 's/@VERSION_FULL@/172b0308/' " +
+    cmd = "sed -e 's/@VERSION_SHA@/eaaac823501204d16ebc0149602ae53c21468600/' " +
+          "-e 's/@VERSION_HASH@/eaaac823/' " +
+          "-e 's/@VERSION_FULL@/eaaac823/' " +
           "-e 's/@VERSION_DIRTY_CPP@/false/' $< > $@",
 )
 
@@ -1089,6 +1089,7 @@ cc_library(
         "tt_metal/llrt/hal/tt-2xx/quasar/qa_hal_grendel_l1.cpp",
         "tt_metal/llrt/hal/tt-2xx/quasar/qa_hal_horizon_l1.cpp",
         "tt_metal/llrt/hal/tt-2xx/quasar/qa_hal_idle_eth.cpp",
+        "tt_metal/llrt/hal/tt-2xx/quasar/qa_hal_saturn_l1.cpp",
         "tt_metal/llrt/hal/tt-2xx/quasar/qa_hal_tensix.cpp",
         "tt_metal/llrt/hal/tt-2xx/quasar/qa_hal_trinity_l1.cpp",
     ],
@@ -1170,6 +1171,7 @@ TT_FABRIC_SRCS = [
     "tt_metal/fabric/erisc_datamover_builder.cpp",
     "tt_metal/fabric/fabric_router_builder.cpp",
     "tt_metal/fabric/compute_mesh_router_builder.cpp",
+    "tt_metal/fabric/host_rdma/host_rdma.cpp",
     "tt_metal/fabric/fabric_builder.cpp",
     "tt_metal/fabric/builder/fabric_builder_config.cpp",
     "tt_metal/fabric/builder/fabric_builder_helpers.cpp",
@@ -1250,6 +1252,7 @@ TT_FABRIC_SRCS = [
 cc_library(
     name = "tt_metal_device_tensor_upstream",
     srcs = [
+        "tt_metal/distributed/core_writer.cpp",
         "tt_metal/distributed/d2h_socket.cpp",
         "tt_metal/distributed/dispatch_context.cpp",
         "tt_metal/distributed/distributed.cpp",
@@ -1273,6 +1276,7 @@ cc_library(
         "tt_metal/distributed/multihost/distributed_context.cpp",
         "tt_metal/distributed/multihost/single_host_context.cpp",
         "tt_metal/distributed/named_shm.cpp",
+        "tt_metal/distributed/noc_pinned_buffer.cpp",
         "tt_metal/distributed/pcie_core_writer.cpp",
         "tt_metal/distributed/pinned_memory.cpp",
         "tt_metal/distributed/pinned_memory_cache.cpp",

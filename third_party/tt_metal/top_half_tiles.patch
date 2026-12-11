@@ -20,7 +20,7 @@ diff --git ttnn/cpp/ttnn/operations/copy/typecast/device/typecast_program_factor
 --- ttnn/cpp/ttnn/operations/copy/typecast/device/typecast_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/copy/typecast/device/typecast_program_factory.cpp
 @@ -13,6 +13,7 @@
- #include <tt-metalium/mesh_buffer.hpp>
+ #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
  
  #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 +#include "ttnn/operations/top_half_tile.hpp"
@@ -81,8 +81,8 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/copy/device/copy_same_memory_c
 --- ttnn/cpp/ttnn/operations/data_movement/copy/device/copy_same_memory_config_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/copy/device/copy_same_memory_config_program_factory.cpp
 @@ -16,6 +16,8 @@
- #include <tt-metalium/math.hpp>
- #include <tt-metalium/work_split.hpp>
+ #include <tt-metalium/utils/math.hpp>
+ #include <tt-metalium/utils/work_split.hpp>
  
 +#include "ttnn/operations/top_half_tile.hpp"
 +
@@ -139,7 +139,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_device_op
  #include "ttnn/tensor/tensor_ops.hpp"
  #include <cmath>
  #include <cstdint>
-@@ -320,7 +321,10 @@ ttsl::hash::hash_t BinaryNgDeviceOperation::tensor_args_t::to_hash() const {
+@@ -321,7 +322,10 @@ ttsl::hash::hash_t BinaryNgDeviceOperation::tensor_args_t::to_hash() const {
          input_tensor_a.memory_config().is_sharded() ? std::nullopt : std::optional{input_tensor_a.padded_shape()},
          input_tensor_b.has_value() && !input_tensor_b->memory_config().is_sharded()
              ? std::optional{input_tensor_b->padded_shape()}
@@ -154,14 +154,14 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_device_op
 diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_factory.cpp ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_program_factory.cpp
-@@ -5,6 +5,7 @@
- #include "binary_ng_utils.hpp"
- #include <tt-metalium/work_split.hpp>
+@@ -6,6 +6,7 @@
+ #include <tt-metalium/utils/work_split.hpp>
  #include "ttnn/operations/cb_utils.hpp"
+ #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 +#include "ttnn/operations/top_half_tile.hpp"
- #include <tt-metalium/tensor_accessor_args.hpp>
  #include "ttnn/operations/eltwise/binary/common/binary_op_utils.hpp"
  #include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
+ #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 @@ -1027,9 +1028,22 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
                                      : raw_bfloat16_output ? unary::utils::raw_16bit_sfpu_format
                                                            : cb_dataformat_for(c_dtype);
@@ -289,8 +289,8 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/unary/device/unary_program_factory.c
  #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 +#include "ttnn/operations/top_half_tile.hpp"
  #include <algorithm>
- #include <tt-metalium/bfloat16.hpp>
- #include <tt-metalium/host_api.hpp>
+ #include <tt-metalium/data_formats/bfloat16.hpp>
+ #include <tt-metalium/workload/legacy/host_api.hpp>
 @@ -513,8 +514,11 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
  
      const bool is_row_major = input.layout() == Layout::ROW_MAJOR;
@@ -361,10 +361,10 @@ new file mode 100644
 +
 +#include <optional>
 +
-+#include <tt-metalium/tensor/spec/tensor_spec.hpp>
-+#include <tt-metalium/tensor/tensor_types.hpp>
-+#include <tt-metalium/tile.hpp>
-+#include <tt-metalium/tt_backend_api_types.hpp>
++#include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
++#include <tt-metalium/memory/tensor/tensor_types.hpp>
++#include <tt-metalium/data_formats/tile.hpp>
++#include <tt-metalium/data_formats/data_format.hpp>
 +#include <internal/kernel_build_options.hpp>
 +
 +namespace ttnn::operations {

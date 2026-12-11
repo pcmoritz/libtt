@@ -46,7 +46,7 @@ diff --git tt-train/sources/ttml/metal/common/dataflow_utils.hpp tt-train/source
  
  #ifndef FORCE_INLINE
  #define FORCE_INLINE inline
-@@ -680,3 +681,82 @@ inline void mcast_sender_signal_receivers_loopback(
+@@ -691,3 +692,82 @@ inline void mcast_sender_signal_receivers_loopback(
      noc_semaphore_set_multicast_loopback_src(receiver_sem_addr, receiver_sem_noc_addr, num_dests_including_self);
      noc_async_atomic_barrier();
  }
@@ -310,7 +310,7 @@ diff --git tt-train/sources/ttml/metal/ops/sdpa_bw/device/sdpa_bw_kv_device_oper
 diff --git tt-train/sources/ttml/metal/ops/sdpa_bw/device/sdpa_bw_kv_program_factory.cpp tt-train/sources/ttml/metal/ops/sdpa_bw/device/sdpa_bw_kv_program_factory.cpp
 --- tt-train/sources/ttml/metal/ops/sdpa_bw/device/sdpa_bw_kv_program_factory.cpp
 +++ tt-train/sources/ttml/metal/ops/sdpa_bw/device/sdpa_bw_kv_program_factory.cpp
-@@ -53,6 +53,8 @@ constexpr auto kAttnWeightsTransposedCbIndex = tt::CBIndex::c_13;  // P^T, packe
+@@ -63,6 +63,8 @@ constexpr auto kAttnWeightsTransposedCbIndex = tt::CBIndex::c_13;  // P^T, packe
  constexpr auto kUScalarRowCbIndex = tt::CBIndex::c_14;
  constexpr auto kGradKeyCbIndex = tt::CBIndex::c_15;
  constexpr auto kGradValueCbIndex = tt::CBIndex::c_16;
@@ -319,7 +319,7 @@ diff --git tt-train/sources/ttml/metal/ops/sdpa_bw/device/sdpa_bw_kv_program_fac
  
  constexpr uint32_t kSingleTileBuffer = 1U;
  constexpr uint32_t kNumOfIntermCBTiles = 1U;  // single FP32 logsumexp tile per Q row
-@@ -60,6 +62,7 @@ constexpr uint32_t kNumOfIntermCBTiles = 1U;  // single FP32 logsumexp tile per
+@@ -70,6 +72,7 @@ constexpr uint32_t kNumOfIntermCBTiles = 1U;  // single FP32 logsumexp tile per
  const std::string kUseAttnMaskDefKey = "USE_ATTN_MASK";
  const std::string kCausalMaskDefKey = "CAUSAL_MASK";
  const std::string kBalancedParallelismDefKey = "BALANCED_PARALLELISM";
@@ -327,24 +327,24 @@ diff --git tt-train/sources/ttml/metal/ops/sdpa_bw/device/sdpa_bw_kv_program_fac
  
  /**
   * Calculate work-balanced pair distribution for causal SDPA backward KV.
-@@ -273,6 +276,16 @@ SDPABackwardKVProgramFactory::cached_program_t SDPABackwardKVProgramFactory::cre
-             program, all_cores, kAttnMaskCbIndex, data_format, bfloat16_single_tile_size_bytes, 2 * kSingleTileBuffer);
+@@ -282,6 +285,16 @@ tt::tt_metal::ProgramDescriptor SDPABackwardKVProgramFactory::create_descriptor(
+             all_cores, kAttnMaskCbIndex, data_format, bfloat16_single_tile_size_bytes, 2 * kSingleTileBuffer));
      }
  
 +    // CausalIntervals: the reader finds each row's range of kept tiles from mask tile corners and tells the
 +    // compute kernel how many tiles it reads.
 +    if (args.mask_type == AttentionMaskType::CausalIntervals) {
-+        [[maybe_unused]] auto cb_tile_count = create_circular_buffer(
-+            program, all_cores, kTileCountCbIndex, tt::DataFormat::UInt32, ttml::metal::kCountPageBytes,
-+            ttml::metal::kCountPages);
-+        [[maybe_unused]] auto cb_mask_corners = create_circular_buffer_bytes(
-+            program, all_cores, kMaskCornersCbIndex, data_format, ttml::metal::kMaskCornerScratchBytes);
++        desc.cbs.push_back(make_cb_descriptor(
++            all_cores, kTileCountCbIndex, tt::DataFormat::UInt32, ttml::metal::kCountPageBytes,
++            ttml::metal::kCountPages));
++        desc.cbs.push_back(make_cb_descriptor_bytes(
++            all_cores, kMaskCornersCbIndex, data_format, ttml::metal::kMaskCornerScratchBytes));
 +    }
 +
-     [[maybe_unused]] auto cb_intermediates = create_circular_buffer(
-         program,
+     desc.cbs.push_back(make_cb_descriptor(
          all_cores,
-@@ -377,6 +390,11 @@ SDPABackwardKVProgramFactory::cached_program_t SDPABackwardKVProgramFactory::cre
+         kIntermediatesCbIndex,
+@@ -362,6 +375,11 @@ tt::tt_metal::ProgramDescriptor SDPABackwardKVProgramFactory::create_descriptor(
      } else if (args.mask_type == AttentionMaskType::Arbitrary) {
          reader_defines[kUseAttnMaskDefKey] = "1";
          compute_defines[kUseAttnMaskDefKey] = "1";
@@ -379,7 +379,7 @@ diff --git tt-train/sources/ttml/metal/ops/sdpa_bw/device/sdpa_bw_q_device_opera
 diff --git tt-train/sources/ttml/metal/ops/sdpa_bw/device/sdpa_bw_q_program_factory.cpp tt-train/sources/ttml/metal/ops/sdpa_bw/device/sdpa_bw_q_program_factory.cpp
 --- tt-train/sources/ttml/metal/ops/sdpa_bw/device/sdpa_bw_q_program_factory.cpp
 +++ tt-train/sources/ttml/metal/ops/sdpa_bw/device/sdpa_bw_q_program_factory.cpp
-@@ -59,6 +59,8 @@ constexpr auto kGateCbIndex = tt::CBIndex::c_15;                  // Input: gate
+@@ -69,6 +69,8 @@ constexpr auto kGateCbIndex = tt::CBIndex::c_15;                  // Input: gate
  constexpr auto kGradGateCbIndex = tt::CBIndex::c_16;              // Output: grad_gate = dY * Y * (1 - sigmoid(G))
  constexpr auto kGatedGradOutputCbIndex = tt::CBIndex::c_17;       // Output: gated dO to DRAM for KV kernel
  constexpr auto kGatedGradOutputLocalCbIndex = tt::CBIndex::c_18;  // Compute-local gated dO for dP matmul
@@ -388,7 +388,7 @@ diff --git tt-train/sources/ttml/metal/ops/sdpa_bw/device/sdpa_bw_q_program_fact
  
  constexpr uint32_t kSingleTileBuffer = 1U;
  constexpr uint32_t kNumOfIntermCBTiles = 1U;  // single FP32 logsumexp tile per Q row
-@@ -66,6 +68,7 @@ constexpr uint32_t kNumOfIntermCBTiles = 1U;  // single FP32 logsumexp tile per
+@@ -76,6 +78,7 @@ constexpr uint32_t kNumOfIntermCBTiles = 1U;  // single FP32 logsumexp tile per
  const std::string kUseAttnMaskDefKey = "USE_ATTN_MASK";
  const std::string kCausalMaskDefKey = "CAUSAL_MASK";
  const std::string kBalancedParallelismDefKey = "BALANCED_PARALLELISM";
@@ -396,24 +396,24 @@ diff --git tt-train/sources/ttml/metal/ops/sdpa_bw/device/sdpa_bw_q_program_fact
  const std::string kHasGateDefKey = "HAS_GATE";
  
  /**
-@@ -311,6 +314,16 @@ SDPABackwardQProgramFactory::cached_program_t SDPABackwardQProgramFactory::creat
-                 2 * kSingleTileBuffer);
+@@ -303,6 +306,16 @@ tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
+             all_cores, kAttnMaskCbIndex, data_format, bfloat16_single_tile_size_bytes, 2 * kSingleTileBuffer));
      }
  
 +    // CausalIntervals: the reader finds each row's range of kept tiles from mask tile corners and tells the
 +    // compute kernel how many tiles it reads.
 +    if (args.mask_type == AttentionMaskType::CausalIntervals) {
-+        [[maybe_unused]] auto cb_tile_count = create_circular_buffer(
-+            program, all_cores, kTileCountCbIndex, tt::DataFormat::UInt32, ttml::metal::kCountPageBytes,
-+            ttml::metal::kCountPages);
-+        [[maybe_unused]] auto cb_mask_corners = create_circular_buffer_bytes(
-+            program, all_cores, kMaskCornersCbIndex, data_format, ttml::metal::kMaskCornerScratchBytes);
++        desc.cbs.push_back(make_cb_descriptor(
++            all_cores, kTileCountCbIndex, tt::DataFormat::UInt32, ttml::metal::kCountPageBytes,
++            ttml::metal::kCountPages));
++        desc.cbs.push_back(make_cb_descriptor_bytes(
++            all_cores, kMaskCornersCbIndex, data_format, ttml::metal::kMaskCornerScratchBytes));
 +    }
 +
-     [[maybe_unused]] auto cb_intermediates =  // CBIndex::c_6
-         create_circular_buffer(
-             program,
-@@ -437,6 +450,11 @@ SDPABackwardQProgramFactory::cached_program_t SDPABackwardQProgramFactory::creat
+     desc.cbs.push_back(make_cb_descriptor(
+         all_cores,
+         kIntermediatesCbIndex,
+@@ -385,6 +398,11 @@ tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
      } else if (args.mask_type == AttentionMaskType::Arbitrary) {
          reader_defines[kUseAttnMaskDefKey] = "1";
          compute_defines[kUseAttnMaskDefKey] = "1";
@@ -538,7 +538,7 @@ diff --git tt-train/sources/ttml/metal/ops/sdpa_fw/device/sdpa_fw_device_operati
 diff --git tt-train/sources/ttml/metal/ops/sdpa_fw/device/sdpa_fw_program_factory.cpp tt-train/sources/ttml/metal/ops/sdpa_fw/device/sdpa_fw_program_factory.cpp
 --- tt-train/sources/ttml/metal/ops/sdpa_fw/device/sdpa_fw_program_factory.cpp
 +++ tt-train/sources/ttml/metal/ops/sdpa_fw/device/sdpa_fw_program_factory.cpp
-@@ -52,6 +52,8 @@ constexpr auto kCurMmOutCbIndex = tt::CBIndex::c_14;     // used for holding cur
+@@ -63,6 +63,8 @@ constexpr auto kCurMmOutCbIndex = tt::CBIndex::c_14;     // used for holding cur
  
  constexpr auto kOutputCbIndex = tt::CBIndex::c_15;
  constexpr auto kGateCbIndex = tt::CBIndex::c_16;
@@ -547,7 +547,7 @@ diff --git tt-train/sources/ttml/metal/ops/sdpa_fw/device/sdpa_fw_program_factor
  
  constexpr uint32_t kNumScalerTiles = 1U;
  constexpr uint32_t kNumCausalMaskTiles = 2U;  // [0] = causal-diag pattern (0 kept / -1e9 masked),
-@@ -65,6 +67,7 @@ const std::string kReturnIntermediates = "RETURN_INTERMEDIATES";
+@@ -76,6 +78,7 @@ const std::string kReturnIntermediates = "RETURN_INTERMEDIATES";
  const std::string kUseAttnMaskDefKey = "USE_ATTN_MASK";
  const std::string kCausalMaskDefKey = "CAUSAL_MASK";
  const std::string kBalancedParallelismDefKey = "BALANCED_PARALLELISM";
@@ -555,7 +555,7 @@ diff --git tt-train/sources/ttml/metal/ops/sdpa_fw/device/sdpa_fw_program_factor
  
  const std::string kHasGateDefKey = "HAS_GATE";
  
-@@ -354,13 +357,22 @@ SDPAForwardProgramFactory::cached_program_t SDPAForwardProgramFactory::create(
+@@ -370,13 +373,22 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
      //             diagonal K tile of every row.
      //       [1] = all -1e9 — applied on K tiles strictly past the diagonal inside the
      //             diagonal chunk when Sk_chunk_t > 1.
@@ -564,22 +564,22 @@ diff --git tt-train/sources/ttml/metal/ops/sdpa_fw/device/sdpa_fw_program_factor
      if (mask_type != AttentionMaskType::None) {
          const uint32_t num_attn_mask_tiles =
              (mask_type == AttentionMaskType::Causal) ? kNumCausalMaskTiles : (2U * Sk_chunk_t);
-         [[maybe_unused]] auto cb_attn_mask = create_circular_buffer(
-             program, all_cores, kAttnMaskCbIndex, data_format, bfloat16_single_tile_size_bytes, num_attn_mask_tiles);
+         desc.cbs.push_back(make_cb_descriptor(
+             all_cores, kAttnMaskCbIndex, data_format, bfloat16_single_tile_size_bytes, num_attn_mask_tiles));
      }
 +    // CausalIntervals: the reader finds each row's first kept key tile from mask tile corners and tells the compute
 +    // kernel how many K/V chunks it reads.
 +    if (mask_type == AttentionMaskType::CausalIntervals) {
-+        [[maybe_unused]] auto cb_kv_chunks = create_circular_buffer(
-+            program, all_cores, kKvChunksCbIndex, tt::DataFormat::UInt32, ttml::metal::kCountPageBytes,
-+            ttml::metal::kCountPages);
-+        [[maybe_unused]] auto cb_mask_corners = create_circular_buffer_bytes(
-+            program, all_cores, kMaskCornersCbIndex, data_format, ttml::metal::kMaskCornerScratchBytes);
++        desc.cbs.push_back(make_cb_descriptor(
++            all_cores, kKvChunksCbIndex, tt::DataFormat::UInt32, ttml::metal::kCountPageBytes,
++            ttml::metal::kCountPages));
++        desc.cbs.push_back(make_cb_descriptor_bytes(
++            all_cores, kMaskCornersCbIndex, data_format, ttml::metal::kMaskCornerScratchBytes));
 +    }
  
      // Create gate buffer if the model has a gating mechanism. Double-buffered to overlap DRAM reads with compute.
      if (args.has_gate) {
-@@ -488,6 +500,10 @@ SDPAForwardProgramFactory::cached_program_t SDPAForwardProgramFactory::create(
+@@ -499,6 +511,10 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
      switch (mask_type) {
          case AttentionMaskType::Causal: defines[kCausalMaskDefKey] = "1"; break;
          case AttentionMaskType::Arbitrary: defines[kUseAttnMaskDefKey] = "1"; break;

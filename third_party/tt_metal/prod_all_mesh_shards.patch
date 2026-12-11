@@ -1,15 +1,15 @@
 diff --git ttnn/cpp/ttnn/operations/functions.hpp ttnn/cpp/ttnn/operations/functions.hpp
 --- ttnn/cpp/ttnn/operations/functions.hpp
 +++ ttnn/cpp/ttnn/operations/functions.hpp
-@@ -7,6 +7,7 @@
- #include <functional>
+@@ -9,6 +9,7 @@
  #include <iterator>
- #include <tt-metalium/math.hpp>
+ #include <tt-metalium/utils/math.hpp>
+ #include <tt-metalium/memory/buffer/host_buffer.hpp>
 +#include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
- #include <tt-metalium/host_buffer.hpp>
  #include <tt_stl/overloaded.hpp>
  #include <optional>
-@@ -294,28 +295,34 @@ Tensor prod_result_computation_WH_B0(
+ #include <random>
+@@ -297,28 +298,34 @@ Tensor prod_result_computation_WH_B0(
      const Layout layout,
      MeshDevice* device = nullptr,
      const MemoryConfig& output_mem_config = MemoryConfig{}) {
