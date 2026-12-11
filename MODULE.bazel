@@ -511,7 +511,6 @@ git_repository(
         "//third_party/tt_xla:tt_xla_copy_until_transfer_completes.patch",
         "//third_party/tt_xla:tt_xla_host_memory_allocator.patch",
         "//third_party/tt_xla:tt_xla_compile_exceptions.patch",
-        "//third_party/tt_xla:tt_xla_uint64_buffers.patch",
         "//third_party/tt_xla:tt_xla_execute_exceptions.patch",
         "//third_party/tt_xla:tt_xla_one_chip_on_mesh.patch",
         "//third_party/tt_xla:tt_xla_clone_one_device_copies.patch",
@@ -533,7 +532,6 @@ git_repository(
         "//third_party/tt_xla:tt_xla_verify_once.patch",
         "//third_party/tt_xla:tt_xla_export_ttnn_pipeline.patch",
         "//third_party/tt_xla:tt_xla_execution_error_status.patch",
-        "//third_party/tt_xla:tt_xla_native_uint64.patch",
     ],
     remote = "https://github.com/tenstorrent/tt-xla.git",
 )
