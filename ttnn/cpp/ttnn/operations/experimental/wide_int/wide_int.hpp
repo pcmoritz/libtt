@@ -12,7 +12,7 @@
 
 namespace ttnn::experimental {
 
-// Element-wise integer operations computed in 64 bits, on the data movement cores. Inputs and the output are
+// Element-wise integer operations computed in 64 bits, on the SFPU. Inputs and the output are
 // row-major interleaved tensors of any integer dtype (INT64, UINT64, INT32, UINT32, UINT16, UINT8, INT8) or
 // FLOAT32/BFLOAT16 (converted to and from 64-bit integers, truncating toward zero and saturating).
 enum class WideIntOp : uint32_t {

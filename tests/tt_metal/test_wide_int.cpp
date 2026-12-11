@@ -139,6 +139,134 @@ int64_t reference(WideIntOp op, int64_t a, int64_t b) {
     }
 }
 
+// Every operation, signed and unsigned, as the scalar 64-bit code computes it.
+uint64_t reference_any(WideIntOp op, uint64_t a, uint64_t b, uint64_t c, bool is_signed) {
+    const int64_t sa = static_cast<int64_t>(a), sb = static_cast<int64_t>(b);
+    auto lt = [&](uint64_t x, uint64_t y) {
+        return is_signed ? static_cast<int64_t>(x) < static_cast<int64_t>(y) : x < y;
+    };
+    switch (op) {
+        case WideIntOp::Copy: return a;
+        case WideIntOp::Neg: return 0 - a;
+        case WideIntOp::BitwiseNot: return ~a;
+        case WideIntOp::Abs: return is_signed && sa < 0 ? 0 - a : a;
+        case WideIntOp::Sign: return a == 0 ? 0 : (is_signed && sa < 0 ? ~0ull : 1);
+        case WideIntOp::Add: return a + b;
+        case WideIntOp::Sub: return a - b;
+        case WideIntOp::Mul: return a * b;
+        case WideIntOp::Div:
+            if (b == 0) {
+                return ~0ull;
+            }
+            if (is_signed) {
+                return sa == std::numeric_limits<int64_t>::min() && sb == -1 ? a : static_cast<uint64_t>(sa / sb);
+            }
+            return a / b;
+        case WideIntOp::Rem:
+            if (b == 0) {
+                return a;
+            }
+            if (is_signed) {
+                return sb == -1 ? 0 : static_cast<uint64_t>(sa % sb);
+            }
+            return a % b;
+        case WideIntOp::BitwiseAnd: return a & b;
+        case WideIntOp::BitwiseOr: return a | b;
+        case WideIntOp::BitwiseXor: return a ^ b;
+        case WideIntOp::ShiftLeft: return b >= 64 ? 0 : a << b;
+        case WideIntOp::ShiftRightArithmetic: return b >= 64 ? (sa < 0 ? ~0ull : 0) : static_cast<uint64_t>(sa >> b);
+        case WideIntOp::ShiftRightLogical: return b >= 64 ? 0 : a >> b;
+        case WideIntOp::Min: return lt(a, b) ? a : b;
+        case WideIntOp::Max: return lt(b, a) ? a : b;
+        case WideIntOp::Eq: return a == b;
+        case WideIntOp::Ne: return a != b;
+        case WideIntOp::Lt: return lt(a, b);
+        case WideIntOp::Le: return !lt(b, a);
+        case WideIntOp::Gt: return lt(b, a);
+        case WideIntOp::Ge: return !lt(a, b);
+        case WideIntOp::Where: return a != 0 ? b : c;
+        case WideIntOp::Clamp: {
+            const uint64_t x = lt(b, a) ? a : b;
+            return lt(c, x) ? c : x;
+        }
+        default: ADD_FAILURE() << "no reference"; return 0;
+    }
+}
+
+// Every operation on short rows (several per tile), long rows (cut into segments), a single long row and a
+// scalar, signed (INT64) and unsigned (UINT64), on edge values, random values and small shift amounts.
+TEST_F(WideIntTest, AllOpsAllShapes) {
+    const std::vector<std::vector<uint32_t>> shapes = {{5, 37}, {3, 1100}, {4096}, {}};
+    const std::vector<WideIntOp> ops = {
+        WideIntOp::Copy, WideIntOp::Neg, WideIntOp::BitwiseNot, WideIntOp::Abs, WideIntOp::Sign, WideIntOp::Add,
+        WideIntOp::Sub, WideIntOp::Mul, WideIntOp::Div, WideIntOp::Rem, WideIntOp::BitwiseAnd, WideIntOp::BitwiseOr,
+        WideIntOp::BitwiseXor,
+        WideIntOp::ShiftLeft, WideIntOp::ShiftRightArithmetic, WideIntOp::ShiftRightLogical, WideIntOp::Min,
+        WideIntOp::Max, WideIntOp::Eq, WideIntOp::Ne, WideIntOp::Lt, WideIntOp::Le, WideIntOp::Gt, WideIntOp::Ge,
+        WideIntOp::Where, WideIntOp::Clamp};
+    uint64_t seed = 100;
+    for (const auto& shape : shapes) {
+        size_t n = 1;
+        for (uint32_t d : shape) {
+            n *= d;
+        }
+        for (bool is_signed : {true, false}) {
+            const DataType dtype = is_signed ? DataType::INT64 : DataType::UINT64;
+            auto values = [&](uint64_t s, bool shift_amounts) {
+                std::vector<uint64_t> v(n);
+                for (auto& x : v) {
+                    x = static_cast<uint64_t>(random_int64(1, s++)[0]);
+                }
+                const auto edges = random_int64(8, 0);
+                for (size_t i = 0; i < n; ++i) {
+                    if (i % 5 == 1) {
+                        v[i] = static_cast<uint64_t>(edges[i % 8]);
+                    }
+                    if (shift_amounts && i % 3 != 0) {
+                        v[i] %= 70;
+                    }
+                }
+                return v;
+            };
+            const auto a = values(seed += 1000, false), b = values(seed += 1000, true), c = values(seed += 1000, false);
+            auto upload = [&](const std::vector<uint64_t>& v) {
+                if (is_signed) {
+                    return put(std::vector<int64_t>(v.begin(), v.end()), shape);
+                }
+                return put(v, shape);
+            };
+            const auto ta = upload(a), tb = upload(b), tc = upload(c);
+            for (WideIntOp op : ops) {
+                const auto code = static_cast<uint32_t>(op);
+                std::vector<ttnn::Tensor> in = {ta};
+                if (code >= 10 && code < 50) {
+                    in.push_back(tb);
+                }
+                if (op == WideIntOp::Where || op == WideIntOp::Clamp) {
+                    in.push_back(tc);
+                }
+                const auto out = ttnn::experimental::wide_int_eltwise(op, in, dtype, is_signed).cpu();
+                const auto got = is_signed ? [&] {
+                    const auto g = out.to_vector<int64_t>();
+                    return std::vector<uint64_t>(g.begin(), g.end());
+                }()
+                                           : out.to_vector<uint64_t>();
+                ASSERT_EQ(got.size(), n);
+                size_t bad = 0;
+                for (size_t i = 0; i < n; ++i) {
+                    const uint64_t want = reference_any(op, a[i], b[i], c[i], is_signed);
+                    if (got[i] != want && bad++ < 3) {
+                        ADD_FAILURE() << "op " << code << (is_signed ? " signed" : " unsigned") << " shape rank "
+                                      << shape.size() << " element " << i << ": " << got[i] << " vs " << want
+                                      << " (a " << a[i] << " b " << b[i] << ")";
+                    }
+                }
+                EXPECT_EQ(bad, 0u) << "op " << code << (is_signed ? " signed" : " unsigned");
+            }
+        }
+    }
+}
+
 TEST_F(WideIntTest, BinaryOpsBroadcast) {
     const auto a = random_int64(4 * 33, 2);
     auto b = random_int64(33, 3);
