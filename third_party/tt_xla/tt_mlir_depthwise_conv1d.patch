@@ -1,0 +1,49 @@
+diff --git a/lib/Conversion/TTIRToTTIRDecomposition/TTIRToTTIRDecomposition.cpp b/lib/Conversion/TTIRToTTIRDecomposition/TTIRToTTIRDecomposition.cpp
+--- a/lib/Conversion/TTIRToTTIRDecomposition/TTIRToTTIRDecomposition.cpp
++++ b/lib/Conversion/TTIRToTTIRDecomposition/TTIRToTTIRDecomposition.cpp
+@@ -2750,6 +2750,12 @@ struct NegativePadOpDecompositionPattern
+ 
+ // ttir.gather, scatter, embedding and embedding_backward onto the rows ops, in
+ // libtt's tt_mlir/lib/Conversion/TTIRToTTIRDecomposition/IndexedRowsDecomposition.cpp.
++// Small depthwise conv1ds as sums of shifted windows times the taps, in libtt's
++// tt_mlir/lib/Conversion/TTIRToTTIRDecomposition/DepthwiseConv1dDecomposition.cpp.
++void populateDepthwiseConv1dDecompositionPatterns(MLIRContext *ctx,
++                                                  RewritePatternSet &patterns,
++                                                  TypeConverter &typeConverter);
++
+ void populateIndexedRowsDecompositionPatterns(MLIRContext *ctx,
+                                               RewritePatternSet &patterns,
+                                               TypeConverter &typeConverter);
+@@ -2760,6 +2766,7 @@ void populateTTIRToTTIRDecompositionPatterns(MLIRContext *ctx,
+                                              DecompMode decompConfig) {
+   if (decompConfig == DecompMode::TTNN) {
+     populateIndexedRowsDecompositionPatterns(ctx, patterns, typeConverter);
++    populateDepthwiseConv1dDecompositionPatterns(ctx, patterns, typeConverter);
+   }
+   patterns.add<PoolingToFullOp<ttir::MaxPool2dOp>>(typeConverter, ctx);
+   patterns.add<PoolingToFullOp<ttir::AvgPool2dOp>>(typeConverter, ctx);
+diff --git a/lib/Conversion/TTIRToTTIRDecomposition/TTIRToTTIRDecompositionPass.cpp b/lib/Conversion/TTIRToTTIRDecomposition/TTIRToTTIRDecompositionPass.cpp
+--- a/lib/Conversion/TTIRToTTIRDecomposition/TTIRToTTIRDecompositionPass.cpp
++++ b/lib/Conversion/TTIRToTTIRDecomposition/TTIRToTTIRDecompositionPass.cpp
+@@ -24,6 +24,11 @@
+ using namespace mlir;
+ using namespace mlir::tt;
+ 
++namespace mlir::tt {
++// libtt's tt_mlir/lib/Conversion/TTIRToTTIRDecomposition/DepthwiseConv1dDecomposition.cpp.
++bool isSmallDepthwiseConv1d(ttir::Conv1dOp op);
++} // namespace mlir::tt
++
+ namespace mlir::tt::ttir {
+ 
+ #define GEN_PASS_DEF_TTIRTOTTIRDECOMPOSITION
+@@ -97,6 +102,9 @@ struct TTIRToTTIRDecompositionPass
+       target.addIllegalOp<ttir::ScatterOp>();
+       target.addIllegalOp<ttir::EmbeddingOp>();
+       target.addIllegalOp<ttir::EmbeddingBackwardOp>();
++      // Small depthwise conv1ds become elementwise ops on shifted windows.
++      target.addDynamicallyLegalOp<ttir::Conv1dOp>(
++          [](ttir::Conv1dOp op) { return !isSmallDepthwiseConv1d(op); });
+     }
+ 
+     // These ops have additional conditions regardless of configuration
