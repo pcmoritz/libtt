@@ -91,6 +91,29 @@ def test_elementwise(f):
     assert_same(run(f, BIG, SMALL), reference(f, BIG, SMALL))
 
 
+def test_signed_modulo():
+    # Include both divisor signs, division by zero, exact multiples and INT64_MIN % -1.
+    values = np.array([0, 1, -1, 6, -6, 1 << 44, -(1 << 44), np.iinfo(np.int64).min, np.iinfo(np.int64).max])
+    with np.errstate(divide="ignore", over="ignore"):
+        expected = values[:, None] % values[None, :]
+    assert_same(run(lambda x, y: x[:, None] % y[None, :], values, values), expected)
+
+
+def test_different_broadcasts_are_not_modulo():
+    # The divisor varies by column, but its sign here varies by row.
+    x = np.array([[-5, 7, 1 << 45], [5, -7, -11], [15, 8, -13]], dtype=np.int64)
+    y = np.array([3, -2, 0], dtype=np.int64)
+
+    def f(a, b):
+        d = jnp.where(b == 0, 1, b)
+        r = jax.lax.rem(a, jnp.broadcast_to(d, a.shape))
+        return jnp.where(((r < 0) != (d < 0)[:, None]) & (r != 0), r + d, r)
+
+    d = np.where(y == 0, 1, y)
+    r = np.fmod(x, d)
+    assert_same(run(f, x, y), np.where(((r < 0) != (d < 0)[:, None]) & (r != 0), r + d, r))
+
+
 def test_segmented_rows():
     # Several cores write one row. Exercise both direct and staged writes, including the last partial segment.
     x = np.random.default_rng(3).integers(-(1 << 61), 1 << 61, size=(3, 513), dtype=np.int64)

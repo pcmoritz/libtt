@@ -172,6 +172,10 @@ sfpi_inline void divide() {
             put<kB + 1>(m.hi);
         }
     }
+    if constexpr (op == Op::Mod) {
+        // JAX replaces a zero divisor with one.
+        put<kB>(get<kB>() | (nonzero(ld<kB>()) ^ vUInt(1)));
+    }
     vUInt r_lo = vUInt(0), r_hi = vUInt(0);
 #pragma GCC unroll 0
     for (int i = 0; i < 64; ++i) {
@@ -196,15 +200,20 @@ sfpi_inline void divide() {
         const vUInt m = mask(take);
         r_lo = r_lo - (get<kB>() & m);
         r_hi = r_hi - ((get<kB + 1>() + low_borrow) & m);
-        if constexpr (op == Op::Rem) {
+        if constexpr (op != Op::Div) {
             put<kA>(get<kA>() << 1);
         } else {
             put<kA>((get<kA>() << 1) | take);
         }
     }
-    if constexpr (op == Op::Rem) {
+    if constexpr (op != Op::Div) {
         U64 r = {r_lo, r_hi};
         if constexpr (is_signed) {
+            if constexpr (op == Op::Mod) {
+                // Subtract |b| for unlike signs and a nonzero remainder, then apply a's sign.
+                const vUInt adjust = mask((get<kD + 1>() >> 1) & nonzero(r));
+                r = sub(r, {get<kB>() & adjust, get<kB + 1>() & adjust});
+            }
             r = select(mask(get<kD + 1>() & vUInt(1)), neg(r), r);
         }
         st(r);
@@ -251,7 +260,7 @@ inline void pairs(uint32_t n) {
             st(sub(ld<kA>(), ld<kB>()));
         } else if constexpr (op == Op::Mul) {
             mul();
-        } else if constexpr (op == Op::Div || op == Op::Rem) {
+        } else if constexpr (op == Op::Div || op == Op::Rem || op == Op::Mod) {
             divide<op, is_signed>();
         } else if constexpr (op == Op::BitwiseAnd) {
             const U64 a = ld<kA>(), b = ld<kB>();

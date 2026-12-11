@@ -33,6 +33,7 @@ enum class WideIntOp : uint32_t {
     Min = 21,
     Max = 22,
     JoinWords = 23,  // low 32 bits of input 0 followed by low 32 bits of input 1
+    Mod = 24,  // remainder with the sign of the divisor, zero for a zero divisor (JAX %)
     Eq = 30,  // comparisons write 1 or 0 in the output dtype
     Ne = 31,
     Lt = 32,

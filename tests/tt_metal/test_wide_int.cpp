@@ -135,6 +135,13 @@ uint64_t reference(WideIntOp op, uint64_t a, uint64_t b, uint64_t c, bool is_sig
                 return sb == -1 ? 0 : static_cast<uint64_t>(sa % sb);
             }
             return a % b;
+        case WideIntOp::Mod: {
+            if (b == 0) {
+                return 0;
+            }
+            const auto r = reference(WideIntOp::Rem, a, b, c, is_signed);
+            return is_signed && r != 0 && (sa < 0) != (sb < 0) ? r + b : r;
+        }
         case WideIntOp::BitwiseAnd: return a & b;
         case WideIntOp::BitwiseOr: return a | b;
         case WideIntOp::BitwiseXor: return a ^ b;
@@ -165,7 +172,7 @@ TEST_F(WideIntTest, AllOpsAllShapes) {
     const std::vector<WideIntOp> ops = {
         WideIntOp::Copy, WideIntOp::Neg, WideIntOp::BitwiseNot, WideIntOp::Abs, WideIntOp::Sign, WideIntOp::Add,
         WideIntOp::Sub, WideIntOp::Mul, WideIntOp::Div, WideIntOp::Rem, WideIntOp::BitwiseAnd, WideIntOp::BitwiseOr,
-        WideIntOp::BitwiseXor, WideIntOp::HighWord, WideIntOp::JoinWords,
+        WideIntOp::BitwiseXor, WideIntOp::HighWord, WideIntOp::JoinWords, WideIntOp::Mod,
         WideIntOp::ShiftLeft, WideIntOp::ShiftRightArithmetic, WideIntOp::ShiftRightLogical, WideIntOp::Min,
         WideIntOp::Max, WideIntOp::Eq, WideIntOp::Ne, WideIntOp::Lt, WideIntOp::Le, WideIntOp::Gt, WideIntOp::Ge,
         WideIntOp::Where, WideIntOp::Clamp};

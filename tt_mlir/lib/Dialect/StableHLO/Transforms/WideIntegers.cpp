@@ -41,8 +41,10 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Matchers.h"
+#include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/Pass/Pass.h"
+#include "mlir/Transforms/RegionUtils.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "ttmlir/Dialect/TTIR/IR/TTIROps.h"
 #include "ttnn/operations/experimental/wide_int/wide_int_op.hpp"
@@ -260,6 +262,76 @@ Value lowerElementwise(Operation *op, Type resultType, ValueRange inputs,
   return builder.create<ttir::WideIntOp>(op->getLoc(), resultType, inputs,
                                          static_cast<int32_t>(opcode), isSigned,
                                          ArrayRef<int64_t>{offset}, strides);
+}
+
+// JAX integer % protects a zero divisor, takes a truncating remainder,
+// then adds the divisor if the nonzero remainder has the wrong sign.
+// Recognize the entire expression, including a broadcast of the divisor.
+// A plain stablehlo.remainder has different semantics and stays a Rem.
+Value tryLowerModulo(shlo::SelectOp select) {
+  auto rem = select.getOnFalse().getDefiningOp<shlo::RemOp>();
+  auto add = select.getOnTrue().getDefiningOp<shlo::AddOp>();
+  auto both = select.getPred().getDefiningOp<shlo::AndOp>();
+  if (!rem || !add || !both || add.getLhs() != rem.getResult()) {
+    return {};
+  }
+
+  using Dir = shlo::ComparisonDirection;
+  auto stripBroadcast = [](Value value) -> Value {
+    if (auto b = value.getDefiningOp<shlo::BroadcastInDimOp>()) {
+      return b.getOperand();
+    }
+    return value;
+  };
+  auto comparesToZero = [&](Value pred, Value x, Dir dir) {
+    auto cmp = pred.getDefiningOp<shlo::CompareOp>();
+    return cmp && cmp.getComparisonDirection() == dir && cmp.getLhs() == x &&
+           (dir != Dir::LT ||
+            cmp.getCompareType() == shlo::ComparisonType::SIGNED) &&
+           matchPattern(stripBroadcast(cmp.getRhs()), m_Zero());
+  };
+  // Leave a shared remainder alone to avoid computing the division twice.
+  // Its four uses here are two comparisons, the addition and the select.
+  auto signs = both.getLhs().getDefiningOp<shlo::CompareOp>();
+  if (!signs || signs.getComparisonDirection() != Dir::NE ||
+      !comparesToZero(both.getRhs(), rem, Dir::NE) ||
+      !comparesToZero(signs.getLhs(), rem, Dir::LT) ||
+      !rem.getResult().hasNUses(4)) {
+    return {};
+  }
+
+  // The add, remainder and sign test must all use the same divisor
+  // with the same broadcast dimensions.
+  auto broadcast = rem.getRhs().getDefiningOp<shlo::BroadcastInDimOp>();
+  auto sameBroadcast = [&](Value value) -> Value {
+    if (!broadcast) {
+      return value;
+    }
+    auto b = value.getDefiningOp<shlo::BroadcastInDimOp>();
+    if (!b ||
+        b.getBroadcastDimensions() != broadcast.getBroadcastDimensions()) {
+      return {};
+    }
+    return b.getOperand();
+  };
+  Value divisor = stripBroadcast(rem.getRhs());
+  Value sign = sameBroadcast(signs.getRhs());
+  auto guard = divisor.getDefiningOp<shlo::SelectOp>();
+  if (!guard || !sign || sameBroadcast(add.getRhs()) != divisor ||
+      !comparesToZero(sign, divisor, Dir::LT) ||
+      !comparesToZero(guard.getPred(), guard.getOnFalse(), Dir::EQ) ||
+      !matchPattern(stripBroadcast(guard.getOnTrue()), m_One())) {
+    return {};
+  }
+
+  Value rhs = guard.getOnFalse();
+  if (broadcast) {
+    rhs = lowerElementwise(broadcast, toWide(broadcast.getType()), {rhs},
+                           Opcode::Copy, true);
+  }
+  OpBuilder builder(select);
+  return elementwise(builder, select.getLoc(), toWide(select.getType()),
+                     {rem.getLhs(), rhs}, Opcode::Mod, true);
 }
 
 // A splat would become a ttnn.full, which has no 64-bit kernel. Split the
@@ -632,13 +704,25 @@ private:
   }
 
   void rewrite() {
+    // Match before rewriting the individual comparisons. The new kernel's
+    // operands are updated along with the other wide users below.
+    for (Operation *op : ops) {
+      if (auto select = dyn_cast<shlo::SelectOp>(op);
+          select && wideValues.contains(select.getResult())) {
+        if (Value mod = tryLowerModulo(select)) {
+          wideOf[select.getResult()] = mod;
+        }
+      }
+    }
+    const bool fused = !wideOf.empty();
+
     // Entry arguments that need 64 bits become si64, and so do the shard_map
     // arguments and results that carry wide values.
     for (Value carrier : carriers) {
       wideOf[carrier] = carrier;
     }
     for (Operation *op : ops) {
-      if (wide.contains(op)) {
+      if (wide.contains(op) && !wideOf.contains(op->getResult(0))) {
         rewriteOp(op);
       }
     }
@@ -660,6 +744,11 @@ private:
       if (wide.contains(op)) {
         op->erase();
       }
+    }
+    if (fused) {
+      // Drop the old comparisons and broadcasts before folding input views.
+      IRRewriter rewriter(func.getContext());
+      (void)runRegionDCE(rewriter, func->getRegions());
     }
     // The entry function's signature follows its arguments and results.
     SmallVector<Type> argTypes(func.getBody().front().getArgumentTypes());
