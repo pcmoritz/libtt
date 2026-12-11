@@ -42,6 +42,7 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Matchers.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/Pass/Pass.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "ttmlir/Dialect/TTIR/IR/TTIROps.h"
@@ -917,6 +918,8 @@ public:
                  bitcast && lowerBitcast(bitcast)) {
       } else if (capableUnsigned(op)) {
         lowerElementwise(op);
+      } else if (auto composite = dyn_cast<shlo::CompositeOp>(op)) {
+        lowerComposite(composite);
       } else if (!lowerHalves(op)) {
         lowerLowWord(op);
       }
@@ -1223,7 +1226,8 @@ private:
     } else if (isa<shlo::DynamicSliceOp, shlo::GatherOp, shlo::ReverseOp>(
                    op)) {
       dataOperands = 1;
-    } else if (isa<shlo::ConcatenateOp>(op)) {
+    } else if (isa<shlo::ConcatenateOp, shlo::AllGatherOp, shlo::AllToAllOp,
+                   shlo::CollectivePermuteOp>(op)) {
       dataOperands = op->getNumOperands();
     } else {
       return false;
@@ -1273,6 +1277,104 @@ private:
     op->getResult(0).replaceAllUsesWith(result);
     op->erase();
     return true;
+  }
+
+  // Shardy's composites (all_slice, all_gather, reshard) only move data: they
+  // run on the low and the high words, with a 32-bit copy of their
+  // decomposition. Other composites on uint64 keep their types.
+  void lowerComposite(shlo::CompositeOp op) {
+    auto decomposition = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(
+        op, op.getDecompositionAttr());
+    if (!op.getName().starts_with("sdy.") || !decomposition ||
+        op->getNumResults() != op->getNumOperands()) {
+      op->emitWarning("libtt: uint64 composite keeps its types");
+      return;
+    }
+    bool constants = false;
+    decomposition.walk([&](shlo::ConstantOp constant) {
+      constants |= isU64(constant.getType());
+    });
+    if (constants) {
+      op->emitWarning("libtt: uint64 composite keeps its types");
+      return;
+    }
+    MLIRContext *ctx = op->getContext();
+    Type u32 = u32Type(ctx);
+    // The 32-bit decomposition, once per decomposition.
+    std::string name = (decomposition.getSymName() + "_libtt_u32").str();
+    auto module = op->getParentOfType<ModuleOp>();
+    auto half = module.lookupSymbol<func::FuncOp>(name);
+    if (!half) {
+      OpBuilder moduleBuilder(decomposition);
+      moduleBuilder.setInsertionPointAfter(decomposition);
+      half = cast<func::FuncOp>(moduleBuilder.clone(*decomposition));
+      half.setSymName(name);
+      half.walk([&](Block *block) {
+        for (BlockArgument arg : block->getArguments()) {
+          if (isU64(arg.getType())) {
+            arg.setType(withElement(arg.getType(), u32));
+          }
+        }
+      });
+      half.walk([&](Operation *inner) {
+        for (OpResult result : inner->getResults()) {
+          if (isU64(result.getType())) {
+            result.setType(withElement(result.getType(), u32));
+          }
+        }
+      });
+      SmallVector<Type> results;
+      for (Type t : half.getFunctionType().getResults()) {
+        results.push_back(isU64(t) ? withElement(t, u32) : t);
+      }
+      half.setFunctionType(FunctionType::get(
+          ctx, half.getBody().front().getArgumentTypes(), results));
+    }
+    OpBuilder builder(op);
+    Location loc = op.getLoc();
+    Value thirtyTwo = builder.create<shlo::ConstantOp>(
+        loc, DenseElementsAttr::get(RankedTensorType::get({}, u32),
+                                    APInt(32, 32)));
+    SmallVector<Value> lo, hi;
+    for (Value v : op->getOperands()) {
+      if (!isU64(v.getType())) {
+        lo.push_back(v);
+        hi.push_back(v);
+        continue;
+      }
+      Type halfType = withElement(v.getType(), u32);
+      lo.push_back(elementwise(builder, loc, halfType, {v}, kCopy,
+                               /*isSigned=*/false));
+      hi.push_back(elementwise(builder, loc, halfType, {v, thirtyTwo}, kShr,
+                               /*isSigned=*/false));
+    }
+    auto onHalf = [&](ArrayRef<Value> operands) {
+      auto clone = cast<shlo::CompositeOp>(builder.clone(*op));
+      clone->setOperands(operands);
+      clone.setDecomposition(name);
+      for (OpResult result : clone->getResults()) {
+        if (isU64(result.getType())) {
+          result.setType(withElement(result.getType(), u32));
+        }
+      }
+      return clone;
+    };
+    Operation *loOp = onHalf(lo);
+    Operation *hiOp = onHalf(hi);
+    for (unsigned j = 0; j < op->getNumResults(); ++j) {
+      Value result = op->getResult(j);
+      if (!isU64(result.getType())) {
+        result.replaceAllUsesWith(loOp->getResult(j));
+        continue;
+      }
+      Value high = elementwise(builder, loc, result.getType(),
+                               {hiOp->getResult(j), thirtyTwo}, kShl,
+                               /*isSigned=*/false);
+      result.replaceAllUsesWith(elementwise(builder, loc, result.getType(),
+                                            {high, loOp->getResult(j)}, kOr,
+                                            /*isSigned=*/false));
+    }
+    op->erase();
   }
 
   // Any other op on uint64 gets the low words, and its uint64 results are
@@ -1361,7 +1463,18 @@ public:
         funcs.push_back(func);
       }
     });
+    // Shardy's composite decompositions follow their composites (a 32-bit
+    // copy for the uint64 ones) rather than being lowered on their own.
+    llvm::DenseSet<StringRef> decompositions;
+    getOperation().walk([&](shlo::CompositeOp composite) {
+      if (composite.getName().starts_with("sdy.")) {
+        decompositions.insert(composite.getDecomposition());
+      }
+    });
     for (func::FuncOp func : funcs) {
+      if (decompositions.contains(func.getSymName())) {
+        continue;
+      }
       if (wideSigned) {
         WideIntegers(func).run();
       }
