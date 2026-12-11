@@ -8,7 +8,9 @@ scatters of padded or unaligned dimensions, and the bytes of object collectives
 are built from them; decode-sized all-reduces exchange into their program's own
 scratch. The 512 MB all-gather result stays where the peers wrote it, and the
 reduce-scatter, whose intermediate takes twice its 256 MB input, runs in two
-pieces.
+pieces. Point-to-point transfers between four processes leave each process with
+neither endpoint of half of them: it still builds the transfer, so that it
+allocates the transfer's semaphore in step with the others.
 """
 
 import os
@@ -142,6 +144,62 @@ if __name__ == "__main__":
     torch.multiprocessing.spawn(worker, nprocs=2)
 """
 
+CODE_FOUR = """
+import os
+
+import torch
+import torch.distributed as dist
+import torch_tpu  # noqa: F401
+from torch.tpu import distributed
+
+
+def worker(rank):
+    os.environ["RANK"] = os.environ["LOCAL_RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = os.environ["LOCAL_WORLD_SIZE"] = "4"
+    dist.init_process_group("tpu_dist", rank=rank, world_size=4)
+    held = None
+    if rank % 2:
+        held = torch.full((rank, 1024, 1024), 7.0, device="tpu")
+        held.sum().item()
+    # tt-mlir sends each pair's slice with a point-to-point transfer: every process drives one endpoint of six of the
+    # twelve and neither endpoint of the other six.
+    sent = [(torch.arange(64 * 256, dtype=torch.float32).reshape(64, 256) % 509 + 1000 * r).to(torch.bfloat16)
+            for r in range(4)]
+    exchanged = torch.empty(64, 256, dtype=torch.bfloat16, device="tpu")
+    for _ in range(2):
+        dist.all_to_all_single(exchanged, sent[rank].to("tpu"))
+    want = torch.cat([sent[r][16 * rank : 16 * (rank + 1)] for r in range(4)])
+    assert torch.equal(exchanged.cpu(), want), "all-to-all"
+
+    # Collectives after the transfers find their peers' semaphores at their own addresses only if every process
+    # allocated the transfers' semaphores.
+    x = torch.arange(32 * 64, dtype=torch.float32).reshape(32, 64) + rank
+    gathered = torch.empty(128, 64, device="tpu")
+    dist.all_gather_into_tensor(gathered, x.to("tpu"))
+    assert torch.equal(gathered.cpu(), torch.cat([x - rank + r for r in range(4)])), "all-gather"
+    summed = x.to("tpu")
+    dist.all_reduce(summed)
+    assert torch.equal(summed.cpu(), 4 * (x - rank) + 6), "all-reduce"
+
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import DTensor, Shard
+
+    mesh = init_device_mesh("tpu", (4,))
+    full = (torch.arange(256 * 512, dtype=torch.float32).reshape(256, 512) % 251).to(torch.bfloat16)
+    by_rows = DTensor.from_local(full[64 * rank : 64 * (rank + 1)].to("tpu"), mesh, [Shard(0)])
+    by_columns = by_rows.redistribute(mesh, [Shard(1)])
+    assert torch.equal(by_columns.to_local().cpu(), full[:, 128 * rank : 128 * (rank + 1)]), "Shard(0) -> Shard(1)"
+    if held is not None:
+        assert held.sum().item() == 7.0 * rank * 1024 * 1024
+    print(f"rank {rank} done", flush=True)
+    dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    distributed.set_tpu_launch_env(nproc_per_node=4)
+    torch.multiprocessing.spawn(worker, nprocs=4)
+"""
+
 
 def free_port():
     with socket.socket() as s:
@@ -156,15 +214,24 @@ def chip_count():
         return 0
 
 
-@pytest.mark.skipif(chip_count() < 2, reason="needs two chips")
-def test_collectives_with_different_addresses(tmp_path):
+def run_processes(tmp_path, code, processes):
     script = tmp_path / "collectives.py"
-    script.write_text(CODE)
-    # Each rank takes its own chip, in a mesh of both: not the runner's one chip.
+    script.write_text(code)
+    # Each rank takes its own chip, in a mesh of all of them: not the runner's one chip.
     env = {k: v for k, v in os.environ.items() if k not in ("TT_VISIBLE_DEVICES", "TT_MESH_GRAPH_DESC_PATH")}
     env.update(LIBTT_TPU_COMPAT="1", JAX_PLATFORMS="cpu")
     env.setdefault("MASTER_ADDR", "127.0.0.1")
     env["MASTER_PORT"] = str(free_port())
     result = subprocess.run([sys.executable, str(script)], timeout=600, env=env, capture_output=True, text=True)
     assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-4000:]
-    assert "rank 0 done" in result.stdout and "rank 1 done" in result.stdout
+    assert all(f"rank {rank} done" in result.stdout for rank in range(processes))
+
+
+@pytest.mark.skipif(chip_count() < 2, reason="needs two chips")
+def test_collectives_with_different_addresses(tmp_path):
+    run_processes(tmp_path, CODE, 2)
+
+
+@pytest.mark.skipif(chip_count() < 4, reason="needs four chips")
+def test_transfers_between_other_processes(tmp_path):
+    run_processes(tmp_path, CODE_FOUR, 4)

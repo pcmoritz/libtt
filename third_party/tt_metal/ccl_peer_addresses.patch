@@ -648,7 +648,69 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_dire
 diff --git ttnn/cpp/ttnn/operations/point_to_point/device/host/point_to_point_device_op.cpp ttnn/cpp/ttnn/operations/point_to_point/device/host/point_to_point_device_op.cpp
 --- ttnn/cpp/ttnn/operations/point_to_point/device/host/point_to_point_device_op.cpp
 +++ ttnn/cpp/ttnn/operations/point_to_point/device/host/point_to_point_device_op.cpp
-@@ -268,8 +268,10 @@ ttnn::device_operation::MeshWorkloadArtifacts PointToPointOp::SendReceive::creat
+@@ -231,6 +231,42 @@
+     return {intermediate_output_tensor, final_output_tensor};
+ }
+ 
++namespace {
++
++// On a mesh that several processes share, tensor_coords holds only the chips this process drives (upstream's
++// launch_ranges): the other endpoint of a transfer between processes is missing, and its process builds that
++// endpoint's program.
++bool launches_on(const ttnn::MeshCoordinateRangeSet& tensor_coords, const MeshCoordinate& coord) {
++    const auto& coords = tensor_coords.coords();
++    return std::find(coords.begin(), coords.end(), coord) != coords.end();
++}
++
++void check_endpoint(
++    const ttnn::MeshCoordinateRangeSet& tensor_coords, MeshDevice& mesh_device, const MeshCoordinate& coord) {
++    TT_FATAL(
++        launches_on(tensor_coords, coord) || !mesh_device.is_local(coord), "Tensor not present on coordinate: {}", coord);
++}
++
++// A process that drives neither endpoint still builds the workload, so that it allocates the transfer's
++// GlobalSemaphore in step with the endpoints' processes, but a workload needs a program: copy the output onto itself
++// on this process's chips, which leaves it as it was.
++void add_idle_programs(
++    ttnn::device_operation::MeshWorkloadArtifacts& artifacts,
++    const ttnn::MeshCoordinateRangeSet& tensor_coords,
++    PointToPointOp::tensor_return_value_t& tensor_return_value) {
++    const PointToPointOp::tensor_args_t output_args{tensor_return_value.at(1), std::nullopt, std::nullopt};
++    for (const auto& range : tensor_coords.ranges()) {
++        auto idle = local_copy_program_factory(output_args, tensor_return_value);
++        artifacts.programs.push_back({
++            .range = range,
++            .spec = std::move(idle.spec),
++            .run_params = std::move(idle.run_params),
++        });
++    }
++}
++
++}  // namespace
++
+ ttnn::device_operation::MeshWorkloadArtifacts PointToPointOp::SendReceive::create_mesh_workload_artifacts(
+     const operation_attributes_t& operation_attributes,
+     const tensor_args_t& tensor_args,
+@@ -242,13 +278,13 @@
+     // leaving the cross-device path below untouched.
+     if (operation_attributes.send_coord == operation_attributes.receive_coord) {
+         const MeshCoordinate& coord = operation_attributes.send_coord;
+-        const auto& coords = tensor_coords.coords();
+-        TT_FATAL(
+-            std::find(coords.begin(), coords.end(), coord) != coords.end(),
+-            "Tensor not present on coordinate: {}",
+-            coord);
++        check_endpoint(tensor_coords, *tensor_args.input_tensor.device(), coord);
+ 
+         ttnn::device_operation::MeshWorkloadArtifacts artifacts;
++        if (!launches_on(tensor_coords, coord)) {
++            add_idle_programs(artifacts, tensor_coords, tensor_return_value);
++            return artifacts;
++        }
+         auto local_copy = local_copy_program_factory(tensor_args, tensor_return_value);
+         artifacts.programs.push_back({
+             .range = tt::tt_metal::distributed::MeshCoordinateRange(coord),
+@@ -268,8 +304,10 @@
      ttnn::device_operation::MeshWorkloadArtifacts artifacts;
      auto sd_id = mesh_device->get_sub_device_ids().at(0);
      auto available_cores = mesh_device->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, sd_id);
@@ -661,6 +723,59 @@ diff --git ttnn/cpp/ttnn/operations/point_to_point/device/host/point_to_point_de
      log_debug(tt::LogOp, "Semaphores allocated and waiting for all devices to be ready in p2p op");
      tt::tt_metal::distributed::Synchronize(*mesh_device, std::nullopt, {});
      log_debug(tt::LogOp, "Synchronize devices in p2p op done");
+@@ -279,29 +317,35 @@
+     const auto& send_coord = operation_attributes.send_coord;
+     const auto& receive_coord = operation_attributes.receive_coord;
+ 
+-    const auto& coords = tensor_coords.coords();
+     for (const auto& c : {send_coord, receive_coord}) {
+-        auto it = std::find(coords.begin(), coords.end(), c);
+-        TT_FATAL(it != coords.end(), "Tensor not present on coordinate: {}", c);
++        check_endpoint(tensor_coords, *mesh_device, c);
++    }
++    if (!launches_on(tensor_coords, send_coord) && !launches_on(tensor_coords, receive_coord)) {
++        add_idle_programs(artifacts, tensor_coords, tensor_return_value);
++        return artifacts;
+     }
+ 
+     // Only the sender and receiver coords participate.  The original
+     // create_mesh_workload likewise added programs only for these two coords;
+     // we keep that behaviour by emitting per-coord PerCoordProgram entries.
+-    auto send = send_program_factory(
+-        tensor_args, operation_attributes, send_coord, receive_coord, tensor_return_value, semaphore);
+-    artifacts.programs.push_back({
+-        .range = tt::tt_metal::distributed::MeshCoordinateRange(send_coord),
+-        .spec = std::move(send.spec),
+-        .run_params = std::move(send.run_params),
+-    });
+-
+-    auto receive = receive_program_factory(operation_attributes, tensor_return_value, semaphore);
+-    artifacts.programs.push_back({
+-        .range = tt::tt_metal::distributed::MeshCoordinateRange(receive_coord),
+-        .spec = std::move(receive.spec),
+-        .run_params = std::move(receive.run_params),
+-    });
++    if (launches_on(tensor_coords, send_coord)) {
++        auto send = send_program_factory(
++            tensor_args, operation_attributes, send_coord, receive_coord, tensor_return_value, semaphore);
++        artifacts.programs.push_back({
++            .range = tt::tt_metal::distributed::MeshCoordinateRange(send_coord),
++            .spec = std::move(send.spec),
++            .run_params = std::move(send.run_params),
++        });
++    }
++
++    if (launches_on(tensor_coords, receive_coord)) {
++        auto receive = receive_program_factory(operation_attributes, tensor_return_value, semaphore);
++        artifacts.programs.push_back({
++            .range = tt::tt_metal::distributed::MeshCoordinateRange(receive_coord),
++            .spec = std::move(receive.spec),
++            .run_params = std::move(receive.run_params),
++        });
++    }
+ 
+     return artifacts;
+ }
 diff --git ttnn/cpp/ttnn/operations/point_to_point/device/kernels/dataflow/reader_receive.cpp ttnn/cpp/ttnn/operations/point_to_point/device/kernels/dataflow/reader_receive.cpp
 --- ttnn/cpp/ttnn/operations/point_to_point/device/kernels/dataflow/reader_receive.cpp
 +++ ttnn/cpp/ttnn/operations/point_to_point/device/kernels/dataflow/reader_receive.cpp
