@@ -1,7 +1,31 @@
+diff --git ttnn/cpp/ttnn/operations/data_movement/tilize/device/tilize_device_operation.cpp ttnn/cpp/ttnn/operations/data_movement/tilize/device/tilize_device_operation.cpp
+--- ttnn/cpp/ttnn/operations/data_movement/tilize/device/tilize_device_operation.cpp
++++ ttnn/cpp/ttnn/operations/data_movement/tilize/device/tilize_device_operation.cpp
+@@ -398,7 +398,19 @@ TilizeDeviceOperation::program_factory_t TilizeDeviceOperation::select_program_f
+     // the combination was broken before this fix so overriding the single-core hint is safe.
+     if (input_tensor_a.device()->arch() == tt::ARCH::BLACKHOLE && input_tensor_a.dtype() == DataType::UINT8 &&
+         !input_tensor_a.memory_config().is_sharded()) {
+-        return ttnn::prim::TilizeMultiCoreBlockProgramFactory{};
++        // The block factory gives each core one block, which a tensor with many more tile rows than cores can't be
++        // split into ("No solution found for single_block_size", e.g. a 40M x 128 FP8 embedding table). With at
++        // least as many tile rows as cores the default factory takes whole rows per core, and a row of whole
++        // 64-byte multiples starts every read on an aligned DRAM page.
++        const auto& padded = input_tensor_a.padded_shape();
++        const uint64_t tile_rows = padded.volume() / padded[-1] / operation_attributes.tile.get_height();
++        const CoreCoord grid = input_tensor_a.device()->compute_with_storage_grid_size();
++        const uint64_t cores = operation_attributes.sub_core_grids.has_value()
++                                   ? operation_attributes.sub_core_grids.value().num_cores()
++                                   : static_cast<uint64_t>(grid.x) * grid.y;
++        if (padded[-1] % 64 != 0 || tile_rows < cores) {
++            return ttnn::prim::TilizeMultiCoreBlockProgramFactory{};
++        }
+     }
+ 
+     bool use_single_core = (operation_attributes.use_low_perf) || (!operation_attributes.use_multicore) ||
 diff --git ttnn/cpp/ttnn/operations/data_movement/tilize/device/tilize_multi_core_block_program_factory.cpp ttnn/cpp/ttnn/operations/data_movement/tilize/device/tilize_multi_core_block_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/data_movement/tilize/device/tilize_multi_core_block_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/tilize/device/tilize_multi_core_block_program_factory.cpp
-@@ -361,7 +361,9 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreBlockProgramFactory::cre
+@@ -365,7 +365,9 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreBlockProgramFactory::cre
              single_block_size,
              single_block_size_cliff_row);
      }
@@ -15,7 +39,7 @@ diff --git ttnn/cpp/ttnn/operations/data_movement/tilize/device/tilize_multi_cor
 diff --git ttnn/cpp/ttnn/operations/data_movement/tilize_with_val_padding/device/factories/tilize_with_val_padding_multi_core_block_interleaved_program_factory.cpp ttnn/cpp/ttnn/operations/data_movement/tilize_with_val_padding/device/factories/tilize_with_val_padding_multi_core_block_interleaved_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/data_movement/tilize_with_val_padding/device/factories/tilize_with_val_padding_multi_core_block_interleaved_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/tilize_with_val_padding/device/factories/tilize_with_val_padding_multi_core_block_interleaved_program_factory.cpp
-@@ -365,7 +365,9 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingMultiCoreBlockInter
+@@ -397,7 +397,9 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingMultiCoreBlockInter
              single_block_size,
              single_block_size_cliff_row);
      }
