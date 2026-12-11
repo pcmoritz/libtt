@@ -15,6 +15,7 @@
 
 #include <tt-metalium/mesh_device.hpp>
 
+#include "ttnn/operations/data_movement/copy/copy.hpp"
 #include "ttnn/operations/experimental/wide_int/wide_int.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
@@ -67,6 +68,40 @@ TEST_F(WideIntTest, Int64RoundTripsRowMajorAndTiled) {
         EXPECT_EQ(back, values) << layout;
         std::vector<uint64_t> u(values.begin(), values.end());
         EXPECT_EQ(put(u, {3, 37}, layout).cpu().to_vector<uint64_t>(), u) << layout;
+    }
+}
+
+TEST_F(WideIntTest, CopyMovesAll64Bits) {
+    // Trace input slots are refreshed with ttnn::copy.
+    const auto values = random_int64(5 * 41, 7);
+    const ttnn::Tensor src = put(values, {5, 41});
+    const ttnn::Tensor dst = put(std::vector<int64_t>(values.size(), 0), {5, 41});
+    ttnn::copy(src, dst);
+    EXPECT_EQ(dst.cpu().to_vector<int64_t>(), values);
+    std::vector<uint64_t> u(values.begin(), values.end());
+    const ttnn::Tensor usrc = put(u, {5, 41});
+    const ttnn::Tensor udst = put(std::vector<uint64_t>(u.size(), 0), {5, 41});
+    ttnn::copy(usrc, udst);
+    EXPECT_EQ(udst.cpu().to_vector<uint64_t>(), u);
+}
+
+TEST_F(WideIntTest, SignAndClamp) {
+    const auto x = random_int64(2 * 33, 8);
+    std::vector<int64_t> lo(x.size()), hi(x.size());
+    for (size_t i = 0; i < x.size(); ++i) {
+        lo[i] = -static_cast<int64_t>(i) * (int64_t{1} << 40);
+        hi[i] = static_cast<int64_t>(i) * (int64_t{1} << 41);
+    }
+    const auto sign = ttnn::experimental::wide_int_eltwise(WideIntOp::Sign, {put(x, {2, 33})}, DataType::INT64, true)
+                          .cpu()
+                          .to_vector<int64_t>();
+    const auto clamp = ttnn::experimental::wide_int_eltwise(
+                           WideIntOp::Clamp, {put(lo, {2, 33}), put(x, {2, 33}), put(hi, {2, 33})}, DataType::INT64, true)
+                           .cpu()
+                           .to_vector<int64_t>();
+    for (size_t i = 0; i < x.size(); ++i) {
+        EXPECT_EQ(sign[i], (x[i] > 0) - (x[i] < 0)) << i;
+        EXPECT_EQ(clamp[i], std::min(std::max(x[i], lo[i]), hi[i])) << i;
     }
 }
 

@@ -9,11 +9,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from jax.experimental import enable_x64
 
 
 def run(f, *args):
-    with enable_x64():
+    with jax.enable_x64(True):
         dev = jax.devices("tt")[0]
         return np.asarray(jax.jit(f)(*(jax.device_put(a, dev) for a in args)))
 
@@ -69,8 +68,10 @@ SMALL = np.random.default_rng(2).integers(1, 1 << 20, size=(4, 33), dtype=np.int
         lambda a, b: a % b,
         lambda a, b: a >> (b % 64),
         lambda a, b: (a.T * 3)[::2] - b[:, ::2].T[:17],
+        lambda a, b: (jnp if isinstance(a, jax.Array) else np).sign(a) * b,
+        lambda a, b: jax.lax.clamp(-b, a >> 40, b) if isinstance(a, jax.Array) else np.clip(a >> 40, -b, b),
     ],
-    ids=["add", "sub", "mul", "xor", "and", "lt", "eq", "max", "floordiv", "mod", "shift", "views"],
+    ids=["add", "sub", "mul", "xor", "and", "lt", "eq", "max", "floordiv", "mod", "shift", "views", "sign", "clamp"],
 )
 def test_elementwise(f):
     assert_same(run(f, BIG, SMALL), reference(f, BIG, SMALL))
@@ -99,9 +100,21 @@ def test_narrow_int64_keeps_working():
     p = np.arange(64, dtype=np.int64).reshape(4, 16)
 
     def f(p):
-        return jnp.cumsum(p, axis=1) + 1, jnp.argmax(p, axis=1), p[jnp.arange(4), 3]
+        return (
+            jnp.cumsum(p, axis=1) + 1,
+            jnp.argmax(p, axis=1),
+            p[jnp.arange(4), 3],
+            jnp.sum(p * 3, axis=1) - p[:, 0],
+            jnp.sort(-p, axis=1),
+        )
 
     got = run(f, p)
-    want = (np.cumsum(p, axis=1) + 1, np.argmax(p, axis=1), p[np.arange(4), 3])
+    want = (
+        np.cumsum(p, axis=1) + 1,
+        np.argmax(p, axis=1),
+        p[np.arange(4), 3],
+        np.sum(p * 3, axis=1) - p[:, 0],
+        np.sort(-p, axis=1),
+    )
     for g, w in zip(got, want):
         np.testing.assert_array_equal(np.asarray(g), w)

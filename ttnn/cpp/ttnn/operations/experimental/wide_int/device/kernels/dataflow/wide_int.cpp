@@ -151,6 +151,11 @@ uint64_t compute(uint64_t a, uint64_t b, uint64_t c, bool is_signed) {
         return ~a;
     } else if constexpr (op == 3) {
         return is_signed && sa < 0 ? 0 - a : a;
+    } else if constexpr (op == 4) {
+        if (a == 0) {
+            return 0;
+        }
+        return is_signed && sa < 0 ? ~0ull : 1;
     } else if constexpr (op == 10) {
         return a + b;
     } else if constexpr (op == 11) {
@@ -207,6 +212,11 @@ uint64_t compute(uint64_t a, uint64_t b, uint64_t c, bool is_signed) {
         return is_signed ? sa > sb : a > b;
     } else if constexpr (op == 35) {
         return is_signed ? sa >= sb : a >= b;
+    } else if constexpr (op == 41) {
+        // clamp(min = a, x = b, max = c) = min(max(x, min), max)
+        const int64_t sc = static_cast<int64_t>(c);
+        uint64_t x = (is_signed ? sb < sa : b < a) ? a : b;
+        return (is_signed ? static_cast<int64_t>(x) > sc : x > c) ? c : x;
     } else {
         static_assert(op == 40, "unknown wide_int op");
         return a != 0 ? b : c;

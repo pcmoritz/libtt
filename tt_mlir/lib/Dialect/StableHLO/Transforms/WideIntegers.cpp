@@ -32,8 +32,10 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <optional>
 
+#include "llvm/Support/raw_ostream.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -58,6 +60,7 @@ enum Opcode : int32_t {
   kNeg = 1,
   kBitwiseNot = 2,
   kAbs = 3,
+  kSign = 4,
   kAdd = 10,
   kSub = 11,
   kMul = 12,
@@ -78,6 +81,7 @@ enum Opcode : int32_t {
   kGt = 34,
   kGe = 35,
   kWhere = 40,
+  kClamp = 41,
 };
 
 constexpr int64_t kMaxRank = 8;
@@ -116,11 +120,34 @@ bool kernelType(Type type) {
   return element.isF32() || element.isBF16() || element.isF64();
 }
 
+// A tensor of 64-bit integers after this pass: signed (wide) or unsigned.
+bool is64BitInteger(Type type) {
+  auto tensor = dyn_cast<RankedTensorType>(type);
+  if (!tensor) {
+    return false;
+  }
+  auto intType = dyn_cast<IntegerType>(tensor.getElementType());
+  return intType && intType.getWidth() == 64 && !intType.isSignless();
+}
+
 bool fitsInt32(const APInt &value) {
   return value.getSignificantBits() <= 32;
 }
 
 bool isEntry(func::FuncOp func) { return !func.isPrivate(); }
+
+// shard_map bodies (sdy.manual_computation): their block arguments are the
+// op's operands and their sdy.return operands its results, shard by shard.
+bool isManualComputation(Operation *op) {
+  return op && op->getName().getStringRef() == "sdy.manual_computation";
+}
+
+bool isManualReturn(Operation *op) {
+  return op && op->getName().getStringRef() == "sdy.return" &&
+         isManualComputation(op->getParentOp());
+}
+
+Block &manualBody(Operation *op) { return op->getRegion(0).front(); }
 
 SmallVector<int64_t> contiguousStrides(ArrayRef<int64_t> shape) {
   SmallVector<int64_t> strides(shape.size(), 1);
@@ -199,6 +226,9 @@ std::optional<int32_t> unaryOpcode(Operation *op) {
   if (isa<shlo::AbsOp>(op)) {
     return kAbs;
   }
+  if (isa<shlo::SignOp>(op)) {
+    return kSign;
+  }
   return std::nullopt;
 }
 
@@ -249,7 +279,7 @@ public:
 
   void run() {
     func.walk([&](Operation *op) {
-      if (op != func.getOperation()) {
+      if (op != func.getOperation() && inScope(op)) {
         ops.push_back(op);
       }
     });
@@ -263,6 +293,21 @@ public:
   }
 
 private:
+  // Ops directly in the function, or in a shard_map body. The bodies of
+  // reduce, sort, scatter, while and the like keep their types: their
+  // legalization reads the body's ops, and their block arguments and yields
+  // must keep matching the op's operands and results.
+  bool inScope(Operation *op) const {
+    for (Operation *parent = op->getParentOp();
+         parent && parent != func.getOperation();
+         parent = parent->getParentOp()) {
+      if (parent->getName().getStringRef() != "sdy.manual_computation") {
+        return false;
+      }
+    }
+    return true;
+  }
+
   Demand demandOf(Value v) const {
     auto it = demand.find(v);
     return it == demand.end() ? kNone : it->second;
@@ -285,8 +330,20 @@ private:
           Demand d;
           if (isa<func::ReturnOp>(op)) {
             d = kAll;
+          } else if (isManualComputation(op)) {
+            d = demandOf(
+                manualBody(op).getArgument(operand.getOperandNumber()));
+          } else if (isManualReturn(op)) {
+            d = demandOf(
+                op->getParentOp()->getResult(operand.getOperandNumber()));
           } else {
             d = operandDemand(op, operand.getOperandNumber(), resultDemand);
+            // An op wide_int can't compute gets the low 32 bits of a wide
+            // operand anyway (scatter and gather indices, sort keys, dots,
+            // custom calls): it needs no more of them.
+            if (!capable(op)) {
+              d = std::min(d, kLow);
+            }
           }
           Demand &current = demand[v];
           if (d > current) {
@@ -376,6 +433,27 @@ private:
     while (changed) {
       changed = false;
       for (Operation *op : ops) {
+        if (isManualComputation(op)) {
+          auto pass = [&](Value from, Value to) {
+            if (!isNarrowI64(to.getType())) {
+              return;
+            }
+            const bool f = fitsOf(from);
+            auto it = fits.find(to);
+            if (it == fits.end() || it->second != f) {
+              fits[to] = f;
+              changed = true;
+            }
+          };
+          Block &body = manualBody(op);
+          for (unsigned i = 0; i < op->getNumOperands(); ++i) {
+            pass(op->getOperand(i), body.getArgument(i));
+          }
+          for (unsigned j = 0; j < op->getNumResults(); ++j) {
+            pass(body.getTerminator()->getOperand(j), op->getResult(j));
+          }
+          continue;
+        }
         bool any = false;
         for (Value result : op->getResults()) {
           any |= isNarrowI64(result.getType());
@@ -414,7 +492,7 @@ private:
       return false;
     }
     if (binaryOpcode(op) || unaryOpcode(op) || isView(op) ||
-        isa<shlo::SelectOp, shlo::ConvertOp>(op)) {
+        isa<shlo::SelectOp, shlo::ClampOp, shlo::ConvertOp>(op)) {
       return true;
     }
     return false;
@@ -425,10 +503,17 @@ private:
       return false;
     }
     if (auto arg = dyn_cast<BlockArgument>(v)) {
-      return arg.getOwner()->getParentOp() == func.getOperation() &&
-             isEntry(func);
+      Operation *owner = arg.getOwner()->getParentOp();
+      if (isManualComputation(owner) && inScope(owner)) {
+        return producesWide(owner->getOperand(arg.getArgNumber()));
+      }
+      return owner == func.getOperation() && isEntry(func);
     }
     Operation *def = v.getDefiningOp();
+    if (isManualComputation(def)) {
+      return producesWide(manualBody(def).getTerminator()->getOperand(
+          cast<OpResult>(v).getResultNumber()));
+    }
     if (auto constant = dyn_cast<shlo::ConstantOp>(def)) {
       return isa<DenseIntElementsAttr>(constant.getValue());
     }
@@ -439,6 +524,21 @@ private:
     for (BlockArgument arg : func.getArguments()) {
       if (producesWide(arg)) {
         wideValues.insert(arg);
+      }
+    }
+    for (Operation *op : ops) {
+      if (isManualComputation(op)) {
+        for (BlockArgument arg : manualBody(op).getArguments()) {
+          if (producesWide(arg)) {
+            wideValues.insert(arg);
+            carriers.push_back(arg);
+          }
+        }
+        for (Value result : op->getResults()) {
+          if (producesWide(result)) {
+            carriers.push_back(result);
+          }
+        }
       }
     }
     for (Operation *op : ops) {
@@ -576,6 +676,8 @@ private:
         opcode = *code;
       } else if (isa<shlo::SelectOp>(op)) {
         opcode = kWhere;
+      } else if (isa<shlo::ClampOp>(op)) {
+        opcode = kClamp;
       }
       SmallVector<Value> inputs;
       SmallVector<int64_t> offsets;
@@ -600,12 +702,67 @@ private:
     }
   }
 
+  // Whether `use` takes a wide value as it is: the entry function's return,
+  // and shard_map operands and results that are wide on the other side.
+  bool takesWide(OpOperand &use) const {
+    Operation *user = use.getOwner();
+    if (isa<func::ReturnOp>(user) &&
+        user->getParentOp() == func.getOperation() && isEntry(func)) {
+      return true;
+    }
+    if (isManualComputation(user)) {
+      return wideValues.contains(
+          manualBody(user).getArgument(use.getOperandNumber()));
+    }
+    if (isManualReturn(user)) {
+      return wideValues.contains(
+          user->getParentOp()->getResult(use.getOperandNumber()));
+    }
+    return false;
+  }
+
+  // Retypes `v` (an entry or shard_map argument, or a shard_map result) to
+  // si64; its narrow consumers get the low 32 bits.
+  void retype(Value v) {
+    Type narrowType = v.getType();
+    v.setType(toWide(narrowType));
+    SmallVector<OpOperand *> narrowUses;
+    for (OpOperand &use : v.getUses()) {
+      if (isa<ttir::WideIntOp, ttir::ConstantOp>(use.getOwner()) ||
+          takesWide(use)) {
+        continue;
+      }
+      narrowUses.push_back(&use);
+    }
+    if (narrowUses.empty()) {
+      return;
+    }
+    OpBuilder builder(func.getContext());
+    if (auto arg = dyn_cast<BlockArgument>(v)) {
+      builder.setInsertionPointToStart(arg.getOwner());
+    } else {
+      builder.setInsertionPointAfterValue(v);
+    }
+    auto shape = cast<RankedTensorType>(narrowType).getShape();
+    SmallVector<int64_t> offsets = {0};
+    Value narrow = builder.create<ttir::WideIntOp>(
+        v.getLoc(), narrowType, ValueRange{v}, kCopy,
+        /*is_signed=*/true, offsets, contiguousStrides(shape));
+    for (OpOperand *use : narrowUses) {
+      use->set(narrow);
+    }
+  }
+
   void rewrite() {
-    // Entry arguments that need 64 bits become si64.
+    // Entry arguments that need 64 bits become si64, and so do the shard_map
+    // arguments and results that carry wide values.
     for (BlockArgument arg : func.getArguments()) {
       if (wideValues.contains(arg)) {
         wideOf[arg] = arg;
       }
+    }
+    for (Value carrier : carriers) {
+      wideOf[carrier] = carrier;
     }
     for (Operation *op : ops) {
       if (wide.contains(op)) {
@@ -622,13 +779,12 @@ private:
         if (wide.contains(user)) {
           continue;
         }
-        if (isa<func::ReturnOp>(user) &&
-            user->getParentOp() == func.getOperation() && isEntry(func)) {
+        if (takesWide(use)) {
           use.set(wideValue);
           continue;
         }
         if (wideValue == oldValue) {
-          continue;  // an argument: retyped below, narrowed then
+          continue;  // an argument or carrier: retyped below, narrowed then
         }
         use.set(narrowOf(oldValue, wideValue, narrowType));
       }
@@ -639,38 +795,15 @@ private:
         op->erase();
       }
     }
-    // Retype the arguments, then give their narrow consumers the low 32 bits.
+    // Retype the arguments and carriers, then give their narrow consumers the
+    // low 32 bits.
     for (BlockArgument arg : func.getArguments()) {
-      if (!wideValues.contains(arg)) {
-        continue;
+      if (wideValues.contains(arg)) {
+        retype(arg);
       }
-      Type narrowType = arg.getType();
-      arg.setType(toWide(narrowType));
-      SmallVector<OpOperand *> narrowUses;
-      for (OpOperand &use : arg.getUses()) {
-        Operation *user = use.getOwner();
-        if (isa<ttir::WideIntOp, ttir::ConstantOp>(user)) {
-          continue;
-        }
-        if (isa<func::ReturnOp>(user) &&
-            user->getParentOp() == func.getOperation()) {
-          continue;
-        }
-        narrowUses.push_back(&use);
-      }
-      if (narrowUses.empty()) {
-        continue;
-      }
-      OpBuilder builder(func.getContext());
-      builder.setInsertionPointToStart(&func.getBody().front());
-      auto shape = cast<RankedTensorType>(narrowType).getShape();
-      SmallVector<int64_t> offsets = {0};
-      Value narrow = builder.create<ttir::WideIntOp>(
-          arg.getLoc(), narrowType, ValueRange{arg}, kCopy,
-          /*is_signed=*/true, offsets, contiguousStrides(shape));
-      for (OpOperand *use : narrowUses) {
-        use->set(narrow);
-      }
+    }
+    for (Value carrier : carriers) {
+      retype(carrier);
     }
     // The entry function's signature follows its arguments and results.
     SmallVector<Type> argTypes(func.getBody().front().getArgumentTypes());
@@ -689,6 +822,8 @@ private:
   SmallVector<Operation *> ops;
   llvm::DenseMap<Value, Demand> demand;
   llvm::DenseMap<Value, bool> fits;
+  // shard_map arguments and results that carry wide values (retyped in place).
+  SmallVector<Value> carriers;
   llvm::DenseSet<Value> wideValues;
   llvm::DenseSet<Operation *> wide;
   llvm::DenseMap<Value, Value> wideOf;
@@ -792,7 +927,7 @@ private:
       return false;
     }
     return binaryOpcode(op) || unaryOpcode(op) || isView(op) ||
-           isa<shlo::SelectOp, shlo::ConvertOp>(op);
+           isa<shlo::SelectOp, shlo::ClampOp, shlo::ConvertOp>(op);
   }
 
   void lowerConstant(shlo::ConstantOp op) {
@@ -1001,6 +1136,8 @@ private:
       opcode = *code;
     } else if (isa<shlo::SelectOp>(op)) {
       opcode = kWhere;
+    } else if (isa<shlo::ClampOp>(op)) {
+      opcode = kClamp;
     }
     bool isSigned = false;
     if (auto compare = dyn_cast<shlo::CompareOp>(op)) {
@@ -1112,6 +1249,41 @@ public:
         WideIntegers(func).run();
       }
       UInt64Lowering(func).run();
+    }
+    // LIBTT_WIDE_INTEGERS_REPORT=1 prints, per function, the ops that run on
+    // 64-bit integers (each a wide_int program) and its 64-bit arguments and
+    // results, to find them on hot paths.
+    const char *report = std::getenv("LIBTT_WIDE_INTEGERS_REPORT");
+    if (report && std::string(report) == "1") {
+      for (func::FuncOp func : funcs) {
+        unsigned wideArgs = 0;
+        unsigned wideResults = 0;
+        for (Type t : func.getArgumentTypes()) {
+          wideArgs += is64BitInteger(t);
+        }
+        for (Type t : func.getResultTypes()) {
+          wideResults += is64BitInteger(t);
+        }
+        std::map<std::pair<int32_t, bool>, unsigned> counts;
+        unsigned total = 0;
+        func.walk([&](ttir::WideIntOp op) {
+          ++counts[{static_cast<int32_t>(op.getOpcode()), op.getIsSigned()}];
+          ++total;
+        });
+        if (total == 0 && wideArgs == 0 && wideResults == 0) {
+          continue;
+        }
+        llvm::errs() << "libtt wide integers: @" << func.getSymName() << ": "
+                     << total << " wide_int ops (";
+        bool first = true;
+        for (auto &[key, n] : counts) {
+          llvm::errs() << (first ? "" : ", ") << "op " << key.first
+                       << (key.second ? "" : "u") << " x" << n;
+          first = false;
+        }
+        llvm::errs() << "), " << wideArgs << " 64-bit args, " << wideResults
+                     << " 64-bit results\n";
+      }
     }
   }
 };

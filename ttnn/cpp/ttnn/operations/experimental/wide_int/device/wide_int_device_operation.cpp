@@ -19,7 +19,7 @@ uint32_t expected_inputs(WideIntOp op) {
     if (code < 10) {
         return 1;
     }
-    return op == WideIntOp::Where ? 3 : 2;
+    return op == WideIntOp::Where || op == WideIntOp::Clamp ? 3 : 2;
 }
 
 void validate_input(const Tensor& t, const char* name) {

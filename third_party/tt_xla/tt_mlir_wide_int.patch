@@ -395,6 +395,39 @@ diff --git a/lib/Target/TTNN/TTNNToFlatbuffer.cpp b/lib/Target/TTNN/TTNNToFlatbu
    if (auto rngOp = dyn_cast<RngBitGeneratorOp>(op); rngOp) {
      return createOperation(cache, createRngBitGeneratorOp(cache, rngOp),
                             debugString, locInfo);
+diff --git a/runtime/lib/ttnn/operations/trace/capture_or_execute_trace.cpp b/runtime/lib/ttnn/operations/trace/capture_or_execute_trace.cpp
+--- a/runtime/lib/ttnn/operations/trace/capture_or_execute_trace.cpp
++++ b/runtime/lib/ttnn/operations/trace/capture_or_execute_trace.cpp
+@@ -16,6 +16,7 @@
+ #include "ttnn/operations/core/core.hpp"
+ #include "ttnn/operations/data_movement/clone/clone.hpp"
+ #include "ttnn/operations/data_movement/copy/copy.hpp"
++#include "ttnn/operations/experimental/wide_int/wide_int.hpp"
+ 
+ namespace tt::runtime::ttnn::operations::trace {
+ 
+@@ -75,6 +76,21 @@ static void copyTensorFromDeviceToDevice(const ::ttnn::Tensor &srcTensor,
+ static void copyTensorOnDevice(const ::ttnn::Tensor &srcTensor,
+                                ::ttnn::Tensor &dstTensor) {
+   ::ttnn::Tensor src = srcTensor;
++  // libtt: 64-bit integers convert with wide_int (ttnn.typecast has none); they
++  // are row-major on both sides.
++  const auto is64 = [](::ttnn::DataType t) {
++    return t == ::ttnn::DataType::INT64 || t == ::ttnn::DataType::UINT64;
++  };
++  if (src.dtype() != dstTensor.dtype() &&
++      (is64(src.dtype()) || is64(dstTensor.dtype()))) {
++    if (src.layout() != ::ttnn::Layout::ROW_MAJOR) {
++      src = ::ttnn::to_layout(src, ::ttnn::Layout::ROW_MAJOR);
++    }
++    src = ::ttnn::experimental::wide_int_eltwise(
++        ::ttnn::experimental::WideIntOp::Copy, {src}, dstTensor.dtype(),
++        /*is_signed=*/src.dtype() != ::ttnn::DataType::UINT64 &&
++            src.dtype() != ::ttnn::DataType::UINT32);
++  }
+   if (src.layout() != dstTensor.layout() || src.dtype() != dstTensor.dtype() ||
+       src.memory_config() != dstTensor.memory_config()) {
+     src = ::ttnn::to_layout(src, dstTensor.layout(), dstTensor.dtype(),
 diff --git a/runtime/lib/ttnn/operations/utils/utils.cpp b/runtime/lib/ttnn/operations/utils/utils.cpp
 --- a/runtime/lib/ttnn/operations/utils/utils.cpp
 +++ b/runtime/lib/ttnn/operations/utils/utils.cpp

@@ -21,6 +21,7 @@ enum class WideIntOp : uint32_t {
     Neg = 1,
     BitwiseNot = 2,
     Abs = 3,
+    Sign = 4,  // -1, 0 or 1
     // Two inputs.
     Add = 10,
     Sub = 11,
@@ -43,6 +44,7 @@ enum class WideIntOp : uint32_t {
     Ge = 35,
     // Three inputs: input 0 is the condition (non-zero selects input 1).
     Where = 40,
+    Clamp = 41,  // clamp(min = input 0, input 1, max = input 2)
 };
 
 // Which input element each output element reads: output element (i_0, ..., i_{R-1}) reads the input element with
