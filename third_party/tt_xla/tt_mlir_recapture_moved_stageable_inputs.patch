@@ -1,0 +1,137 @@
+diff --git a/runtime/include/tt/runtime/detail/ttnn/types/trace_cache.h b/runtime/include/tt/runtime/detail/ttnn/types/trace_cache.h
+--- a/runtime/include/tt/runtime/detail/ttnn/types/trace_cache.h
++++ b/runtime/include/tt/runtime/detail/ttnn/types/trace_cache.h
+@@ -5,6 +5,7 @@
+ #ifndef TT_RUNTIME_DETAIL_TTNN_TYPES_TRACE_CACHE_H
+ #define TT_RUNTIME_DETAIL_TTNN_TYPES_TRACE_CACHE_H
+ 
++#include <cstdint>
+ #include <optional>
+ #include <vector>
+ 
+@@ -35,6 +36,11 @@
+   /// Such an input is copied into its slot before every replay from then on,
+   /// and the variants captured after it read the slot.
+   std::vector<std::optional<::tt::runtime::Tensor>> stagedSlots;
++  /// One per trace input: for a stageable input that isn't staged, the calls
++  /// since it last came in another buffer (saturating; the maximum before its
++  /// first move). One that moves again within a few calls is staged; one that
++  /// stayed in place longer is read in place by a new capture.
++  std::vector<uint32_t> callsInPlace;
+ };
+ 
+ /// Cache for storing captured traces.
+diff --git a/runtime/lib/ttnn/operations/trace/capture_or_execute_trace.cpp b/runtime/lib/ttnn/operations/trace/capture_or_execute_trace.cpp
+--- a/runtime/lib/ttnn/operations/trace/capture_or_execute_trace.cpp
++++ b/runtime/lib/ttnn/operations/trace/capture_or_execute_trace.cpp
+@@ -3,6 +3,9 @@
+ // SPDX-License-Identifier: Apache-2.0
+ 
+ #include <algorithm>
++#include <cstdint>
++#include <cstdlib>
++#include <limits>
+ 
+ #include "operations/trace/capture_or_execute_trace.h"
+ #include "tt/runtime/detail/common/logger.h"
+@@ -394,22 +397,47 @@
+   return true;
+ }
+ 
+-// Stages each stageable input that comes in another buffer than the variants
+-// were captured with, such as a program's per-call inputs: it gets a slot of
+-// its own, which the variants captured from now on read. A buffer that stays
+-// the same, such as a weight, keeps being read in place. The variants that read
+-// a moved input in place can't be replayed any more, so they all go before the
+-// slots are allocated, which frees their buffers first: all variants therefore
+-// read an input that isn't staged at the same address, also when allocating a
+-// slot fails.
++// Calls a stageable input must stay in place between moves to be read in place
++// by a new capture rather than staged. TTMLIR_TRACE_RECAPTURE_MIN_CALLS
++// overrides the default; 0 stages every moved input, as before.
++static uint32_t minCallsInPlaceToRecapture() {
++  static const uint32_t value = [] {
++    const char *env = std::getenv("TTMLIR_TRACE_RECAPTURE_MIN_CALLS");
++    if (env == nullptr || *env == '\0') {
++      return uint32_t{8};
++    }
++    return static_cast<uint32_t>(std::min<unsigned long long>(
++        std::strtoull(env, nullptr, 10), std::numeric_limits<uint32_t>::max()));
++  }();
++  return value;
++}
++
++// Handles each stageable input that comes in another buffer than the variants
++// were captured with. One that moves again within a few calls, such as a
++// program's per-call inputs, is staged: it gets a slot of its own, which the
++// variants captured from now on read, and it is copied into the slot before
++// every replay. One that moved after staying in place for a while, such as a
++// weight that a weight update replaced, is read in place again by a new
++// capture instead: a slot would keep a second copy of it for every traced
++// program (all the model's weights per program after one update) and copy it
++// on every replay.
++// A buffer that stays the same keeps being read in place. The variants that
++// read a moved input in place can't be replayed any more, so they all go
++// before the slots are allocated, which frees their buffers first: all
++// variants therefore read an input that isn't staged at the same address, also
++// when allocating a slot fails.
+ static void stageMovedInputs(
+     const ::tt::target::ttnn::CaptureOrExecuteTraceOp *op,
+     ProgramContext &context, TraceCache &traceCache, TraceData &traceData) {
+   if (traceData.variants.empty()) {
+     return;
+   }
++  const uint32_t kMinCallsInPlace = minCallsInPlaceToRecapture();
++  traceData.callsInPlace.resize(op->inputs()->size(),
++                                std::numeric_limits<uint32_t>::max());
+   const TraceVariant &captured = traceData.variants.front();
+   std::vector<size_t> moved;
++  bool recapture = false;
+   for (size_t i = 0; i < op->inputs()->size(); ++i) {
+     if (!isStageableInput(op, i) || isStaged(traceData, i)) {
+       continue;
+@@ -420,18 +448,40 @@
+         captured.inputTensors[i]
+             .as<::tt::runtime::ttnn::TTNNTensorWrapper>(DeviceRuntime::TTNN)
+             .getTensor();
+-    if (!capturedInput.is_allocated() ||
+-        capturedInput.mesh_buffer().address() !=
+-            current.mesh_buffer().address()) {
++    const bool hasMoved = !capturedInput.is_allocated() ||
++                          capturedInput.mesh_buffer().address() !=
++                              current.mesh_buffer().address();
++    uint32_t &callsInPlace = traceData.callsInPlace[i];
++    if (!hasMoved) {
++      callsInPlace = std::max(callsInPlace, callsInPlace + 1);
++    } else if (kMinCallsInPlace == 0 || callsInPlace < kMinCallsInPlace) {
+       moved.push_back(i);
++    } else {
++      callsInPlace = 0;
++      recapture = true;
+     }
+   }
+-  if (moved.empty()) {
++  if (moved.empty() && !recapture) {
+     return;
+   }
+   while (!traceData.variants.empty()) {
+     traceCache.evictOldestVariant(traceData, /*replacementTensors=*/{});
+   }
++  if (moved.empty()) {
++    LOG_DEBUG("Capturing a trace again for inputs that came in another buffer");
++    debug::Stats::get().incrementStat("RecapturedForMovedInput");
++    return;
++  }
++  uint64_t stagedBytes = 0;
++  for (size_t i : moved) {
++    stagedBytes += context.getTensorPool()
++                       .getTTNNTensorAndValidate(op->inputs()->Get(i))
++                       .mesh_buffer()
++                       .size();
++  }
++  LOG_INFO("Staging ", moved.size(), " trace inputs (", stagedBytes >> 20,
++           " MiB per device), which came in other buffers again within ",
++           kMinCallsInPlace, " calls, into slots of their own");
+   for (size_t i : moved) {
+     LOG_DEBUG("Staging trace input ", i, ", which came in another buffer");
+     const ::ttnn::Tensor &current =
