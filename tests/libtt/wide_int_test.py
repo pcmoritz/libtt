@@ -40,8 +40,21 @@ def ngram_hash(t, m, s):
     return ngram_mix(t, m)[:, None] % s[None, :]
 
 
-def test_ngram_hash():
-    assert_same(run(ngram_hash, TOKENS, MULTIPLIERS, SIZES), reference(ngram_hash, TOKENS, MULTIPLIERS, SIZES))
+@pytest.mark.parametrize("level", ["O0", "O1"])
+def test_ngram_hash(level, tmp_path):
+    args = TOKENS, MULTIPLIERS, SIZES
+    with jax.enable_x64(True):
+        f = jax.jit(ngram_hash, compiler_options={"optimization_level": level, "export_path": str(tmp_path)})
+        result = f(*jax.device_put(args, jax.devices("tt")[0]))
+        result.copy_to_host_async()
+        assert_same(np.asarray(result), reference(ngram_hash, *args))
+
+    # Tiling the three inputs and the result would add four host round trips.
+    (ir,) = (tmp_path / "irs").glob("ttnn_[0-9]*.mlir")
+    program = ir.read_text()
+    assert '"ttnn.wide_int"' in program
+    assert '"ttnn.to_layout"' not in program
+    assert '"ttnn.from_device"' not in program
 
 
 def test_ngram_hash_with_strided_inputs():

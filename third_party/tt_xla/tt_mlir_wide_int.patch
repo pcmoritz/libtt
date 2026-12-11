@@ -298,30 +298,39 @@ diff --git a/lib/Dialect/TTIR/Pipelines/TTIRPipelines.cpp b/lib/Dialect/TTIR/Pip
 diff --git a/lib/Dialect/TTNN/Transforms/TTNNLayout.cpp b/lib/Dialect/TTNN/Transforms/TTNNLayout.cpp
 --- a/lib/Dialect/TTNN/Transforms/TTNNLayout.cpp
 +++ b/lib/Dialect/TTNN/Transforms/TTNNLayout.cpp
-@@ -70,6 +70,11 @@ static TensorMemoryLayoutAttr getMemoryLayoutAttr(MLIRContext *ctx,
+@@ -68,6 +68,12 @@ static TensorMemoryLayoutAttr getMemoryLayoutAttr(MLIRContext *ctx,
+   return TensorMemoryLayoutAttr{};
+ }
  
++// wide_int and the 64-bit RNG state use row-major buffers. Tiled inputs
++// and results would require a round trip through host memory.
++static bool shouldTileByDefault(Type type) {
++  return !cast<RankedTensorType>(type).getElementType().isInteger(64);
++}
++
  static TTNNLayoutAttr createLayoutAttr(MLIRContext *ctx, RankedTensorType type,
                                         BufferType bufferType, bool isTiled) {
-+  // libtt: 64-bit integer tensors (stablehlo-wide-integers) are row-major.
-+  if (auto intType = mlir::dyn_cast<IntegerType>(type.getElementType());
-+      intType && intType.getWidth() == 64) {
-+    isTiled = false;
-+  }
  
-   // Default to single core grid.
-   llvm::SmallVector<int64_t> tensorGridShape{1, 1};
-@@ -140,6 +145,11 @@ public:
- static std::optional<RankedTensorType>
- createDesiredType(PatternRewriter &rewriter, RankedTensorType ty,
-                   BufferType desiredBufferType, bool tiled) {
-+  // libtt: 64-bit integer tensors (stablehlo-wide-integers) are row-major.
-+  if (auto intType = mlir::dyn_cast<IntegerType>(ty.getElementType());
-+      intType && intType.getWidth() == 64) {
-+    tiled = false;
-+  }
-   TensorMemoryLayoutAttr desiredMemLayoutAttr =
-       getMemoryLayoutAttr(rewriter.getContext(), desiredBufferType);
+@@ -128,8 +134,8 @@ public:
+         return type;
+       }
+
+-      TTNNLayoutAttr newLayout =
+-          createLayoutAttr(ctx, type, bufferType, isTiled);
++      TTNNLayoutAttr newLayout = createLayoutAttr(
++          ctx, type, bufferType, isTiled && shouldTileByDefault(type));
+       return RankedTensorType::get(type.getShape(), type.getElementType(),
+                                    newLayout);
+     });
+@@ -878,7 +884,7 @@ public:
+       BufferType desiredBufferType =
+           forceHost ? BufferType::SystemMemory : g_defaultMemorySpaceDevice;
  
+-      bool isTiled = !forceHost;
++      bool isTiled = !forceHost && shouldTileByDefault(operand.get().getType());
+
+       Location newLoc =
+           appendInputSuffix(op.getLoc(), operand.getOperandNumber());
 diff --git a/lib/Dialect/TTNN/Transforms/Workarounds/TTNNWorkaroundsPatterns.cpp b/lib/Dialect/TTNN/Transforms/Workarounds/TTNNWorkaroundsPatterns.cpp
 --- a/lib/Dialect/TTNN/Transforms/Workarounds/TTNNWorkaroundsPatterns.cpp
 +++ b/lib/Dialect/TTNN/Transforms/Workarounds/TTNNWorkaroundsPatterns.cpp
@@ -506,7 +515,17 @@ diff --git a/runtime/lib/ttnn/runtime.cpp b/runtime/lib/ttnn/runtime.cpp
    default:
      LOG_FATAL("Unsupported data type");
    }
-@@ -503,6 +523,10 @@ namespace utils {
+@@ -334,6 +354,9 @@ toHostSingleTensor(const ::tt::runtime::ttnn::TTNNTensorWrapper &tensorWrapper,
+                    bool untilize, bool blocking) {
+   const ::ttnn::Tensor &inputTensor = tensorWrapper.getTensor();
+   bool shouldRetain = tensorWrapper.shouldRetain();
++  // Row-major results need no conversion. Keep readback asynchronous even
++  // for types without device untilize support, such as int64.
++  untilize = untilize && inputTensor.layout() != ::ttnn::Layout::ROW_MAJOR;
+
+   // If the tensor is on host, no event recording needed
+   if (utils::isOnHost(inputTensor.storage_type())) {
+@@ -503,6 +526,10 @@ namespace utils {
            return hostBufferOver<float8_e5m2>(bytes, numElements);
          case ::ttnn::DataType::INT32:
            return hostBufferOver<int32_t>(bytes, numElements);
