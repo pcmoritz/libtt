@@ -14,7 +14,7 @@ import pytest
 def run(f, *args):
     with jax.enable_x64(True):
         dev = jax.devices("tt")[0]
-        return np.asarray(jax.jit(f)(*(jax.device_put(a, dev) for a in args)))
+        return jax.tree.map(np.asarray, jax.jit(f)(*(jax.device_put(a, dev) for a in args)))
 
 
 def reference(f, *args):

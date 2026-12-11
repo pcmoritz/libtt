@@ -876,13 +876,23 @@ public:
   explicit UInt64Lowering(func::FuncOp func) : func(func) {}
 
   void run() {
+    // Ops in the function or a shard_map body: region bodies (sort
+    // comparators, reductions) follow their op's types.
     SmallVector<Operation *> ops;
     func.walk([&](Operation *op) {
-      if (op->getDialect() &&
-          op->getDialect()->getNamespace() ==
+      if (!op->getDialect() ||
+          op->getDialect()->getNamespace() !=
               shlo::StablehloDialect::getDialectNamespace()) {
-        ops.push_back(op);
+        return;
       }
+      for (Operation *parent = op->getParentOp();
+           parent && parent != func.getOperation();
+           parent = parent->getParentOp()) {
+        if (!isManualComputation(parent)) {
+          return;
+        }
+      }
+      ops.push_back(op);
     });
     for (Operation *op : ops) {
       bool touches = false;
@@ -907,7 +917,7 @@ public:
                  bitcast && lowerBitcast(bitcast)) {
       } else if (capableUnsigned(op)) {
         lowerElementwise(op);
-      } else {
+      } else if (!lowerHalves(op)) {
         lowerLowWord(op);
       }
     }
@@ -962,13 +972,25 @@ private:
     auto stateType = cast<RankedTensorType>(op.getInitialState().getType());
     auto outType = cast<RankedTensorType>(op.getOutput().getType());
     auto elementType = dyn_cast<IntegerType>(outType.getElementType());
-    if (!isU64(stateType) || !stateType.hasStaticShape() ||
-        stateType.getNumElements() != 2 || !outType.hasStaticShape() ||
-        !elementType || !elementType.isUnsigned() ||
-        elementType.getWidth() > 64 ||
-        outType.getNumElements() >= (int64_t{1} << 32)) {
-      op.emitOpError("needs a state of two unsigned 64-bit integers and "
-                     "unsigned outputs of up to 64 bits, fewer than 2^32");
+    if (!stateType.hasStaticShape() || !outType.hasStaticShape()) {
+      op.emitOpError("with a dynamic shape isn't supported");
+      return;
+    }
+    // Two words fill the key and the counter beside the element index. A
+    // third word could only change the bits by aliasing another state.
+    if (!isU64(stateType) || stateType.getRank() != 1 ||
+        stateType.getDimSize(0) != 2) {
+      op.emitOpError("needs a state of two unsigned 64-bit integers");
+      return;
+    }
+    if (!elementType || !elementType.isUnsigned() ||
+        elementType.getWidth() > 64) {
+      op.emitOpError("generates unsigned integers of up to 64 bits, not ")
+          << outType.getElementType();
+      return;
+    }
+    if (outType.getNumElements() >= (int64_t{1} << 32)) {
+      op.emitOpError("generates fewer than 2^32 elements");
       return;
     }
     OpBuilder builder(op);
@@ -1187,10 +1209,105 @@ private:
 
   // Any other op runs on the low words, as before: uint64 operands narrow to
   // uint32 and uint64 results widen back (zero-extended).
+  // Data movement on uint64 (dynamic slices and updates, gathers,
+  // concatenation, padding, reversal) runs on the low and the high words,
+  // which wide_int joins again. Index operands take their low words.
+  bool lowerHalves(Operation *op) {
+    if (op->getNumResults() != 1 || op->getNumRegions() != 0 ||
+        !isU64(op->getResult(0).getType())) {
+      return false;
+    }
+    unsigned dataOperands = 0;
+    if (isa<shlo::DynamicUpdateSliceOp, shlo::PadOp>(op)) {
+      dataOperands = 2;
+    } else if (isa<shlo::DynamicSliceOp, shlo::GatherOp, shlo::ReverseOp>(
+                   op)) {
+      dataOperands = 1;
+    } else if (isa<shlo::ConcatenateOp>(op)) {
+      dataOperands = op->getNumOperands();
+    } else {
+      return false;
+    }
+    for (unsigned i = 0; i < dataOperands; ++i) {
+      if (!isU64(op->getOperand(i).getType())) {
+        return false;
+      }
+    }
+    OpBuilder builder(op);
+    Location loc = op->getLoc();
+    MLIRContext *ctx = op->getContext();
+    Value thirtyTwo = builder.create<shlo::ConstantOp>(
+        loc, DenseElementsAttr::get(RankedTensorType::get({}, u32Type(ctx)),
+                                    APInt(32, 32)));
+    SmallVector<Value> lo, hi;
+    for (unsigned i = 0; i < op->getNumOperands(); ++i) {
+      Value v = op->getOperand(i);
+      if (!isU64(v.getType())) {
+        lo.push_back(v);
+        hi.push_back(v);
+        continue;
+      }
+      Type half = withElement(v.getType(), u32Type(ctx));
+      Value low = elementwise(builder, loc, half, {v}, kCopy,
+                              /*isSigned=*/false);
+      lo.push_back(low);
+      hi.push_back(i < dataOperands
+                       ? elementwise(builder, loc, half, {v, thirtyTwo}, kShr,
+                                     /*isSigned=*/false)
+                       : low);
+    }
+    Type wideType = op->getResult(0).getType();
+    Type halfType = withElement(wideType, u32Type(ctx));
+    auto onHalf = [&](ArrayRef<Value> operands) {
+      Operation *clone = builder.clone(*op);
+      clone->setOperands(operands);
+      clone->getResult(0).setType(halfType);
+      return clone->getResult(0);
+    };
+    Value loResult = onHalf(lo);
+    Value hiResult = onHalf(hi);
+    Value high = elementwise(builder, loc, wideType, {hiResult, thirtyTwo},
+                             kShl, /*isSigned=*/false);
+    Value result = elementwise(builder, loc, wideType, {high, loResult}, kOr,
+                               /*isSigned=*/false);
+    op->getResult(0).replaceAllUsesWith(result);
+    op->erase();
+    return true;
+  }
+
+  // Any other op on uint64 gets the low words, and its uint64 results are
+  // their zero extension. The bodies of ops with regions (sort comparators,
+  // reductions) take the 32-bit types with them.
   void lowerLowWord(Operation *op) {
     if (op->getNumRegions() != 0) {
-      op->emitWarning("libtt: uint64 operation with regions keeps its types");
-      return;
+      bool constants = false;
+      for (Region &region : op->getRegions()) {
+        region.walk([&](shlo::ConstantOp constant) {
+          constants |= isU64(constant.getType());
+        });
+      }
+      if (constants) {
+        op->emitWarning("libtt: uint64 operation with uint64 constants in "
+                        "its regions keeps its types");
+        return;
+      }
+      Type u32 = u32Type(op->getContext());
+      for (Region &region : op->getRegions()) {
+        region.walk([&](Block *block) {
+          for (BlockArgument arg : block->getArguments()) {
+            if (isU64(arg.getType())) {
+              arg.setType(withElement(arg.getType(), u32));
+            }
+          }
+        });
+        region.walk([&](Operation *inner) {
+          for (OpResult result : inner->getResults()) {
+            if (isU64(result.getType())) {
+              result.setType(withElement(result.getType(), u32));
+            }
+          }
+        });
+      }
     }
     OpBuilder builder(op);
     for (OpOperand &operand : op->getOpOperands()) {
