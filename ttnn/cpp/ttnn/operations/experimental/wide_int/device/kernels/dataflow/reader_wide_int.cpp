@@ -48,7 +48,7 @@ void fill(
             if constexpr (fast) {
                 // The input's row `row` holds the same elements at the same bytes as the output's.
                 const uint32_t start = j0 * 8;
-                const uint32_t bytes = page_bytes - start < kTileBytes ? page_bytes - start : kTileBytes;
+                const uint32_t bytes = page_bytes - start < lane_stride * 8 ? page_bytes - start : lane_stride * 8;
                 noc.async_read(
                     accessor, in, bytes, {.page_id = row, .offset_bytes = start}, {.offset_bytes = lane * 8});
             } else {

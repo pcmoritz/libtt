@@ -3,7 +3,7 @@
 //
 // wide_int on the vector unit: the reader gathers each input into tiles of 64-bit lanes, the compute kernel works on
 // the lanes with the SFPU and the writer stores the result lanes as the output dtype. A tile is an Int32 32x32 tile
-// of kLanes 64-bit lanes, each lane's low word first, so a lane's two words land in the same SFPU lane of two
+// of 512 64-bit lanes, each lane's low word first, so a lane's two words land in the same SFPU lane of two
 // adjacent DEST rows (even and odd columns). Reader and writer walk the same tiles (for_each_run).
 
 #pragma once
@@ -24,9 +24,6 @@ using Op = ttnn::experimental::WideIntOp;
 
 constexpr uint32_t kInt64 = 0, kUInt64 = 1, kInt32 = 2, kUInt32 = 3, kUInt16 = 4, kUInt8 = 5, kInt8 = 6, kFloat32 = 7,
                    kBFloat16 = 8;
-
-constexpr uint32_t kLanes = 512;
-constexpr uint32_t kTileBytes = 8 * kLanes;
 
 inline float bits_to_float(uint32_t bits) {
     union {
@@ -171,9 +168,8 @@ uint64_t read(
 }
 
 // The runs of output elements that tile `t` holds: fn(row, j0, j1, lane) for elements [j0, j1) of output row `row`,
-// the first of them in lane `lane`. Rows of at most kLanes elements: rows_per_tile whole rows per tile, the k-th at
-// lane k * lane_stride (the row's elements rounded up to 8, 64 bytes). Longer rows: one segment of kLanes
-// elements per tile, `segs` tiles per row.
+// the first of them in lane `lane`. A tile holds rows_per_tile rows spaced lane_stride lanes apart,
+// or one segment of up to lane_stride lanes when the row spans several tiles.
 template <uint32_t wo, uint32_t lane_stride, uint32_t rows_per_tile, uint32_t segs, typename Fn>
 inline void for_each_run(uint32_t t, uint32_t num_rows, Fn&& fn) {
     if constexpr (segs == 1) {
@@ -184,8 +180,8 @@ inline void for_each_run(uint32_t t, uint32_t num_rows, Fn&& fn) {
         }
     } else {
         const uint32_t row = t / segs;
-        const uint32_t j0 = (t - row * segs) * kLanes;
-        fn(row, j0, j0 + kLanes < wo ? j0 + kLanes : wo, 0u);
+        const uint32_t j0 = (t - row * segs) * lane_stride;
+        fn(row, j0, wo - j0 < lane_stride ? wo : j0 + lane_stride, 0u);
     }
 }
 

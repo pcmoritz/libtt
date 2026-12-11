@@ -62,8 +62,8 @@ void kernel_main() {
             const uint32_t rows = r0 + rows_per_tile < num_rows ? rows_per_tile : num_rows - r0;
             lanes = (rows - 1) * lane_stride + wo;
         } else {
-            const uint32_t j0 = (t % segs) * 512;
-            lanes = wo - j0 < 512 ? wo - j0 : 512;
+            const uint32_t j0 = (t % segs) * lane_stride;
+            lanes = wo - j0 < lane_stride ? wo - j0 : lane_stride;
         }
         MATH((ckernel::sfpu::wide_int_tile<op, is_signed>((lanes + 31) / 32)));
         tile_regs_commit();

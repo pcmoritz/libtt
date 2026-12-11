@@ -91,6 +91,18 @@ def test_elementwise(f):
     assert_same(run(f, BIG, SMALL), reference(f, BIG, SMALL))
 
 
+def test_segmented_rows():
+    # Several cores write one row. Exercise both direct and staged writes, including the last partial segment.
+    x = np.random.default_rng(3).integers(-(1 << 61), 1 << 61, size=(3, 513), dtype=np.int64)
+
+    def f(a):
+        y = a * 3
+        return y, y.astype(np.int32), y.astype(np.uint8), y < 0
+
+    for got, want in zip(run(f, x), f(x)):
+        assert_same(got, want)
+
+
 def test_conversions():
     def f(a):
         return a.astype(jnp.float32), (a >> 40).astype(jnp.int32), a.astype(jnp.int32)

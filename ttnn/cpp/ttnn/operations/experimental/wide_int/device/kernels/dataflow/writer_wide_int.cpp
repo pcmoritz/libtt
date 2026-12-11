@@ -44,7 +44,7 @@ void kernel_main() {
             for_each_run<wo, lane_stride, rows_per_tile, segs>(
                 t, num_rows, [&](uint32_t row, uint32_t j0, uint32_t, uint32_t lane) {
                     const uint32_t start = j0 * 8;
-                    const uint32_t bytes = pao - start < kTileBytes ? pao - start : kTileBytes;
+                    const uint32_t bytes = pao - start < lane_stride * 8 ? pao - start : lane_stride * 8;
                     noc.async_write(
                         out, output, bytes, {.offset_bytes = lane * 8}, {.page_id = row, .offset_bytes = start});
                 });

@@ -58,7 +58,9 @@ constexpr uint32_t kWindowBytes = 2048;
 
 uint32_t last_dim(const ttnn::Shape& shape) { return shape.rank() == 0 ? 1 : shape[-1]; }
 
-constexpr uint32_t kLanes = 512;  // 64-bit lanes per tile (kernels/dataflow/wide_int_common.hpp)
+uint32_t div_up(uint32_t n, uint32_t d) { return n / d + (n % d != 0); }
+
+constexpr uint32_t kLanes = 512;  // 64-bit lanes per tile
 constexpr uint32_t kTileBytes = 8 * kLanes;
 
 // An input that is a 64-bit tensor of the output's shape, read as it is: the reader copies its pages.
@@ -79,8 +81,7 @@ bool reads_as_is(const Tensor& t, const WideIntView& view, const ttnn::Shape& sh
 }  // namespace
 
 // The reader gathers the inputs into tiles of 64-bit lanes, the compute kernel runs the operation on the SFPU, the
-// writer stores the lanes as the output dtype. A tile holds kLanes elements: whole output rows of up to kLanes
-// elements, each starting at a multiple of 8 lanes, or a kLanes-element segment of a longer row.
+// writer stores the lanes as the output dtype. A tile holds either several whole rows or a segment of one row.
 ttnn::device_operation::ProgramArtifacts WideIntProgramFactory::create_program_artifacts(
     const WideIntParams& params, const WideIntInputs& tensor_args, Tensor& output) {
     std::vector<const Tensor*> inputs = {&tensor_args.a};
@@ -101,20 +102,22 @@ ttnn::device_operation::ProgramArtifacts WideIntProgramFactory::create_program_a
     auto* device = output.device();
     const auto grid = device->compute_with_storage_grid_size();
 
-    // Fewer rows per tile than fit when that gives every core a few tiles: a small tensor's rows spread over the
-    // cores, and a core's reader, compute kernel and writer work on different tiles at once. A tile's SFPU pass
-    // covers its rows in groups of 32 lanes, so a tile gets at least a group's worth.
-    const uint32_t lane_stride = std::max<uint32_t>((wo + 7) / 8 * 8, 8);
-    const bool whole_rows = lane_stride <= kLanes;
+    // Spread long rows across idle cores. Split only on SFPU groups (32 lanes) and 64-byte
+    // output boundaries so that even a staged byte write never overlaps another core's segment.
     const uint32_t grid_cores = grid.x * grid.y;
+    const uint32_t cores_per_row = std::max(1u, grid_cores / std::max(num_rows, 1u));
+    const uint32_t output_bytes = wide_int_dtype_bytes(params.output_dtype);
+    const uint32_t group = std::max(32u, 64 / output_bytes);
+    const uint32_t groups = div_up(wo, group * cores_per_row);
+    const uint32_t segment = std::clamp(groups, 1u, kLanes / group) * group;
+    const uint32_t segs = std::max(1u, div_up(wo, segment));
+
+    // Pack short rows at 64-byte boundaries, aiming for four tiles per core to overlap I/O and compute.
+    const uint32_t lane_stride = segs == 1 ? std::max(8u, div_up(wo, 8) * 8) : segment;
     const uint32_t rows_per_tile =
-        whole_rows ? std::clamp<uint32_t>(
-                         (num_rows + 4 * grid_cores - 1) / (4 * grid_cores),
-                         std::max<uint32_t>(32 / lane_stride, 1),
-                         kLanes / lane_stride)
-                   : 1;
-    const uint32_t segs = whole_rows ? 1 : (wo + kLanes - 1) / kLanes;
-    const uint32_t num_tiles = whole_rows ? (num_rows + rows_per_tile - 1) / rows_per_tile : num_rows * segs;
+        segs == 1 ? std::clamp(div_up(num_rows, 4 * grid_cores), std::max(32u / lane_stride, 1u), kLanes / lane_stride)
+                  : 1;
+    const uint32_t num_tiles = div_up(num_rows, rows_per_tile) * segs;
     const auto [num_cores, all_cores, core_group_1, core_group_2, tiles_per_core_1, tiles_per_core_2] =
         tt::tt_metal::split_work_to_cores(grid, std::max<uint32_t>(num_tiles, 1));
 
@@ -223,7 +226,7 @@ ttnn::device_operation::ProgramArtifacts WideIntProgramFactory::create_program_a
         .dfb_spec_name = compute_lanes ? OUT_DFB : IN_DFB[0],
         .accessor_name = "out",
         .endpoint_type = DFBEndpointType::CONSUMER});
-    const bool direct = wide_int_dtype_bytes(params.output_dtype) == 8 && params.op != WideIntOp::BitcastToFloat64;
+    const bool direct = output_bytes == 8 && params.op != WideIntOp::BitcastToFloat64;
     if (!direct) {
         writer_options.defines["HAS_STAGE"] = "1";
         dataflow_buffers.push_back({.unique_id = STAGE_DFB, .entry_size = kTileBytes, .num_entries = 1});
@@ -235,7 +238,7 @@ ttnn::device_operation::ProgramArtifacts WideIntProgramFactory::create_program_a
     tensor_parameters.push_back(TensorParameter{.unique_id = OUT_T, .spec = out_mesh.tensor_spec()});
     std::map<std::string, uint32_t> writer_ct = plan;
     writer_ct["eo"] = wide_int_dtype_code(params.output_dtype);
-    writer_ct["bo"] = wide_int_dtype_bytes(params.output_dtype);
+    writer_ct["bo"] = output_bytes;
     writer_ct["pao"] = output.buffer()->aligned_page_size();
 
     auto to_args = [](const std::map<std::string, uint32_t>& m) {
