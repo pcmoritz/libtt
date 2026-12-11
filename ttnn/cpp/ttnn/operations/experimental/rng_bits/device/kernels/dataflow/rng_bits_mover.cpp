@@ -16,6 +16,9 @@
 
 void kernel_main() {
     constexpr uint32_t state_page_bytes = get_arg(args::state_page_bytes);
+    // A UINT64 state is one row (w0, h0, w1, h1): its words move to the positions of the tile's first face that
+    // the compute kernel reads (0, 1, 16, 17), and its new value is written from 128 bytes into the entry.
+    constexpr bool u64_state = get_arg(args::u64_state) != 0;
     const uint32_t first_tile = get_arg(args::first_tile);
     const uint32_t num_tiles = get_arg(args::num_tiles);
     const uint32_t write_state = get_arg(args::write_state);
@@ -30,7 +33,23 @@ void kernel_main() {
     state_dfb.reserve_back(1);
     noc.async_read(state, state_dfb, state_page_bytes, {.page_id = 0}, {.offset_bytes = 0});
     noc.async_read_barrier();
-    if (write_state) {
+    if constexpr (u64_state) {
+        volatile uint32_t* words = reinterpret_cast<volatile uint32_t*>(state_dfb.get_write_ptr());
+        const uint32_t w1 = words[2];
+        const uint32_t h1 = words[3];
+        words[16] = w1;
+        words[17] = h1;
+        if (write_state) {
+            volatile uint32_t* out = words + 32;  // 128 bytes in
+            out[0] = words[0];
+            out[1] = words[1];
+            out[2] = w1 + 1;
+            out[3] = h1 + (w1 == 0xFFFFFFFFu);
+            const uint32_t entry_offset = state_dfb.get_write_ptr() - state_dfb.get_read_ptr() + 128;
+            noc.async_write(state_dfb, new_state, state_page_bytes, {.offset_bytes = entry_offset}, {.page_id = 0});
+            noc.async_write_barrier();
+        }
+    } else if (write_state) {
         // The new state goes out from the same entry before the compute kernel
         // sees it, with w1 restored after the write.
         volatile uint32_t* words = reinterpret_cast<volatile uint32_t*>(state_dfb.get_write_ptr());

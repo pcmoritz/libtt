@@ -102,6 +102,9 @@ std::string case_name(const ::testing::TestParamInfo<Case>& info) {
     for (uint32_t d : info.param.shape) {
         name += "_" + std::to_string(d);
     }
+    if (info.param.state[0] >> 32 != 0) {
+        name += "_HighState";
+    }
     return name;
 }
 
@@ -121,6 +124,14 @@ protected:
             ttnn::Shape({static_cast<uint32_t>(words.size()), 2}),
             TensorLayout(DataType::UINT32, PageConfig(Layout::TILE), MemoryConfig{}));
         return ttnn::Tensor::from_vector(pack_state(words), spec).to_device(mesh_device_.get());
+    }
+
+    // The same state as two native uint64 values, row-major.
+    ttnn::Tensor u64_state_tensor(const std::vector<uint64_t>& words) {
+        const TensorSpec spec(
+            ttnn::Shape({static_cast<uint32_t>(words.size())}),
+            TensorLayout(DataType::UINT64, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+        return ttnn::Tensor::from_vector(words, spec).to_device(mesh_device_.get());
     }
 
     std::shared_ptr<MeshDevice> mesh_device_;
@@ -157,12 +168,28 @@ TEST_P(RngBitsTest, MatchesReference) {
     EXPECT_EQ(outputs[1].cpu().to_vector<uint32_t>(), pack_state(new_state));
 }
 
+TEST_P(RngBitsTest, MatchesReferenceWithUInt64State) {
+    const Case& c = GetParam();
+    const auto outputs =
+        ttnn::experimental::rng_bits(u64_state_tensor(c.state), ttnn::Shape(c.shape), c.algorithm);
+    ASSERT_EQ(outputs.size(), 2u);
+    const auto bits = outputs[0].cpu().to_vector<uint32_t>();
+    EXPECT_EQ(bits, expected(c.algorithm, c.state, volume(c.shape)));
+    auto new_state = c.state;
+    new_state[1] += 1;
+    EXPECT_EQ(outputs[1].dtype(), DataType::UINT64);
+    EXPECT_EQ(outputs[1].cpu().to_vector<uint64_t>(), new_state);
+}
+
 INSTANTIATE_TEST_SUITE_P(
     RngBits,
     RngBitsTest,
     ::testing::Values(
         Case{{5, 7}, RngAlgorithm::Threefry},
         Case{{5, 7}, RngAlgorithm::Philox},
+        // High words in both state values, and a counter whose low word carries into the high one.
+        Case{{5, 7}, RngAlgorithm::Threefry, {0x1234567890ABCDEFull, 0x00000002FFFFFFFFull}},
+        Case{{5, 7}, RngAlgorithm::Philox, {0x1234567890ABCDEFull, 0x00000002FFFFFFFFull}},
         Case{{1}, RngAlgorithm::Threefry},
         Case{{1}, RngAlgorithm::Philox},
         Case{{33}, RngAlgorithm::Threefry},

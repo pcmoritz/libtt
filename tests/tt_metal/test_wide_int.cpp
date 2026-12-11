@@ -1,0 +1,254 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// INT64/UINT64 tensors hold 64-bit integers exactly on the device, row-major and tiled, and
+// ttnn::experimental::wide_int computes on them in 64 bits: element-wise arithmetic, bitwise, shift, comparison
+// and where operations with broadcasting, typecasts to and from the other dtypes, and strided views (slice,
+// permute). Qwen4's N-gram hash (token * 63-bit multiplier, xor, remainder) must match the host.
+
+#include <gtest/gtest.h>
+
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <random>
+#include <vector>
+
+#include <tt-metalium/mesh_device.hpp>
+
+#include "ttnn/operations/experimental/wide_int/wide_int.hpp"
+#include "ttnn/tensor/tensor.hpp"
+
+namespace tt::tt_metal::distributed::test {
+namespace {
+
+using ttnn::experimental::WideIntOp;
+using ttnn::experimental::WideIntView;
+
+class WideIntTest : public ::testing::Test {
+protected:
+    void SetUp() override { mesh_device_ = MeshDevice::create(MeshDeviceConfig(MeshShape{1, 1})); }
+
+    void TearDown() override {
+        if (mesh_device_) {
+            mesh_device_->close();
+            mesh_device_.reset();
+        }
+    }
+
+    template <typename T>
+    ttnn::Tensor put(const std::vector<T>& values, const std::vector<uint32_t>& shape, Layout layout = Layout::ROW_MAJOR) {
+        const TensorSpec spec(
+            ttnn::Shape(shape), TensorLayout(convert_to_data_type<T>(), PageConfig(layout), MemoryConfig{}));
+        return ttnn::Tensor::from_vector(values, spec).to_device(mesh_device_.get());
+    }
+
+    std::shared_ptr<MeshDevice> mesh_device_;
+};
+
+std::vector<int64_t> random_int64(size_t n, uint64_t seed) {
+    std::mt19937_64 rng(seed);
+    std::vector<int64_t> v(n);
+    for (auto& x : v) {
+        x = static_cast<int64_t>(rng());
+    }
+    // Edge values first.
+    const int64_t edges[] = {0, 1, -1, std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::max(),
+                             int64_t{1} << 32, -(int64_t{1} << 32), 0xFFFFFFFFll};
+    for (size_t i = 0; i < std::size(edges) && i < n; ++i) {
+        v[i] = edges[i];
+    }
+    return v;
+}
+
+TEST_F(WideIntTest, Int64RoundTripsRowMajorAndTiled) {
+    for (Layout layout : {Layout::ROW_MAJOR, Layout::TILE}) {
+        const auto values = random_int64(3 * 37, 1);
+        const auto back = put(values, {3, 37}, layout).cpu().to_vector<int64_t>();
+        EXPECT_EQ(back, values) << layout;
+        std::vector<uint64_t> u(values.begin(), values.end());
+        EXPECT_EQ(put(u, {3, 37}, layout).cpu().to_vector<uint64_t>(), u) << layout;
+    }
+}
+
+int64_t reference(WideIntOp op, int64_t a, int64_t b) {
+    const uint64_t ua = a, ub = b;
+    switch (op) {
+        case WideIntOp::Add: return static_cast<int64_t>(ua + ub);
+        case WideIntOp::Sub: return static_cast<int64_t>(ua - ub);
+        case WideIntOp::Mul: return static_cast<int64_t>(ua * ub);
+        case WideIntOp::Div:
+            if (b == 0) {
+                return -1;
+            }
+            if (a == std::numeric_limits<int64_t>::min() && b == -1) {
+                return a;
+            }
+            return a / b;
+        case WideIntOp::Rem:
+            if (b == 0) {
+                return a;
+            }
+            if (b == -1) {
+                return 0;
+            }
+            return a % b;
+        case WideIntOp::BitwiseAnd: return a & b;
+        case WideIntOp::BitwiseOr: return a | b;
+        case WideIntOp::BitwiseXor: return a ^ b;
+        case WideIntOp::Min: return std::min(a, b);
+        case WideIntOp::Max: return std::max(a, b);
+        case WideIntOp::Lt: return a < b;
+        case WideIntOp::Eq: return a == b;
+        case WideIntOp::Ge: return a >= b;
+        default: ADD_FAILURE() << "no reference"; return 0;
+    }
+}
+
+TEST_F(WideIntTest, BinaryOpsBroadcast) {
+    const auto a = random_int64(4 * 33, 2);
+    auto b = random_int64(33, 3);
+    b[5] = 0;
+    b[6] = -1;
+    const auto ta = put(a, {4, 33});
+    const auto tb = put(b, {1, 33});
+    for (WideIntOp op :
+         {WideIntOp::Add, WideIntOp::Sub, WideIntOp::Mul, WideIntOp::Div, WideIntOp::Rem, WideIntOp::BitwiseAnd,
+          WideIntOp::BitwiseOr, WideIntOp::BitwiseXor, WideIntOp::Min, WideIntOp::Max, WideIntOp::Lt, WideIntOp::Eq,
+          WideIntOp::Ge}) {
+        const auto got = ttnn::experimental::wide_int_eltwise(op, {ta, tb}, DataType::INT64, true)
+                             .cpu()
+                             .to_vector<int64_t>();
+        ASSERT_EQ(got.size(), a.size());
+        size_t bad = 0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            const int64_t want = reference(op, a[i], b[i % 33]);
+            if (got[i] != want && bad++ < 4) {
+                ADD_FAILURE() << "op " << static_cast<int>(op) << " element " << i << ": " << got[i] << " vs " << want;
+            }
+        }
+        EXPECT_EQ(bad, 0u) << "op " << static_cast<int>(op);
+    }
+}
+
+TEST_F(WideIntTest, Typecasts) {
+    const auto a = random_int64(70, 4);
+    const auto ta = put(a, {70});
+    const auto i32 = ttnn::experimental::wide_int_eltwise(WideIntOp::Copy, {ta}, DataType::INT32, true)
+                         .cpu()
+                         .to_vector<int32_t>();
+    for (size_t i = 0; i < a.size(); ++i) {
+        EXPECT_EQ(i32[i], static_cast<int32_t>(a[i])) << i;
+    }
+    std::vector<int32_t> narrow = {0, 1, -1, 2147483647, -2147483647 - 1, 12345};
+    const auto wide = ttnn::experimental::wide_int_eltwise(WideIntOp::Copy, {put(narrow, {6})}, DataType::INT64, true)
+                          .cpu()
+                          .to_vector<int64_t>();
+    for (size_t i = 0; i < narrow.size(); ++i) {
+        EXPECT_EQ(wide[i], narrow[i]) << i;
+    }
+    std::vector<uint32_t> unarrow = {0, 1, 0xFFFFFFFFu, 0x80000000u};
+    const auto uwide =
+        ttnn::experimental::wide_int_eltwise(WideIntOp::Copy, {put(unarrow, {4})}, DataType::UINT64, false)
+            .cpu()
+            .to_vector<uint64_t>();
+    for (size_t i = 0; i < unarrow.size(); ++i) {
+        EXPECT_EQ(uwide[i], unarrow[i]) << i;
+    }
+    std::vector<float> f = {0.0f, 1.5f, -1.5f, 3.0e9f, -3.0e9f, 1.0e30f};
+    const auto fi = ttnn::experimental::wide_int_eltwise(WideIntOp::Copy, {put(f, {6})}, DataType::INT64, true)
+                        .cpu()
+                        .to_vector<int64_t>();
+    const int64_t fwant[] = {0, 1, -1, 3000000000ll, -3000000000ll, std::numeric_limits<int64_t>::max()};
+    for (size_t i = 0; i < f.size(); ++i) {
+        EXPECT_EQ(fi[i], fwant[i]) << i;
+    }
+    const auto back = ttnn::experimental::wide_int_eltwise(WideIntOp::Copy, {put(std::vector<int64_t>{-3, 1ll << 40}, {2})},
+                                                           DataType::FLOAT32, true)
+                          .cpu()
+                          .to_vector<float>();
+    EXPECT_EQ(back[0], -3.0f);
+    EXPECT_EQ(back[1], static_cast<float>(1ll << 40));
+}
+
+TEST_F(WideIntTest, ViewsSliceAndPermute) {
+    std::vector<int64_t> a(6 * 5);
+    for (size_t i = 0; i < a.size(); ++i) {
+        a[i] = (static_cast<int64_t>(i) << 40) + 7;
+    }
+    const auto ta = put(a, {6, 5});
+    // Transpose to [5, 6]: output (i, j) reads input (j, i) = j * 5 + i.
+    const auto t = ttnn::experimental::wide_int(
+                       WideIntOp::Copy, {ta}, {WideIntView{.offset = 0, .strides = {1, 5}}}, ttnn::Shape({5, 6}),
+                       DataType::INT64, true)
+                       .cpu()
+                       .to_vector<int64_t>();
+    for (uint32_t i = 0; i < 5; ++i) {
+        for (uint32_t j = 0; j < 6; ++j) {
+            EXPECT_EQ(t[i * 6 + j], a[j * 5 + i]);
+        }
+    }
+    // Last column as [6, 1]: offset 4, stride 5.
+    const auto s = ttnn::experimental::wide_int(
+                       WideIntOp::Copy, {ta}, {WideIntView{.offset = 4, .strides = {5, 0}}}, ttnn::Shape({6, 1}),
+                       DataType::INT64, true)
+                       .cpu()
+                       .to_vector<int64_t>();
+    for (uint32_t i = 0; i < 6; ++i) {
+        EXPECT_EQ(s[i], a[i * 5 + 4]);
+    }
+}
+
+TEST_F(WideIntTest, WhereSelects) {
+    std::vector<int64_t> a = {1ll << 50, 2, 3, 4};
+    std::vector<int64_t> b = {-5, -(1ll << 45), -7, -8};
+    std::vector<bfloat16> cond = {bfloat16(1.0f), bfloat16(0.0f), bfloat16(-2.0f), bfloat16(0.0f)};
+    const auto got = ttnn::experimental::wide_int_eltwise(
+                         WideIntOp::Where, {put(cond, {4}), put(a, {4}), put(b, {4})}, DataType::INT64, true)
+                         .cpu()
+                         .to_vector<int64_t>();
+    EXPECT_EQ(got, (std::vector<int64_t>{1ll << 50, -(1ll << 45), 3, -8}));
+}
+
+TEST_F(WideIntTest, NgramHashMatchesHost) {
+    // tokens [T, 3] times multipliers below 2^63 / vocab, xor, remainder by primes near 1e7.
+    const uint32_t T = 257;
+    std::mt19937_64 rng(5);
+    std::vector<int64_t> tokens(T * 3);
+    for (auto& t : tokens) {
+        t = static_cast<int64_t>(rng() % 248320);
+    }
+    const std::vector<int64_t> mult = {33350356283905ll, 20916434706183ll, 4120394562887ll};
+    const std::vector<int64_t> sizes = {10000019, 10000079, 10000103, 10000121};
+    const auto tt = put(tokens, {T, 3});
+    const auto tm = put(mult, {1, 3});
+    const auto prod = ttnn::experimental::wide_int_eltwise(WideIntOp::Mul, {tt, tm}, DataType::INT64, true);
+    auto column = [&](uint32_t c) {
+        return ttnn::experimental::wide_int(
+            WideIntOp::Copy, {prod}, {WideIntView{.offset = c, .strides = {3, 0}}}, ttnn::Shape({T, 1}),
+            DataType::INT64, true);
+    };
+    const auto mix = ttnn::experimental::wide_int_eltwise(
+        WideIntOp::BitwiseXor,
+        {ttnn::experimental::wide_int_eltwise(WideIntOp::BitwiseXor, {column(0), column(1)}, DataType::INT64, true),
+         column(2)},
+        DataType::INT64,
+        true);
+    const auto ids =
+        ttnn::experimental::wide_int_eltwise(WideIntOp::Rem, {mix, put(sizes, {1, 4})}, DataType::INT32, true)
+            .cpu()
+            .to_vector<int32_t>();
+    ASSERT_EQ(ids.size(), T * 4);
+    size_t bad = 0;
+    for (uint32_t i = 0; i < T; ++i) {
+        const int64_t m = (tokens[i * 3] * mult[0]) ^ (tokens[i * 3 + 1] * mult[1]) ^ (tokens[i * 3 + 2] * mult[2]);
+        for (uint32_t h = 0; h < 4; ++h) {
+            if (ids[i * 4 + h] != static_cast<int32_t>(m % sizes[h]) && bad++ < 4) {
+                ADD_FAILURE() << i << "," << h << ": " << ids[i * 4 + h] << " vs " << m % sizes[h];
+            }
+        }
+    }
+    EXPECT_EQ(bad, 0u);
+}
+
+}  // namespace
+}  // namespace tt::tt_metal::distributed::test

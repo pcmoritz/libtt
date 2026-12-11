@@ -26,19 +26,23 @@ void RngBitsOperation::validate_on_program_cache_miss(const operation_attributes
         state.device()->arch() == tt::ARCH::BLACKHOLE, "rng_bits is only implemented for Blackhole, got {}",
         state.device()->arch());
     TT_FATAL(
-        state.dtype() == DataType::UINT32,
-        "rng_bits: the state must be UINT32, got {}",
-        state.dtype());
-    TT_FATAL(
         state.memory_config().memory_layout() == tt::tt_metal::TensorMemoryLayout::INTERLEAVED,
         "rng_bits: the state must be interleaved");
-    // Low/high pairs in the first face of a tile, with optional leading unit dimensions.
     const auto& shape = state.logical_shape();
-    TT_FATAL(state.layout() == Layout::TILE, "rng_bits: the state must be tiled");
-    TT_FATAL(
-        shape.rank() >= 2 && shape[-1] == 2 && shape[-2] == 2 && shape.volume() == 4,
-        "rng_bits: expected [2, 2] low/high pairs, got {}",
-        shape);
+    if (state.dtype() == DataType::UINT64) {
+        // Two uint64 values, row-major.
+        TT_FATAL(state.layout() == Layout::ROW_MAJOR, "rng_bits: a UINT64 state must be row-major");
+        TT_FATAL(shape.volume() == 2 && shape[-1] == 2, "rng_bits: expected two uint64 values, got {}", shape);
+    } else {
+        // Low/high pairs in the first face of a tile, with optional leading unit dimensions.
+        TT_FATAL(
+            state.dtype() == DataType::UINT32, "rng_bits: the state must be UINT64 or UINT32, got {}", state.dtype());
+        TT_FATAL(state.layout() == Layout::TILE, "rng_bits: a UINT32 state must be tiled");
+        TT_FATAL(
+            shape.rank() >= 2 && shape[-1] == 2 && shape[-2] == 2 && shape.volume() == 4,
+            "rng_bits: expected [2, 2] low/high pairs, got {}",
+            shape);
+    }
     TT_FATAL(
         state.buffer()->num_pages() == 1, "rng_bits: the state must be one page, got {}", state.buffer()->num_pages());
 

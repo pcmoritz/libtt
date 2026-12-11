@@ -1,0 +1,107 @@
+"""64-bit integers that need all 64 bits are exact on device (stablehlo-wide-integers, ttnn INT64 and
+ttnn::experimental::wide_int); the int64 values that fit in 32 bits keep working as before.
+
+Qwen4's N-gram hash multiplies token ids by 63-bit constants, XORs the products and takes the remainder by
+table sizes near 1e7: every id was wrong when int64 values were stored in 32 bits on device.
+"""
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from jax.experimental import enable_x64
+
+
+def run(f, *args):
+    with enable_x64():
+        dev = jax.devices("tt")[0]
+        return np.asarray(jax.jit(f)(*(jax.device_put(a, dev) for a in args)))
+
+
+def reference(f, *args):
+    with np.errstate(over="ignore"):
+        return f(*args)
+
+
+def assert_same(got, want):
+    assert got.dtype == want.dtype
+    np.testing.assert_array_equal(got, want)
+
+
+TOKENS = np.random.default_rng(0).integers(0, 248320, size=(257, 3), dtype=np.int64)
+MULTIPLIERS = np.array([33350356283905, 20916434706183, 4120394562887], dtype=np.int64)
+SIZES = np.array([10000019, 10000079, 10000103, 10000121, 10000139, 10000141, 10000169, 10000189], dtype=np.int64)
+
+
+def ngram_hash(t, m, s):
+    mix = (t[:, 0] * m[0]) ^ (t[:, 1] * m[1]) ^ (t[:, 2] * m[2])
+    return mix[:, None] % s[None, :]
+
+
+def test_ngram_hash():
+    assert_same(run(ngram_hash, TOKENS, MULTIPLIERS, SIZES), reference(ngram_hash, TOKENS, MULTIPLIERS, SIZES))
+
+
+def test_ngram_hash_with_constant_multipliers():
+    def f(t, s):
+        return ngram_hash(t, jnp.asarray(MULTIPLIERS), s)
+
+    assert_same(run(f, TOKENS, SIZES), reference(ngram_hash, TOKENS, MULTIPLIERS, SIZES))
+
+
+BIG = np.random.default_rng(1).integers(-(1 << 62), 1 << 62, size=(4, 33), dtype=np.int64)
+BIG[0, :8] = [0, 1, -1, np.iinfo(np.int64).min, np.iinfo(np.int64).max, 1 << 32, -(1 << 32), 0xFFFFFFFF]
+SMALL = np.random.default_rng(2).integers(1, 1 << 20, size=(4, 33), dtype=np.int64)
+
+
+@pytest.mark.parametrize(
+    "f",
+    [
+        lambda a, b: a + b,
+        lambda a, b: a - b,
+        lambda a, b: a * b,
+        lambda a, b: a ^ b,
+        lambda a, b: a & b,
+        lambda a, b: a < b,
+        lambda a, b: a == b,
+        lambda a, b: jnp.maximum(a, b) if isinstance(a, jax.Array) else np.maximum(a, b),
+        lambda a, b: a // b,
+        lambda a, b: a % b,
+        lambda a, b: a >> (b % 64),
+        lambda a, b: (a.T * 3)[::2] - b[:, ::2].T[:17],
+    ],
+    ids=["add", "sub", "mul", "xor", "and", "lt", "eq", "max", "floordiv", "mod", "shift", "views"],
+)
+def test_elementwise(f):
+    assert_same(run(f, BIG, SMALL), reference(f, BIG, SMALL))
+
+
+def test_conversions():
+    def f(a):
+        return a.astype(jnp.float32), (a >> 40).astype(jnp.int32), a.astype(jnp.int32)
+
+    got = run(lambda a: f(a), BIG)
+    with np.errstate(over="ignore"):
+        want = (BIG.astype(np.float32), (BIG >> 40).astype(np.int32), BIG.astype(np.int32))
+    for g, w in zip(got, want):
+        assert_same(np.asarray(g), w)
+
+
+def test_wide_constants():
+    def f(a):
+        return a * np.int64(0x123456789A) + np.int64(1 << 40)
+
+    assert_same(run(f, SMALL), reference(f, SMALL))
+
+
+def test_narrow_int64_keeps_working():
+    # Positions and indices: values that fit in 32 bits through the 32-bit kernels.
+    p = np.arange(64, dtype=np.int64).reshape(4, 16)
+
+    def f(p):
+        return jnp.cumsum(p, axis=1) + 1, jnp.argmax(p, axis=1), p[jnp.arange(4), 3]
+
+    got = run(f, p)
+    want = (np.cumsum(p, axis=1) + 1, np.argmax(p, axis=1), p[np.arange(4), 3])
+    for g, w in zip(got, want):
+        np.testing.assert_array_equal(np.asarray(g), w)

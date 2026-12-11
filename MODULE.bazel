@@ -407,6 +407,7 @@ http_archive(
         "//third_party/tt_metal:binary_pow_nan.patch",
         "//third_party/tt_metal:matmul_mcast_tail_fp8.patch",
         "//third_party/tt_metal:simulation_device_static_cast.patch",
+        "//third_party/tt_metal:int64_tensor.patch",
     ],
     sha256 = "826e5ba7314e46fd4b851cde4d1e639865920a6438cd27f6352419349ff2a684",
     strip_prefix = "tt-metal-82a5752861fbc23ca6aa158ac23c9024e857d154",
@@ -532,6 +533,7 @@ git_repository(
         "//third_party/tt_xla:tt_xla_verify_once.patch",
         "//third_party/tt_xla:tt_xla_export_ttnn_pipeline.patch",
         "//third_party/tt_xla:tt_xla_execution_error_status.patch",
+        "//third_party/tt_xla:tt_xla_native_uint64.patch",
     ],
     remote = "https://github.com/tenstorrent/tt-xla.git",
 )
@@ -750,6 +752,7 @@ git_repository(
         "//third_party/tt_xla:tt_mlir_physical_layouts.patch",
         "//third_party/tt_xla:tt_mlir_cross_entropy_fw_f32.patch",
         "//third_party/tt_xla:tt_mlir_d2m_elementwise.patch",
+        "//third_party/tt_xla:tt_mlir_wide_int.patch",
     ],
     remote = "https://github.com/tenstorrent/tt-mlir.git",
 )
