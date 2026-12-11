@@ -45,6 +45,10 @@ enum class WideIntOp : uint32_t {
     // Three inputs: input 0 is the condition (non-zero selects input 1).
     Where = 40,
     Clamp = 41,  // clamp(min = input 0, input 1, max = input 2)
+    // The device holds float64 as float32: the float64 with input bits, to a float output, and the float64 bits
+    // of a float input.
+    BitcastToFloat64 = 50,
+    Float64Bits = 51,
 };
 
 // Which input element each output element reads: output element (i_0, ..., i_{R-1}) reads the input element with

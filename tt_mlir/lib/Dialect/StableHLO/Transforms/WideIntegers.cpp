@@ -83,6 +83,8 @@ enum Opcode : int32_t {
   kGe = 35,
   kWhere = 40,
   kClamp = 41,
+  kBitcastToFloat64 = 50,
+  kFloat64Bits = 51,
 };
 
 constexpr int64_t kMaxRank = 8;
@@ -272,6 +274,27 @@ Demand operandDemand(Operation *op, unsigned index, Demand resultDemand) {
     return kAll;
   }
   return kAll;
+}
+
+Value elementwise(OpBuilder &builder, Location loc, Type resultType,
+                  ValueRange inputs, int32_t opcode, bool isSigned);
+
+// Data movement that runs on the low and the high 32-bit words of 64-bit
+// values: how many leading operands are data (the rest are indices).
+std::optional<unsigned> halvesDataOperands(Operation *op) {
+  if (op->getNumResults() != 1 || op->getNumRegions() != 0) {
+    return std::nullopt;
+  }
+  if (isa<shlo::DynamicUpdateSliceOp, shlo::PadOp>(op)) {
+    return 2;
+  }
+  if (isa<shlo::DynamicSliceOp, shlo::GatherOp, shlo::ReverseOp>(op)) {
+    return 1;
+  }
+  if (isa<shlo::ConcatenateOp>(op)) {
+    return op->getNumOperands();
+  }
+  return std::nullopt;
 }
 
 class WideIntegers {
@@ -493,7 +516,8 @@ private:
       return false;
     }
     if (binaryOpcode(op) || unaryOpcode(op) || isView(op) ||
-        isa<shlo::SelectOp, shlo::ClampOp, shlo::ConvertOp>(op)) {
+        isa<shlo::SelectOp, shlo::ClampOp, shlo::ConvertOp>(op) ||
+        halvesDataOperands(op)) {
       return true;
     }
     return false;
@@ -626,7 +650,73 @@ private:
     }
   }
 
+  // Data movement on wide values: the op runs on the low words (ui32) and on
+  // the high words (i32), which wide_int joins again; index operands and a
+  // narrow result take the low 32 bits.
+  void rewriteHalves(Operation *op, unsigned dataOperands) {
+    OpBuilder builder(op);
+    Location loc = op->getLoc();
+    MLIRContext *ctx = op->getContext();
+    Value oldResult = op->getResult(0);
+    auto lowOf = [&](Value v) {
+      auto it = wideOf.find(v);
+      return it == wideOf.end() ? v : narrowOf(v, it->second, v.getType());
+    };
+    if (!wideValues.contains(oldResult)) {
+      Operation *clone = builder.clone(*op);
+      for (OpOperand &operand : clone->getOpOperands()) {
+        operand.set(lowOf(operand.get()));
+      }
+      oldResult.replaceAllUsesWith(clone->getResult(0));
+      return;
+    }
+    auto u32 = IntegerType::get(ctx, 32, IntegerType::Unsigned);
+    auto i32 = IntegerType::get(ctx, 32);
+    Value thirtyTwo = builder.create<shlo::ConstantOp>(
+        loc, DenseElementsAttr::get(RankedTensorType::get({}, i32),
+                                    APInt(32, 32)));
+    SmallVector<Value> lo, hi;
+    for (unsigned i = 0; i < op->getNumOperands(); ++i) {
+      Value v = op->getOperand(i);
+      if (i >= dataOperands || !isNarrowI64(v.getType())) {
+        Value low = isNarrowI64(v.getType()) ? lowOf(v) : v;
+        lo.push_back(low);
+        hi.push_back(low);
+        continue;
+      }
+      auto it = wideOf.find(v);
+      Value full = it == wideOf.end() ? v : it->second;
+      lo.push_back(elementwise(builder, loc, withElementType(v, u32), {full},
+                               kCopy, /*isSigned=*/true));
+      hi.push_back(elementwise(builder, loc, withElementType(v, i32),
+                               {full, thirtyTwo}, kSar, /*isSigned=*/true));
+    }
+    auto onHalf = [&](ArrayRef<Value> operands, Type element) {
+      Operation *clone = builder.clone(*op);
+      clone->setOperands(operands);
+      clone->getResult(0).setType(withElementType(oldResult, element));
+      return clone->getResult(0);
+    };
+    Value loResult = onHalf(lo, u32);
+    Value hiResult = onHalf(hi, i32);
+    Type wideType = toWide(oldResult.getType());
+    Value high = elementwise(builder, loc, wideType, {hiResult, thirtyTwo},
+                             kShl, /*isSigned=*/true);
+    wideOf[oldResult] = elementwise(builder, loc, wideType, {high, loResult},
+                                    kOr, /*isSigned=*/true);
+  }
+
+  static RankedTensorType withElementType(Value v, Type element) {
+    auto tensor = cast<RankedTensorType>(v.getType());
+    return RankedTensorType::get(tensor.getShape(), element,
+                                 tensor.getEncoding());
+  }
+
   void rewriteOp(Operation *op) {
+    if (auto data = halvesDataOperands(op)) {
+      rewriteHalves(op, *data);
+      return;
+    }
     OpBuilder builder(op);
     Location loc = op->getLoc();
     Value oldResult = op->getResult(0);
@@ -1117,6 +1207,29 @@ private:
       Value hiColumn = builder.create<shlo::ReshapeOp>(loc, columnType, hi);
       Value result = builder.create<shlo::ConcatenateOp>(
           loc, outType, ValueRange{loColumn, hiColumn}, inType.getRank());
+      op.getResult().replaceAllUsesWith(result);
+      op.erase();
+      return true;
+    }
+    // uint64 <-> int64 and float64 (which the device holds as float32), shape
+    // for shape.
+    if (inType.getShape() == outType.getShape() &&
+        (isU64(inType) || isU64(outType))) {
+      Type other = isU64(inType) ? outType.getElementType()
+                                 : inType.getElementType();
+      auto otherInt = dyn_cast<IntegerType>(other);
+      int32_t opcode;
+      bool isSigned = false;
+      if (other.isF64()) {
+        opcode = isU64(inType) ? kBitcastToFloat64 : kFloat64Bits;
+      } else if (otherInt && otherInt.getWidth() == 64) {
+        opcode = kCopy;
+        isSigned = !isU64(inType);  // int64 holds 32 bits on device
+      } else {
+        return false;
+      }
+      Value result = elementwise(builder, loc, outType, {op.getOperand()},
+                                 opcode, isSigned);
       op.getResult().replaceAllUsesWith(result);
       op.erase();
       return true;

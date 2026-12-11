@@ -16,7 +16,7 @@ uint32_t num_inputs(const WideIntInputs& in) { return 1 + in.b.has_value() + in.
 
 uint32_t expected_inputs(WideIntOp op) {
     const auto code = static_cast<uint32_t>(op);
-    if (code < 10) {
+    if (code < 10 || code >= 50) {
         return 1;
     }
     return op == WideIntOp::Where || op == WideIntOp::Clamp ? 3 : 2;

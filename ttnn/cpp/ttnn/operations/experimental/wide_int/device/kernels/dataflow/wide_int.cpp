@@ -62,8 +62,8 @@ uint64_t float_to_int(float f, bool is_signed) {
 }
 
 // Reads element `p` of dtype `code` as 64 bits: integers sign- or zero-extend by their own signedness; floats
-// convert with the operation's signedness.
-template <uint32_t code>
+// convert with the operation's signedness, or give their float32 bits when `raw`.
+template <uint32_t code, bool raw = false>
 uint64_t load(uint32_t addr, bool is_signed) {
     if constexpr (code == kInt64 || code == kUInt64) {
         volatile tt_l1_ptr uint32_t* w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr);
@@ -79,14 +79,16 @@ uint64_t load(uint32_t addr, bool is_signed) {
     } else if constexpr (code == kInt8) {
         return static_cast<uint64_t>(static_cast<int64_t>(*reinterpret_cast<volatile tt_l1_ptr int8_t*>(addr)));
     } else if constexpr (code == kFloat32) {
-        return float_to_int(bits_to_float(*reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr)), is_signed);
+        const uint32_t bits = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr);
+        return raw ? bits : float_to_int(bits_to_float(bits), is_signed);
     } else {
         const uint32_t bits = static_cast<uint32_t>(*reinterpret_cast<volatile tt_l1_ptr uint16_t*>(addr)) << 16;
-        return float_to_int(bits_to_float(bits), is_signed);
+        return raw ? bits : float_to_int(bits_to_float(bits), is_signed);
     }
 }
 
-template <uint32_t code>
+// Writes `value` as dtype `code`; to a float, `raw` writes `value`'s low word as float32 bits.
+template <uint32_t code, bool raw = false>
 void store(uint32_t addr, uint64_t value, bool is_signed) {
     if constexpr (code == kInt64 || code == kUInt64) {
         volatile tt_l1_ptr uint32_t* w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr);
@@ -100,7 +102,7 @@ void store(uint32_t addr, uint64_t value, bool is_signed) {
         *reinterpret_cast<volatile tt_l1_ptr uint8_t*>(addr) = static_cast<uint8_t>(value);
     } else {
         const float f = is_signed ? static_cast<float>(static_cast<int64_t>(value)) : static_cast<float>(value);
-        uint32_t bits = float_to_bits(f);
+        uint32_t bits = raw ? static_cast<uint32_t>(value) : float_to_bits(f);
         if constexpr (code == kFloat32) {
             *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr) = bits;
         } else {
@@ -122,7 +124,7 @@ struct Window {
     uint32_t window = 0;
 };
 
-template <uint32_t code, typename Accessor, typename Dfb>
+template <uint32_t code, bool raw = false, typename Accessor, typename Dfb>
 uint64_t read(Noc& noc, Window<Accessor>& w, Dfb& dfb, uint32_t elems_per_page, uint32_t elem_bytes, uint32_t index,
               bool is_signed) {
     const uint32_t page = index / elems_per_page;
@@ -136,7 +138,7 @@ uint64_t read(Noc& noc, Window<Accessor>& w, Dfb& dfb, uint32_t elems_per_page, 
         w.page = page;
         w.start = start;
     }
-    return load<code>(w.base + (byte - w.start), is_signed);
+    return load<code, raw>(w.base + (byte - w.start), is_signed);
 }
 
 template <uint32_t op>
@@ -212,6 +214,17 @@ uint64_t compute(uint64_t a, uint64_t b, uint64_t c, bool is_signed) {
         return is_signed ? sa > sb : a > b;
     } else if constexpr (op == 35) {
         return is_signed ? sa >= sb : a >= b;
+    } else if constexpr (op == 50) {
+        // The float64 with bits `a`, as float32 bits (the device holds float64 as float32).
+        double d;
+        __builtin_memcpy(&d, &a, sizeof(d));
+        return float_to_bits(static_cast<float>(d));
+    } else if constexpr (op == 51) {
+        // The bits of the float64 that float32 bits `a` hold.
+        const double d = static_cast<double>(bits_to_float(static_cast<uint32_t>(a)));
+        uint64_t bits;
+        __builtin_memcpy(&bits, &d, sizeof(bits));
+        return bits;
     } else if constexpr (op == 41) {
         // clamp(min = a, x = b, max = c) = min(max(x, min), max)
         const int64_t sc = static_cast<int64_t>(c);
@@ -306,7 +319,7 @@ void kernel_main() {
             uint64_t a = 0, b = 0, c = 0;
 #ifdef HAS_IN0
             // A condition reads as signed, so that a negative float is non-zero.
-            a = read<e0>(noc, win0, in0, w0, b0, base[0] + j * step0, is_signed || op == 40);
+            a = read<e0, op == 51>(noc, win0, in0, w0, b0, base[0] + j * step0, is_signed || op == 40);
 #endif
             // Where reads only the input it selects: the other one's view may point outside its input there
             // (dynamic_update_slice as a where).
@@ -327,7 +340,7 @@ void kernel_main() {
                 noc.async_writes_flushed();
                 out_start += window;
             }
-            store<eo>(out_base + (byte - out_start), value, is_signed);
+            store<eo, op == 50>(out_base + (byte - out_start), value, is_signed);
         }
         // The last window of the row, rounded up within the (aligned) page.
         const uint32_t row_bytes = wo * bo;

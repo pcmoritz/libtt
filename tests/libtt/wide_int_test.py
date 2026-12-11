@@ -120,6 +120,44 @@ def test_narrow_int64_keeps_working():
         np.testing.assert_array_equal(np.asarray(g), w)
 
 
+@pytest.mark.parametrize(
+    "f",
+    [
+        lambda a, b: (jnp if isinstance(a, jax.Array) else np).pad(a, ((1, 0), (0, 2)), constant_values=np.iinfo(np.int64).min),
+        lambda a, b: (jnp if isinstance(a, jax.Array) else np).concatenate([a * 3, b], axis=1),
+        lambda a, b: a[::-1, ::-1] + 1,
+        lambda a, b: a[b[0] % 4] * 5,
+        lambda a, b: jax.lax.dynamic_update_slice(a, b[:2, :3] << 40, (b[0, 0] % 2, b[0, 1] % 30))
+        if isinstance(a, jax.Array)
+        else _dus(a, b[:2, :3] << 40, b[0, 0] % 2, b[0, 1] % 30),
+        lambda a, b: jax.lax.dynamic_slice(a * 7, (b[0, 0] % 2, b[0, 1] % 30), (2, 3))
+        if isinstance(a, jax.Array)
+        else (a * 7)[b[0, 0] % 2 : b[0, 0] % 2 + 2, b[0, 1] % 30 : b[0, 1] % 30 + 3],
+    ],
+    ids=["pad", "concatenate", "reverse", "gather", "dynamic_update_slice", "dynamic_slice"],
+)
+def test_data_movement(f):
+    assert_same(run(f, BIG, SMALL), reference(f, BIG, SMALL))
+
+
+def _dus(a, u, i, j):
+    out = a.copy()
+    out[i : i + u.shape[0], j : j + u.shape[1]] = u
+    return out
+
+
+def test_float64_bitcasts():
+    # float64 random numbers bitcast uint64 bits; the device holds float64 as float32.
+    bits = np.array([0x3FF0000000000000, 0x4000000000000000, 0xC00921FB54442D18, 0x3FB999999999999A], np.uint64)
+    as_float = bits.view(np.float64)
+    np.testing.assert_allclose(run(lambda b: jax.lax.bitcast_convert_type(b, jnp.float64), bits), as_float, rtol=1e-7)
+    back = run(lambda b: jax.lax.bitcast_convert_type(jax.lax.bitcast_convert_type(b, jnp.float64), jnp.uint64), bits)
+    np.testing.assert_array_equal(back, as_float.astype(np.float32).astype(np.float64).view(np.uint64))
+    with jax.enable_x64(True):
+        u = jax.jit(lambda k: jax.random.uniform(k, (64,), jnp.float64))(jax.random.key(0))
+    assert u.dtype == jnp.float64 and np.all((np.asarray(u) >= 0) & (np.asarray(u) < 1))
+
+
 @pytest.mark.parametrize("spec", [("x", None), (None, None)], ids=["row_split", "replicated"])
 def test_wide_values_cross_shard_maps(spec):
     # Multi-chip graphs run in a shard_map: wide arguments (a model's multiplier buffers), results and values
