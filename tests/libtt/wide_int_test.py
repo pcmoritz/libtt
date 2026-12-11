@@ -118,3 +118,23 @@ def test_narrow_int64_keeps_working():
     )
     for g, w in zip(got, want):
         np.testing.assert_array_equal(np.asarray(g), w)
+
+
+@pytest.mark.parametrize("spec", [("x", None), (None, None)], ids=["row_split", "replicated"])
+def test_wide_values_cross_shard_maps(spec):
+    # Multi-chip graphs run in a shard_map: wide arguments (a model's multiplier buffers), results and values
+    # inside it keep all 64 bits.
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    devices = jax.devices("tt")
+    if len(devices) < 2:
+        pytest.skip("needs at least two devices")
+    mesh = Mesh(np.array(devices[: 2 * (len(devices) // 2)]), ("x",))
+    with jax.enable_x64(True):
+        put = lambda a, s: jax.device_put(a, NamedSharding(mesh, PartitionSpec(*s)))  # noqa: E731
+        tokens = TOKENS[:256]
+        got = jax.jit(ngram_hash)(put(tokens, spec), put(MULTIPLIERS, (None,)), put(SIZES, (None,)))
+        assert_same(np.asarray(got), reference(ngram_hash, tokens, MULTIPLIERS, SIZES))
+        big = BIG[:, :32].reshape(8, 16)
+        got = jax.jit(lambda a: a * 3 + (a >> 20))(put(big, spec))
+        assert_same(np.asarray(got), reference(lambda a: a * 3 + (a >> 20), big))
