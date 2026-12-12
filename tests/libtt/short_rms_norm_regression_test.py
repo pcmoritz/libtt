@@ -1,4 +1,4 @@
-"""Preserve FP32 RMSNorm arithmetic on short rows and promoted FP16 inputs."""
+"""Check RMSNorm precision on both sides of the single-tile FP32 path."""
 
 import jax
 import jax.numpy as jnp
@@ -23,6 +23,8 @@ def rms_norm(x, w):
         (np.float32, 17),
         (np.float32, 31),
         (np.float32, 32),
+        (np.float32, 33),
+        (np.float32, 64),
         (np.float16, 4),
         (np.float16, 64),
     ],
@@ -36,7 +38,10 @@ def test_rms_norm_precision(level, dtype, width, tmp_path):
     xf = x.astype(np.float32)
     expected = xf / np.sqrt(np.mean(xf * xf, axis=-1, keepdims=True) + 1e-5) * w
     assert out.dtype == dtype
-    np.testing.assert_allclose(np.asarray(out), expected.astype(dtype), rtol=1e-5, atol=1e-5)
+    # Wider FP32 rows still use the matrix unit and round through Src registers.
+    # Check their existing error bound separately from the single-tile SFPU path.
+    rtol = 5e-3 if dtype == np.float32 and width > 32 else 1e-5
+    np.testing.assert_allclose(np.asarray(out), expected.astype(dtype), rtol=rtol, atol=1e-5)
     (ir,) = [p.read_text() for p in (tmp_path / "irs").glob("ttnn_[0-9]*.mlir")]
     assert '"ttnn.from_device"' not in ir
     if dtype == np.float32:
@@ -63,10 +68,9 @@ def test_short_rms_norm_without_weight(tmp_path):
     assert '"ttnn.from_device"' not in ir
 
 
-@pytest.mark.parametrize("dtype,width", [(jnp.bfloat16, 8), (np.float32, 64)])
-def test_rms_norm_still_fuses(dtype, width, tmp_path):
-    x = np.arange(4 * width, dtype=np.float32).reshape(4, width).astype(dtype)
-    w = np.ones(width, dtype=np.float32)
+def test_bf16_rms_norm_still_fuses(tmp_path):
+    x = np.arange(32, dtype=np.float32).reshape(4, 8).astype(jnp.bfloat16)
+    w = np.ones(8, dtype=np.float32)
     run = jax.jit(rms_norm, compiler_options={"export_path": str(tmp_path)})
     run(*jax.device_put((x, w), jax.devices("tt")[0])).block_until_ready()
     (ir,) = [p.read_text() for p in (tmp_path / "irs").glob("ttnn_[0-9]*.mlir")]
