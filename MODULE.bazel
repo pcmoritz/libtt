@@ -86,7 +86,7 @@ http_archive(
     build_file = "//third_party/torch_tpu:BUILD.overlay.bazel",
     patch_args = ["-p1"],
     patch_cmds = [
-        "find docs examples perflab src tests \\( -name BUILD -o -name BUILD.bazel \\) -delete",
+        "find csrc docs examples perflab src tests \\( -name BUILD -o -name BUILD.bazel \\) -delete",
         "rm REPO.bazel",
     ],
     patches = [
