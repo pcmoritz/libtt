@@ -970,6 +970,8 @@ TTNN_EXPERIMENTAL_OPERATION_SRCS = [
     "ttnn/cpp/ttnn/operations/experimental/indexer_score/**/*.cpp",
     "ttnn/cpp/ttnn/operations/experimental/paged_cache/**/*.cpp",
     "ttnn/cpp/ttnn/operations/experimental/padded_slice/**/*.cpp",
+    # The standard decode op shares its validation and output handling with the Metal 2.0 factory.
+    "ttnn/cpp/ttnn/operations/experimental/quasar/transformer/sdpa_decode/device/sdpa_decode_program_factory.cpp",
     "ttnn/cpp/ttnn/operations/experimental/reduction/fast_reduce_nc/**/*.cpp",
     "ttnn/cpp/ttnn/operations/experimental/slice_write/**/*.cpp",
     "ttnn/cpp/ttnn/operations/experimental/topk_large_indices/**/*.cpp",
