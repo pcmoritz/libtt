@@ -12,7 +12,7 @@ diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Co
  
      if (op.getWindowReversal() &&
          llvm::any_of(*op.getWindowReversal(), ttmlir::utils::identity<bool>)) {
-@@ -1533,6 +1537,183 @@ protected:
+@@ -1533,6 +1537,186 @@ protected:
                                                ttnnConvolutionKernelLayout);
    }
  };
@@ -141,20 +141,22 @@ diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Co
 +  LogicalResult
 +  matchAndRewrite(mlir::stablehlo::ConvolutionOp op, OpAdaptor adaptor,
 +                  ConversionPatternRewriter &rewriter) const override {
-+    if (!isSupportedConv(op) || !isNDimensional(op, 2)) {
++    const auto spatialRank =
++        adaptor.getDimensionNumbers().getInputSpatialDimensions().size();
++    if (!isSupportedConv(op) || (spatialRank != 2 && spatialRank != 3)) {
 +      return failure();
 +    }
 +
 +    auto lhsDilation =
-+        getI64ArrayOrDefault(adaptor.getLhsDilationAttr(), 2, 1);
++        getI64ArrayOrDefault(adaptor.getLhsDilationAttr(), spatialRank, 1);
 +    auto windowStrides =
-+        getI64ArrayOrDefault(adaptor.getWindowStridesAttr(), 2, 1);
++        getI64ArrayOrDefault(adaptor.getWindowStridesAttr(), spatialRank, 1);
 +    bool hasInputDilation =
 +        llvm::any_of(lhsDilation, [](int64_t value) { return value > 1; });
 +    bool hasWindowStride =
 +        llvm::any_of(windowStrides, [](int64_t value) { return value > 1; });
-+    // Preserve unit-stride input dilation for the native transposed-conv path.
-+    if (!hasInputDilation || !hasWindowStride) {
++    // Only 2D has a native transposed convolution for unit window strides.
++    if (!hasInputDilation || (spatialRank == 2 && !hasWindowStride)) {
 +      return failure();
 +    }
 +
@@ -186,7 +188,8 @@ diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Co
 +    rewriter.replaceOpWithNewOp<mlir::stablehlo::ConvolutionOp>(
 +        op, resultType, padded, adaptor.getRhs(),
 +        adaptor.getWindowStridesAttr(), adaptor.getPaddingAttr(),
-+        rewriter.getDenseI64ArrayAttr({1, 1}), adaptor.getRhsDilationAttr(),
++        rewriter.getDenseI64ArrayAttr(SmallVector<int64_t>(spatialRank, 1)),
++        adaptor.getRhsDilationAttr(),
 +        adaptor.getWindowReversalAttr(), adaptor.getDimensionNumbers(),
 +        adaptor.getFeatureGroupCount(), adaptor.getBatchGroupCount(),
 +        op.getPrecisionConfigAttr());
@@ -196,7 +199,7 @@ diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Co
  } // namespace
  
  // Helper structure to hold sliced convolution inputs for batch group
-@@ -1978,6 +2159,9 @@ private:
+@@ -1978,6 +2162,9 @@ private:
  
      const auto &dn = adaptor.getDimensionNumbers();
      auto inputType = mlir::cast<RankedTensorType>(adaptor.getLhs().getType());
@@ -206,7 +209,7 @@ diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Co
      auto weightType = mlir::cast<RankedTensorType>(adaptor.getRhs().getType());
      auto inputSpatialDims = dn.getInputSpatialDimensions();
      auto kernelSpatialDims = dn.getKernelSpatialDimensions();
-@@ -2220,7 +2404,12 @@ private:
+@@ -2220,7 +2407,12 @@ private:
      int64_t widthDim = outputWidthDim;
      int64_t channelDim = outputChannelDim;
  
@@ -220,7 +223,7 @@ diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Co
  
      Value permutedWeight = weight;
      // TTNN api handles reversing weights internally for transposed convolution.
-@@ -2229,6 +2418,8 @@ private:
+@@ -2229,6 +2421,8 @@ private:
          isTransposed && reverseOp) {
        permutedWeight = reverseOp.getInput();
      }
@@ -229,7 +232,7 @@ diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Co
      auto weightType = mlir::cast<RankedTensorType>(permutedWeight.getType());
      auto kernelPermutation = generateConvKernelPermutation(
          op, isTransposed ? conv2dTransposeKernelLayout : conv2dKernelLayout);
-@@ -2356,7 +2547,8 @@ private:
+@@ -2356,7 +2550,8 @@ private:
            /*flattenedCompatInfo=*/nullptr);
      }
  
@@ -239,7 +242,7 @@ diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Co
    }
  };
  } // namespace
-@@ -10391,6 +10583,8 @@ static void addConv2dOpConversionPattern(MLIRContext *ctx,
+@@ -10391,6 +10586,8 @@ static void addConv2dOpConversionPattern(MLIRContext *ctx,
                                           TypeConverter &typeConverter) {
    patterns.add<StableHLOToTTIRConvolutionOpConversionPattern>(typeConverter,
                                                                ctx);

@@ -330,6 +330,7 @@ http_archive(
         "//third_party/tt_metal:ccl_semaphores_l1_small.patch",
         "//third_party/tt_metal:conv_single_channel_not_depthwise.patch",
         "//third_party/tt_metal:depthwise_conv_dilation.patch",
+        "//third_party/tt_metal:conv3d_weights.patch",
         "//third_party/tt_metal:topk_multicore_router_width.patch",
         "//third_party/tt_metal:topk_select.patch",
         "//third_party/tt_metal:index_tile_32bit_row_copies.patch",
@@ -751,6 +752,7 @@ git_repository(
         "//third_party/tt_xla:tt_mlir_physical_layouts.patch",
         "//third_party/tt_xla:tt_mlir_cross_entropy_fw_f32.patch",
         "//third_party/tt_xla:tt_mlir_d2m_elementwise.patch",
+        "//third_party/tt_xla:tt_mlir_conv3d.patch",
     ],
     remote = "https://github.com/tenstorrent/tt-mlir.git",
 )
