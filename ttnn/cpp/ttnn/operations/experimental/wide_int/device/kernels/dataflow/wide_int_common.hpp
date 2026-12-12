@@ -140,15 +140,23 @@ struct Window {
     uint32_t start = 0;  // byte offset of the window in its page
     uint32_t page_bytes = 0;
     uint32_t window = 0;
+    DataflowBuffer* buffer = nullptr;
+
+    void init(DataflowBuffer& dfb, uint32_t bytes, uint32_t size) {
+        dfb.reserve_back(1);
+        buffer = &dfb;
+        base = dfb.get_write_ptr();
+        page_bytes = bytes;
+        window = size;
+    }
 };
 
 // Element `index` (row-major, into the input's shape) of an input with `elems_per_page` elements of
 // `elem_bytes` per page, through its window.
-template <uint32_t code, bool raw = false, typename Accessor, typename Dfb>
+template <uint32_t code, bool raw = false, typename Accessor>
 uint64_t read(
     Noc& noc,
     Window<Accessor>& w,
-    Dfb& dfb,
     uint32_t elems_per_page,
     uint32_t elem_bytes,
     uint32_t index,
@@ -159,7 +167,7 @@ uint64_t read(
         const uint32_t start = byte / w.window * w.window;
         const uint32_t remaining = w.page_bytes - start;
         const uint32_t bytes = remaining < w.window ? remaining : w.window;
-        noc.async_read(w.accessor, dfb, bytes, {.page_id = page, .offset_bytes = start}, {.offset_bytes = 0});
+        noc.async_read(w.accessor, *w.buffer, bytes, {.page_id = page, .offset_bytes = start}, {.offset_bytes = 0});
         noc.async_read_barrier();
         w.page = page;
         w.start = start;

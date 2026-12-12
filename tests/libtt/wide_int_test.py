@@ -80,6 +80,21 @@ BIG[0, :8] = [0, 1, -1, np.iinfo(np.int64).min, np.iinfo(np.int64).max, 1 << 32,
 SMALL = np.random.default_rng(2).integers(1, 1 << 20, size=(4, 33), dtype=np.int64)
 
 
+@pytest.mark.parametrize("index", [np.uint8(128), np.uint16(2**15), np.uint32(2**31), np.uint64(2**63), np.int64(2**32)])
+@pytest.mark.parametrize("constant", [True, False])
+def test_uint64_update_slice_clamps_before_narrowing(index, constant):
+    x = BIG.view(np.uint64)
+    update = x[:2, :3].copy()
+    want = x.copy()
+    want[1:3, -3:] = update
+
+    def f(a, u, i=index):
+        return jax.lax.dynamic_update_slice(a, u, (type(index)(1), i))
+
+    got = run(f, x, update) if constant else run(f, x, update, index)
+    assert_same(got, want)
+
+
 @pytest.mark.parametrize(
     "f",
     [

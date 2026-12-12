@@ -14,9 +14,8 @@
 namespace ttnn::experimental {
 
 // Which input element each output element reads: output element (i_0, ..., i_{R-1}) reads the input element with
-// row-major index offset + sum_k i_k * strides[k], mod 2^32 (an offset may be negative, in two's complement, for a
-// view that only Where's unselected elements would read outside the input). strides has one entry per output
-// dimension; 0 broadcasts.
+// row-major index offset + sum_k i_k * strides[k]. A zero stride broadcasts.
+// UpdateSlice uses a view for the base only. Its update and starts are dense.
 struct WideIntView {
     uint64_t offset = 0;
     std::vector<uint64_t> strides;

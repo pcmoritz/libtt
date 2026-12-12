@@ -156,31 +156,49 @@ ttnn::device_operation::ProgramArtifacts WideIntProgramFactory::create_program_a
         common_names.push_back(name);
         common_values.emplace_back(name, k < out_shape.rank() ? out_shape[k] : 1);
     }
+    const bool update = params.op == WideIntOp::UpdateSlice;
     for (uint32_t i = 0; i < 3; ++i) {
         const bool present = i < nin;
         const Tensor* t = present ? inputs[i] : nullptr;
         const WideIntView* view = present ? &params.views[i] : nullptr;
-        const bool as_is = present && reads_as_is(*t, *view, out_shape);
+        const bool overlay = update && i > 0;
+        const bool as_is = present && !overlay && reads_as_is(*t, *view, out_shape);
         const std::string n = std::to_string(i);
         reader_ct["e" + n] = present ? wide_int_dtype_code(t->dtype()) : 0;
         reader_ct["b" + n] = present ? wide_int_dtype_bytes(t->dtype()) : 8;
         reader_ct["w" + n] = present ? std::max<uint32_t>(last_dim(t->logical_shape()), 1) : 1;
         reader_ct["pa" + n] = present ? t->buffer()->aligned_page_size() : kWindowBytes;
         reader_ct["fast" + n] = as_is ? 1 : 0;
-        // Offsets are element indices mod 2^32; a negative one (two's complement) starts before the input.
-        TT_FATAL(
-            !present || view->offset < (uint64_t{1} << 32) || view->offset >= ~uint64_t{0} - (uint64_t{1} << 32),
-            "wide_int: view offset out of range");
+        TT_FATAL(!present || view->offset < (uint64_t{1} << 32), "wide_int: view offset out of range");
         common_names.push_back("o" + n);
         common_values.emplace_back("o" + n, present ? static_cast<uint32_t>(view->offset) : 0);
         for (uint32_t k = 0; k < kWideIntMaxRank; ++k) {
-            const uint64_t stride = present && k < view->strides.size() ? view->strides[k] : 0;
+            uint64_t stride = present && k < view->strides.size() ? view->strides[k] : 0;
+            if (update && i == 2 && k < rank) {
+                // The index vector is dense. Its unused stride slots carry the update dimensions.
+                stride = inputs[1]->logical_shape()[k];
+            }
             TT_FATAL(stride < (uint64_t{1} << 32), "wide_int: view stride too large");
             const std::string name = "s" + n + "_" + std::to_string(k);
             common_names.push_back(name);
             common_values.emplace_back(name, static_cast<uint32_t>(stride));
         }
         if (!present) {
+            continue;
+        }
+        if (!as_is) {
+            reader_options.defines["HAS_WIN" + n] = "1";
+            dataflow_buffers.push_back({.unique_id = WIN_DFB[i], .entry_size = kWindowBytes, .num_entries = 1});
+            for (auto endpoint : {DFBEndpointType::PRODUCER, DFBEndpointType::CONSUMER}) {
+                reader_dfbs.push_back(
+                    DFBBinding{.dfb_spec_name = WIN_DFB[i], .accessor_name = "win" + n, .endpoint_type = endpoint});
+            }
+        }
+        reader_tensors.push_back(
+            TensorBinding{.tensor_parameter_name = IN_T[i], .accessor_name = i == 0 ? "a" : (i == 1 ? "b" : "c")});
+        tensor_parameters.push_back(TensorParameter{.unique_id = IN_T[i], .spec = t->tensor_spec()});
+        if (overlay) {
+            reader_options.defines["UPDATE_SLICE"] = "1";
             continue;
         }
         if (i > 0) {
@@ -197,21 +215,10 @@ ttnn::device_operation::ProgramArtifacts WideIntProgramFactory::create_program_a
         compute_dfbs.push_back(DFBBinding{
             .dfb_spec_name = IN_DFB[i], .accessor_name = "in" + n, .endpoint_type = DFBEndpointType::CONSUMER});
         compute_hw.unpack_modes[IN_DFB[i]] = tt::tt_metal::UnpackMode::UnpackToDest;
-        if (!as_is) {
-            reader_options.defines["HAS_WIN" + n] = "1";
-            dataflow_buffers.push_back({.unique_id = WIN_DFB[i], .entry_size = kWindowBytes, .num_entries = 1});
-            for (auto endpoint : {DFBEndpointType::PRODUCER, DFBEndpointType::CONSUMER}) {
-                reader_dfbs.push_back(
-                    DFBBinding{.dfb_spec_name = WIN_DFB[i], .accessor_name = "win" + n, .endpoint_type = endpoint});
-            }
-        }
-        reader_tensors.push_back(
-            TensorBinding{.tensor_parameter_name = IN_T[i], .accessor_name = i == 0 ? "a" : (i == 1 ? "b" : "c")});
-        tensor_parameters.push_back(TensorParameter{.unique_id = IN_T[i], .spec = t->tensor_spec()});
     }
 
-    // Copy and the float64 bitcasts have nothing to compute: the writer takes the reader's lanes.
-    const bool compute_lanes = params.op != WideIntOp::Copy && params.op != WideIntOp::BitcastToFloat64 &&
+    // Copies, slice updates and float64 bitcasts pass the reader's lanes directly to the writer.
+    const bool compute_lanes = !update && params.op != WideIntOp::Copy && params.op != WideIntOp::BitcastToFloat64 &&
                                params.op != WideIntOp::Float64Bits;
     if (compute_lanes) {
         dataflow_buffers.push_back(

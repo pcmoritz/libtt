@@ -26,23 +26,18 @@ template <
     uint32_t segs,
     uint32_t R,
     typename Accessor,
-    typename Dfb,
-    typename WinDfb,
-    typename Select>
+    typename Dfb>
 void fill(
     Noc& noc,
-    const Accessor& accessor,
+    Window<Accessor>& win,
     Dfb& in,
-    Window<Accessor>* win,
-    WinDfb* win_dfb,
     RowCursor<R>& cursor,
     uint32_t offset,
     const uint32_t* strides,
     uint32_t t,
     uint32_t num_rows,
     bool is_signed,
-    uint32_t lanes,
-    Select&& selected) {
+    uint32_t lanes) {
     for_each_run<wo, lane_stride, rows_per_tile, segs>(
         t, num_rows, [&](uint32_t row, uint32_t j0, uint32_t j1, uint32_t lane) {
             if constexpr (fast) {
@@ -50,24 +45,19 @@ void fill(
                 const uint32_t start = j0 * 8;
                 const uint32_t bytes = page_bytes - start < lane_stride * 8 ? page_bytes - start : lane_stride * 8;
                 noc.async_read(
-                    accessor, in, bytes, {.page_id = row, .offset_bytes = start}, {.offset_bytes = lane * 8});
+                    win.accessor, in, bytes, {.page_id = row, .offset_bytes = start}, {.offset_bytes = lane * 8});
             } else {
                 cursor.go(row);
                 const uint32_t base = cursor.base(offset, strides);
                 const uint32_t step = strides[R - 1];
                 for (uint32_t j = j0; j < j1; ++j) {
                     const uint32_t l = lane + (j - j0);
-                    if (!selected(l)) {
-                        continue;
-                    }
                     uint64_t v =
-                        read<code, raw>(noc, *win, *win_dfb, elems_per_page, elem_bytes, base + j * step, is_signed);
+                        read<code, raw>(noc, win, elems_per_page, elem_bytes, base + j * step, is_signed);
                     if constexpr (raw) {
                         v = float64_bits_of_float32(v);
                     }
-                    volatile tt_l1_ptr uint32_t* w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lanes + l * 8);
-                    w[0] = static_cast<uint32_t>(v);
-                    w[1] = static_cast<uint32_t>(v >> 32);
+                    store<kUInt64>(lanes + l * 8, v, is_signed);
                 }
             }
         });
@@ -139,98 +129,83 @@ void kernel_main() {
 
     Noc noc;
     RowCursor<R> cursor{dims};
-    auto all = [](uint32_t) { return true; };
 
     auto acc0 = TensorAccessor(tensor::a);
     DataflowBuffer in0(dfb::in0);
+    Window<decltype(acc0)> win0{acc0};
 #ifdef HAS_WIN0
     DataflowBuffer win_dfb0(dfb::win0);
-    win_dfb0.reserve_back(1);
-    Window<decltype(acc0)> win0{acc0, win_dfb0.get_write_ptr(), 0xFFFFFFFFu, 0, pa0, window};
-    Window<decltype(acc0)>* win0_ptr = &win0;
-    DataflowBuffer* win_dfb0_ptr = &win_dfb0;
-#else
-    Window<decltype(acc0)>* win0_ptr = nullptr;
-    DataflowBuffer* win_dfb0_ptr = nullptr;
+    win0.init(win_dfb0, pa0, window);
 #endif
-#ifdef HAS_IN1
+#if defined(HAS_IN1) || defined(UPDATE_SLICE)
     auto acc1 = TensorAccessor(tensor::b);
+#ifdef HAS_IN1
     DataflowBuffer in1(dfb::in1);
+#endif
+    Window<decltype(acc1)> win1{acc1};
 #ifdef HAS_WIN1
     DataflowBuffer win_dfb1(dfb::win1);
-    win_dfb1.reserve_back(1);
-    Window<decltype(acc1)> win1{acc1, win_dfb1.get_write_ptr(), 0xFFFFFFFFu, 0, pa1, window};
-    Window<decltype(acc1)>* win1_ptr = &win1;
-    DataflowBuffer* win_dfb1_ptr = &win_dfb1;
-#else
-    Window<decltype(acc1)>* win1_ptr = nullptr;
-    DataflowBuffer* win_dfb1_ptr = nullptr;
+    win1.init(win_dfb1, pa1, window);
 #endif
 #endif
-#ifdef HAS_IN2
+#if defined(HAS_IN2) || defined(UPDATE_SLICE)
     auto acc2 = TensorAccessor(tensor::c);
+#ifdef HAS_IN2
     DataflowBuffer in2(dfb::in2);
+#endif
+    Window<decltype(acc2)> win2{acc2};
 #ifdef HAS_WIN2
     DataflowBuffer win_dfb2(dfb::win2);
-    win_dfb2.reserve_back(1);
-    Window<decltype(acc2)> win2{acc2, win_dfb2.get_write_ptr(), 0xFFFFFFFFu, 0, pa2, window};
-    Window<decltype(acc2)>* win2_ptr = &win2;
-    DataflowBuffer* win_dfb2_ptr = &win_dfb2;
-#else
-    Window<decltype(acc2)>* win2_ptr = nullptr;
-    DataflowBuffer* win_dfb2_ptr = nullptr;
+    win2.init(win_dfb2, pa2, window);
 #endif
 #endif
 
+#ifdef UPDATE_SLICE
+    const auto& extent = strides[2];
+    uint32_t starts[R];
+    for (uint32_t k = 0; k < R; ++k) {
+        const uint64_t v = read<e2>(noc, win2, w2, b2, k, true);
+        constexpr bool signed_index = e2 == kInt64 || e2 == kInt32 || e2 == kInt8;
+        const uint32_t limit = dims[k] - extent[k];
+        starts[k] = signed_index && (v >> 63) ? 0 : v > limit ? limit : static_cast<uint32_t>(v);
+    }
+#endif
     for (uint32_t t = first_tile; t < first_tile + num_tiles; ++t) {
         in0.reserve_back(1);
         const uint32_t lanes0 = in0.get_write_ptr();
         fill<fast0, e0, raw0, w0, b0, pa0, wo, lane_stride, rows_per_tile, segs, R>(
-            noc, acc0, in0, win0_ptr, win_dfb0_ptr, cursor, offsets[0], strides[0], t, num_rows, signed0, lanes0, all);
+            noc, win0, in0, cursor, offsets[0], strides[0], t, num_rows, signed0, lanes0);
 #ifdef HAS_IN1
-        // Where reads only the input it selects: the other one's view may point outside its input there
-        // (dynamic_update_slice as a where). So the conditions must have arrived first.
-        if constexpr (op == Op::Where) {
-            noc.async_read_barrier();
-        }
-        auto cond = [&](uint32_t l) {
-            volatile tt_l1_ptr uint32_t* w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lanes0 + l * 8);
-            return (w[0] | w[1]) != 0;
-        };
         in1.reserve_back(1);
         fill<fast1, e1, false, w1, b1, pa1, wo, lane_stride, rows_per_tile, segs, R>(
-            noc,
-            acc1,
-            in1,
-            win1_ptr,
-            win_dfb1_ptr,
-            cursor,
-            offsets[1],
-            strides[1],
-            t,
-            num_rows,
-            is_signed,
-            in1.get_write_ptr(),
-            [&](uint32_t l) { return op != Op::Where || cond(l); });
+            noc, win1, in1, cursor, offsets[1], strides[1], t, num_rows, is_signed, in1.get_write_ptr());
 #endif
 #ifdef HAS_IN2
         in2.reserve_back(1);
         fill<fast2, e2, false, w2, b2, pa2, wo, lane_stride, rows_per_tile, segs, R>(
-            noc,
-            acc2,
-            in2,
-            win2_ptr,
-            win_dfb2_ptr,
-            cursor,
-            offsets[2],
-            strides[2],
-            t,
-            num_rows,
-            is_signed,
-            in2.get_write_ptr(),
-            [&](uint32_t l) { return op != Op::Where || !cond(l); });
+            noc, win2, in2, cursor, offsets[2], strides[2], t, num_rows, is_signed, in2.get_write_ptr());
 #endif
         noc.async_read_barrier();
+#ifdef UPDATE_SLICE
+        // The base is now in L1. Overwrite only the part of each row inside the update.
+        for_each_run<wo, lane_stride, rows_per_tile, segs>(
+            t, num_rows, [&](uint32_t row, uint32_t j0, uint32_t j1, uint32_t lane) {
+                cursor.go(row);
+                uint32_t src = 0;
+                for (uint32_t k = 0; k + 1 < R; ++k) {
+                    const uint32_t i = cursor.idx[k] - starts[k];
+                    if (i >= extent[k]) {
+                        return;
+                    }
+                    src = src * extent[k] + i;
+                }
+                const uint32_t col = starts[R - 1];
+                for (uint32_t j = j0 > col ? j0 : col; j < j1 && j - col < w1; ++j) {
+                    const uint64_t v = read<e1>(noc, win1, w1, b1, src * w1 + j - col, is_signed);
+                    store<kUInt64>(lanes0 + (lane + j - j0) * 8, v, is_signed);
+                }
+            });
+#endif
         in0.push_back(1);
 #ifdef HAS_IN1
         in1.push_back(1);

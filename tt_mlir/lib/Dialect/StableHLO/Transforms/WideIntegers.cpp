@@ -455,9 +455,45 @@ void walkInScope(func::FuncOp func, Fn visit) {
     if (op == func.getOperation()) {
       return WalkResult::advance();
     }
+    const bool descend = isManualComputation(op);
     visit(op);
-    return isManualComputation(op) ? WalkResult::advance() : WalkResult::skip();
+    return descend ? WalkResult::advance() : WalkResult::skip();
   });
+}
+
+// Pack the start indices before either integer lowering, so the index vector
+// itself can use all 64 bits. The reader clamps the starts on the device.
+void lowerUpdateSlice(Operation *op) {
+  auto slice = dyn_cast<shlo::DynamicUpdateSliceOp>(op);
+  if (!slice || !isU64(slice.getType()) || !kernelType(slice.getType())) {
+    return;
+  }
+  IRRewriter rewriter(op);
+  Value update = slice.getUpdate();
+  if (update.getType() == slice.getType()) {
+    rewriter.replaceOp(op, update);
+    return;
+  }
+  if (cast<RankedTensorType>(update.getType()).getNumElements() == 0) {
+    rewriter.replaceOp(op, slice.getOperand());
+    return;
+  }
+  Location loc = op->getLoc();
+  auto starts = slice.getStartIndices();
+  Value indices = starts.front();
+  if (starts.size() > 1) {
+    auto type = cast<RankedTensorType>(indices.getType());
+    SmallVector<Value> columns;
+    for (Value start : starts) {
+      columns.push_back(
+          rewriter.createOrFold<shlo::ReshapeOp>(loc, type.clone({1}), start));
+    }
+    indices = rewriter.createOrFold<shlo::ConcatenateOp>(
+        loc, type.clone({static_cast<int64_t>(starts.size())}), columns, 0);
+  }
+  rewriter.replaceOp(op, elementwise(rewriter, loc, slice.getType(),
+                                     {slice.getOperand(), update, indices},
+                                     Opcode::UpdateSlice, /*isSigned=*/false));
 }
 
 class WideIntegers {
@@ -505,7 +541,7 @@ private:
         // Unsupported ops (scatter indices, sort keys, dots, custom calls)
         // always take the low word.
         Demand d = kLow;
-        if (isa<func::ReturnOp>(op)) {
+        if (isa<func::ReturnOp, ttir::WideIntOp>(op)) {
           d = kAll;
         } else if (Value to = forwardedTo(operand)) {
           d = demand.lookup(to);
@@ -805,8 +841,6 @@ public:
           constant.getResult().replaceAllUsesWith(result);
           constant.erase();
         }
-      } else if (auto dus = dyn_cast<shlo::DynamicUpdateSliceOp>(op);
-                 dus && lowerDynamicUpdateSlice(dus)) {
       } else if (auto bitcast = dyn_cast<shlo::BitcastConvertOp>(op);
                  bitcast && lowerBitcast(bitcast)) {
       } else if (auto opcode = elementwiseOpcode(op)) {
@@ -890,64 +924,6 @@ private:
     op.getOutputState().replaceAllUsesWith(state);
     op.getOutput().replaceAllUsesWith(bits);
     op.erase();
-  }
-
-  // With constant start indices: a where of the update's window, whose view
-  // of the update starts before it (negative offset) outside the window.
-  bool lowerDynamicUpdateSlice(shlo::DynamicUpdateSliceOp op) {
-    auto type = cast<RankedTensorType>(op.getType());
-    auto updateType = cast<RankedTensorType>(op.getUpdate().getType());
-    if (!isU64(type) || !type.hasStaticShape() || type.getRank() > kMaxRank) {
-      return false;
-    }
-    SmallVector<int64_t> starts;
-    for (Value index : op.getStartIndices()) {
-      DenseIntElementsAttr attr;
-      if (!matchPattern(index, m_Constant(&attr))) {
-        return false;
-      }
-      // Clamped like stablehlo.dynamic_update_slice.
-      int64_t start = (*attr.getValues<APInt>().begin()).getSExtValue();
-      const int64_t dim = starts.size();
-      start = std::clamp<int64_t>(
-          start, 0, type.getDimSize(dim) - updateType.getDimSize(dim));
-      starts.push_back(start);
-    }
-    OpBuilder builder(op);
-    Location loc = op.getLoc();
-    ArrayRef<int64_t> shape = type.getShape();
-    SmallVector<int64_t> outStrides = contiguousStrides(shape);
-    SmallVector<int64_t> updateStrides =
-        contiguousStrides(updateType.getShape());
-    // The window mask.
-    SmallVector<bool> mask(type.getNumElements(), false);
-    for (int64_t i = 0; i < type.getNumElements(); ++i) {
-      bool inside = true;
-      for (size_t k = 0; k < shape.size(); ++k) {
-        const int64_t coord = i / outStrides[k] % shape[k];
-        inside &=
-            coord >= starts[k] && coord < starts[k] + updateType.getDimSize(k);
-      }
-      mask[i] = inside;
-    }
-    auto maskType = withElement(type, builder.getI1Type());
-    Value maskValue = builder.create<shlo::ConstantOp>(
-        loc, DenseElementsAttr::get(maskType, mask));
-    int64_t updateOffset = 0;
-    for (size_t k = 0; k < shape.size(); ++k) {
-      updateOffset -= starts[k] * updateStrides[k];
-    }
-    SmallVector<int64_t> offsets = {0, updateOffset, 0};
-    SmallVector<int64_t> strides(outStrides);
-    strides.append(updateStrides.begin(), updateStrides.end());
-    strides.append(outStrides.begin(), outStrides.end());
-    Value result = builder.create<ttir::WideIntOp>(
-        loc, type, ValueRange{maskValue, op.getUpdate(), op.getOperand()},
-        static_cast<int32_t>(Opcode::Where), /*is_signed=*/false, offsets,
-        strides);
-    op.getResult().replaceAllUsesWith(result);
-    op.erase();
-    return true;
   }
 
   // uint64 [..] <-> uint32 [.., 2] (low word first), as the bytes lie.
@@ -1178,7 +1154,9 @@ void foldViews(func::FuncOp func) {
     OpOperand &use = *view->use_begin();
     auto user = dyn_cast<ttir::WideIntOp>(use.getOwner());
     unsigned i = use.getOperandNumber();
-    if (!user || user.getOffsets()[i] != 0) {
+    if (!user || user.getOffsets()[i] != 0 ||
+        (i > 0 &&
+         user.getOpcode() == static_cast<uint32_t>(Opcode::UpdateSlice))) {
       return;
     }
     auto shape = cast<RankedTensorType>(user.getType()).getShape();
@@ -1254,6 +1232,7 @@ public:
       if (decompositions.contains(func.getSymName())) {
         continue;
       }
+      walkInScope(func, lowerUpdateSlice);
       if (wideSigned) {
         WideIntegers(func).run();
       }

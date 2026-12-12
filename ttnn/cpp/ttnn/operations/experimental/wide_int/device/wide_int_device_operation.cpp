@@ -19,7 +19,7 @@ uint32_t expected_inputs(WideIntOp op) {
     if (code < 10 || code >= 50) {
         return 1;
     }
-    return op == WideIntOp::Where || op == WideIntOp::Clamp ? 3 : 2;
+    return code >= 40 ? 3 : 2;
 }
 
 void validate_input(const Tensor& t, const char* name) {
@@ -59,6 +59,15 @@ void WideIntOperation::validate_on_program_cache_miss(const operation_attributes
     }
     if (in.c) {
         validate_input(*in.c, "c");
+    }
+    if (attrs.op == WideIntOp::UpdateSlice) {
+        const auto& shape = in.b->logical_shape();
+        TT_FATAL(shape.rank() == attrs.output_shape.rank() && shape.rank() == rank &&
+                     in.c->logical_shape().volume() == rank,
+                 "wide_int: invalid update rank");
+        for (uint32_t k = 0; k < rank; ++k) {
+            TT_FATAL(shape[k] <= attrs.output_shape[k], "wide_int: update exceeds output shape");
+        }
     }
     for (const auto& view : attrs.views) {
         TT_FATAL(
