@@ -150,6 +150,11 @@ def test_different_broadcasts_are_not_modulo():
     assert_same(run(f, x, y), np.where(((r < 0) != (d < 0)[:, None]) & (r != 0), r + d, r))
 
 
+def test_rank9_transpose():
+    x = np.arange(2**9, dtype=np.int64).reshape((2,) * 9) << 34
+    assert_same(run(lambda a: a.T, x), x.T)
+
+
 def test_segmented_rows():
     # Several cores write one row. Exercise both direct and staged writes, including the last partial segment.
     x = np.random.default_rng(3).integers(-(1 << 61), 1 << 61, size=(3, 513), dtype=np.int64)

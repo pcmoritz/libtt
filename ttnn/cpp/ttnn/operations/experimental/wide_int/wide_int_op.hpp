@@ -50,8 +50,7 @@ enum class WideIntOp : uint32_t {
     Float64Bits = 51,
 };
 
-// Shared by the compiler, host validation and device kernels.
-constexpr uint32_t kWideIntMaxRank = 8;
+// Dtype codes shared by the host and device kernels.
 enum class WideIntDtype : uint32_t {
     Int64 = 0,
     UInt64 = 1,

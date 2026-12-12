@@ -62,8 +62,6 @@ namespace shlo = ::mlir::stablehlo;
 
 using Opcode = ::ttnn::experimental::WideIntOp;
 
-using ::ttnn::experimental::kWideIntMaxRank;
-
 // Strongest use wins. Narrow constants wrap for arithmetic but saturate for
 // other narrow uses (e.g. min/max reduction identities). Views forward demand.
 enum Demand : uint8_t { kNone, kWrap, kSaturate, kAll };
@@ -92,8 +90,7 @@ RankedTensorType toWide(Type type) {
 // Element types wide_int reads and writes (after TT-MLIR's normalization).
 bool kernelType(Type type) {
   auto tensor = dyn_cast<RankedTensorType>(type);
-  if (!tensor || !tensor.hasStaticShape() ||
-      tensor.getRank() > kWideIntMaxRank) {
+  if (!tensor || !tensor.hasStaticShape()) {
     return false;
   }
   Type element = tensor.getElementType();

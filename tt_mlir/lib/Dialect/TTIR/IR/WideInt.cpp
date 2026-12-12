@@ -7,7 +7,6 @@
 namespace mlir::tt::ttir {
 
 LogicalResult WideIntOp::verify() {
-  using ::ttnn::experimental::kWideIntMaxRank;
   using ::ttnn::experimental::wide_int_num_inputs;
   using ::ttnn::experimental::wide_int_view_fits;
   using Opcode = ::ttnn::experimental::WideIntOp;
@@ -18,9 +17,8 @@ LogicalResult WideIntOp::verify() {
   }
   auto output = cast<RankedTensorType>(getResult().getType());
   const auto rank = output.getRank();
-  if (!output.hasStaticShape() || rank > kWideIntMaxRank) {
-    return emitOpError("requires a static output of rank at most ")
-           << kWideIntMaxRank;
+  if (!output.hasStaticShape()) {
+    return emitOpError("requires a static output");
   }
   if (getOffsets().size() != arity || getStrides().size() != arity * rank) {
     return emitOpError(

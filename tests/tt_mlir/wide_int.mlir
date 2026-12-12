@@ -59,8 +59,7 @@
 %dynamic_output = "ttir.wide_int"(%x) <{opcode = 0 : i32, is_signed = true, offsets = array<i64: 0>, strides = array<i64: 1>}> : (tensor<4xsi64>) -> tensor<?xsi64>
 // -----
 %x = builtin.unrealized_conversion_cast to tensor<4xsi64>
-// expected-error @+1 {{requires a static output}}
-%excess_rank = "ttir.wide_int"(%x) <{opcode = 0 : i32, is_signed = true, offsets = array<i64: 0>, strides = array<i64: 0, 0, 0, 0, 0, 0, 0, 0, 0>}> : (tensor<4xsi64>) -> tensor<1x1x1x1x1x1x1x1x1xsi64>
+%rank9 = "ttir.wide_int"(%x) <{opcode = 0 : i32, is_signed = true, offsets = array<i64: 0>, strides = array<i64: 1, 0, 0, 0, 0, 0, 0, 0, 2>}> : (tensor<4xsi64>) -> tensor<2x1x1x1x1x1x1x1x2xsi64>
 // -----
 %x, %update, %starts = builtin.unrealized_conversion_cast to tensor<4x5xui64>, tensor<5x3xui64>, tensor<2xi32>
 // expected-error @+1 {{update exceeds output shape}}

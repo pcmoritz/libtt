@@ -23,7 +23,6 @@ void WideIntOperation::validate_on_program_cache_miss(const operation_attributes
     TT_FATAL(arity != 0, "wide_int: invalid opcode {}", static_cast<uint32_t>(attrs.op));
     TT_FATAL(inputs.size() == arity, "wide_int: expected {} inputs, got {}", arity, inputs.size());
     TT_FATAL(attrs.views.size() == arity, "wide_int: expected a view per input");
-    TT_FATAL(rank <= kWideIntMaxRank, "wide_int: rank {} exceeds {}", rank, kWideIntMaxRank);
 
     for (size_t n = 0; n < arity; ++n) {
         const auto& t = inputs[n];
