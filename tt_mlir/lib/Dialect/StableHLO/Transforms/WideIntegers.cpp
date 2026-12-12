@@ -359,25 +359,30 @@ Value lowerConstant(shlo::ConstantOp op, Type resultType, bool isSigned) {
                      Opcode::JoinWords, isSigned);
 }
 
-// Data movement that runs on the low and the high 32-bit words of 64-bit
-// values: how many leading operands are data (the rest are indices).
-std::optional<unsigned> halvesDataOperands(Operation *op) {
-  if (op->getNumResults() != 1 || op->getNumRegions() != 0) {
-    return std::nullopt;
+// Data movement that can run independently on the two 32-bit words.
+bool movesData(Operation *op) {
+  if (op->getNumResults() != 1) {
+    return false;
   }
-  if (isa<shlo::DynamicUpdateSliceOp, shlo::PadOp>(op)) {
-    return 2;
+  if (auto scatter = dyn_cast<shlo::ScatterOp>(op)) {
+    // Only overwrite: (old, update) -> update. Reductions can mix words.
+    Block &body = scatter.getUpdateComputation().front();
+    return llvm::hasSingleElement(body) &&
+           body.getTerminator()->getOperand(0) == body.getArgument(1);
   }
-  if (isa<shlo::DynamicSliceOp, shlo::GatherOp, shlo::ReverseOp>(op)) {
-    return 1;
+  return isa<shlo::DynamicUpdateSliceOp, shlo::DynamicSliceOp, shlo::PadOp,
+             shlo::GatherOp, shlo::ReverseOp, shlo::ConcatenateOp>(op) ||
+         (isU64(op->getResult(0).getType()) &&
+          isa<shlo::AllGatherOp, shlo::AllToAllOp, shlo::CollectivePermuteOp>(
+              op));
+}
+
+bool isIndexOperand(Operation *op, unsigned i) {
+  if (isa<shlo::GatherOp, shlo::ScatterOp>(op)) {
+    return i == 1;
   }
-  if (isa<shlo::ConcatenateOp>(op) ||
-      (isU64(op->getResult(0).getType()) &&
-       isa<shlo::AllGatherOp, shlo::AllToAllOp, shlo::CollectivePermuteOp>(
-           op))) {
-    return op->getNumOperands();
-  }
-  return std::nullopt;
+  return (isa<shlo::DynamicSliceOp>(op) && i >= 1) ||
+         (isa<shlo::DynamicUpdateSliceOp>(op) && i >= 2);
 }
 
 // What the op needs of operand `index`'s bits, given what its results need.
@@ -392,8 +397,8 @@ Demand operandDemand(Operation *op, unsigned index, Demand resultDemand) {
   if (isView(op) || isa<shlo::SelectOp>(op)) {
     return resultDemand;
   }
-  if (auto data = halvesDataOperands(op)) {
-    return index < *data ? resultDemand : kSaturate;
+  if (movesData(op)) {
+    return isIndexOperand(op, index) ? kSaturate : resultDemand;
   }
   if (auto convert = dyn_cast<shlo::ConvertOp>(op)) {
     auto resultType = cast<RankedTensorType>(convert.getType());
@@ -413,8 +418,7 @@ Demand operandDemand(Operation *op, unsigned index, Demand resultDemand) {
 
 // Run the same data movement on each word, with identical indices. The
 // high word of a narrow signed input comes from its sign extension.
-Value moveHalves(Operation *op, Type resultType, ValueRange inputs,
-                 unsigned dataOperands) {
+Value moveHalves(Operation *op, Type resultType, ValueRange inputs) {
   OpBuilder builder(op);
   Location loc = op->getLoc();
   const bool isSigned = !isU64(resultType);
@@ -422,7 +426,8 @@ Value moveHalves(Operation *op, Type resultType, ValueRange inputs,
   Type highType = isSigned ? builder.getI32Type() : u32;
   SmallVector<Value> lo, hi;
   for (auto [i, v] : llvm::enumerate(inputs)) {
-    if (i >= dataOperands && !isU64(v.getType())) {
+    const bool index = isIndexOperand(op, i);
+    if (index && !isU64(v.getType())) {
       lo.push_back(v);
       hi.push_back(v);
       continue;
@@ -430,16 +435,20 @@ Value moveHalves(Operation *op, Type resultType, ValueRange inputs,
     Value low = elementwise(builder, loc, withElement(v.getType(), u32), {v},
                             Opcode::Copy, isSigned);
     lo.push_back(low);
-    hi.push_back(i < dataOperands
-                     ? elementwise(builder, loc,
-                                   withElement(v.getType(), highType), {v},
-                                   Opcode::HighWord, isSigned)
-                     : low);
+    hi.push_back(!index ? elementwise(builder, loc,
+                                      withElement(v.getType(), highType), {v},
+                                      Opcode::HighWord, isSigned)
+                        : low);
   }
   auto onHalf = [&](ArrayRef<Value> operands, Type element) {
     Operation *clone = builder.clone(*op);
     clone->setOperands(operands);
     clone->getResult(0).setType(withElement(resultType, element));
+    if (auto scatter = dyn_cast<shlo::ScatterOp>(clone)) {
+      for (BlockArgument arg : scatter.getUpdateComputation().getArguments()) {
+        arg.setType(withElement(arg.getType(), element));
+      }
+    }
     return clone->getResult(0);
   };
   Value loResult = onHalf(lo, u32);
@@ -556,13 +565,8 @@ private:
   }
 
   bool computeFitsOf(Operation *op) const {
-    auto allFit = [&](ValueRange values) {
-      for (Value v : values) {
-        if (isNarrowI64(v.getType()) && !fits.contains(v)) {
-          return false;
-        }
-      }
-      return true;
+    auto fits32 = [&](Value v) {
+      return !isNarrowI64(v.getType()) || fits.contains(v);
     };
     if (auto constant = dyn_cast<shlo::ConstantOp>(op)) {
       auto attr = dyn_cast<DenseIntElementsAttr>(constant.getValue());
@@ -589,17 +593,20 @@ private:
              std::numeric_limits<int32_t>::max();
     }
     if (isView(op) || isa<shlo::ShiftRightArithmeticOp>(op)) {
-      return allFit(op->getOperands().take_front(1));
+      return fits32(op->getOperand(0));
     }
-    if (auto data = halvesDataOperands(op)) {
-      return allFit(op->getOperands().take_front(*data));
+    if (movesData(op)) {
+      return llvm::all_of(op->getOpOperands(), [&](OpOperand &operand) {
+        return isIndexOperand(op, operand.getOperandNumber()) ||
+               fits32(operand.get());
+      });
     }
     if (isa<shlo::AndOp, shlo::OrOp, shlo::XorOp, shlo::NotOp, shlo::MinOp,
             shlo::MaxOp, shlo::ClampOp>(op)) {
-      return allFit(op->getOperands());
+      return llvm::all_of(op->getOperands(), fits32);
     }
     if (isa<shlo::SelectOp>(op)) {
-      return allFit(op->getOperands().drop_front(1));
+      return llvm::all_of(op->getOperands().drop_front(1), fits32);
     }
     if (isa<shlo::RemOp>(op)) {
       Value dividend = op->getOperand(0);
@@ -615,7 +622,7 @@ private:
   // Whether wide_int computes `op` (its operand and result types allowing).
   bool capable(Operation *op) const {
     return elementwiseOpcode(op) ||
-           (halvesDataOperands(op) && kernelType(op->getResult(0).getType()) &&
+           (movesData(op) && kernelType(op->getResult(0).getType()) &&
             llvm::all_of(op->getOperandTypes(), kernelType));
   }
 
@@ -674,7 +681,7 @@ private:
       if (needsWide) {
         wideValues.insert(result);
         wide.insert(op);
-      } else if (!halvesDataOperands(op) &&
+      } else if (!movesData(op) &&
                  llvm::any_of(op->getOperands(), [&](Value v) {
                    return wideValues.contains(v);
                  })) {
@@ -711,21 +718,21 @@ private:
     if (auto constant = dyn_cast<shlo::ConstantOp>(op)) {
       newResult = lowerConstant(constant, resultType, /*isSigned=*/true);
     } else {
-      auto data = halvesDataOperands(op);
       SmallVector<Value> inputs;
       for (auto [i, v] : llvm::enumerate(op->getOperands())) {
         auto it = wideOf.find(v);
         if (it == wideOf.end()) {
           inputs.push_back(v);
-        } else if (data && i >= *data) {
+        } else if (isIndexOperand(op, i)) {
           inputs.push_back(narrowOf(v, it->second, v.getType()));
         } else {
           inputs.push_back(it->second);
         }
       }
-      newResult = data ? moveHalves(op, resultType, inputs, *data)
-                       : lowerElementwise(op, resultType, inputs,
-                                          *elementwiseOpcode(op), true);
+      newResult = movesData(op)
+                      ? moveHalves(op, resultType, inputs)
+                      : lowerElementwise(op, resultType, inputs,
+                                         *elementwiseOpcode(op), true);
     }
     replaceResult(oldResult, newResult);
   }
@@ -867,12 +874,9 @@ public:
         op->erase();
       } else if (auto composite = dyn_cast<shlo::CompositeOp>(op)) {
         lowerComposite(composite);
-      } else if (auto data = halvesDataOperands(op);
-                 data && isU64(op->getResult(0).getType()) &&
-                 llvm::all_of(op->getOperands().take_front(*data),
-                              [](Value v) { return isU64(v.getType()); })) {
-        Value result = moveHalves(op, op->getResult(0).getType(),
-                                  op->getOperands(), *data);
+      } else if (movesData(op) && isU64(op->getResult(0).getType())) {
+        Value result =
+            moveHalves(op, op->getResult(0).getType(), op->getOperands());
         op->getResult(0).replaceAllUsesWith(result);
         op->erase();
       } else {

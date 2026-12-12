@@ -274,6 +274,15 @@ def test_data_movement(f):
     assert_same(run(f, BIG, SMALL), reference(f, BIG, SMALL))
 
 
+@pytest.mark.parametrize("dtype", [np.int64, np.uint64])
+def test_scatter_set(dtype):
+    x = BIG.astype(dtype)
+    idx = np.array([1, 3], np.int32)
+    want = x.copy()
+    want[idx] = x[:2]
+    assert_same(run(lambda a, i: a.at[i].set(a[:2]), x, idx), want)
+
+
 def _dus(a, u, i, j):
     out = a.copy()
     out[i : i + u.shape[0], j : j + u.shape[1]] = u
