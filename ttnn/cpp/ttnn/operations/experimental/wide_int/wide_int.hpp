@@ -32,9 +32,6 @@ ttnn::Tensor wide_int(
     bool is_signed,
     const std::optional<ttnn::MemoryConfig>& memory_config = std::nullopt);
 
-// The view of `input_shape` broadcast (numpy rules, aligned at the last dimension) to `output_shape`.
-WideIntView wide_int_broadcast_view(const ttnn::Shape& input_shape, const ttnn::Shape& output_shape);
-
 // wide_int with every input broadcast to the shape of their numpy broadcast.
 ttnn::Tensor wide_int_eltwise(
     WideIntOp op,

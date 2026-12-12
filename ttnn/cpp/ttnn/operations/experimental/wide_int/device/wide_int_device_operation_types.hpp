@@ -3,7 +3,6 @@
 
 #pragma once
 
-#include <optional>
 #include <vector>
 
 #include "ttnn/operations/experimental/wide_int/wide_int.hpp"
@@ -21,9 +20,7 @@ struct WideIntParams {
 };
 
 struct WideIntInputs {
-    Tensor a;
-    std::optional<Tensor> b;
-    std::optional<Tensor> c;
+    std::vector<Tensor> tensors;
 };
 
 }  // namespace ttnn::experimental::prim

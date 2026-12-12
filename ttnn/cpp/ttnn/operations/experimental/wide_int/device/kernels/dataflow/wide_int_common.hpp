@@ -179,9 +179,9 @@ uint64_t read(
 // rows advance.
 template <uint32_t R>
 struct RowCursor {
-    const uint32_t* dims;
+    const tt_l1_ptr uint32_t* dims;
     uint32_t row = 0xFFFFFFFFu;
-    uint32_t idx[ttnn::experimental::kWideIntMaxRank] = {};
+    uint32_t idx[R] = {};
 
     void go(uint32_t r) {
         if (r == row) {
@@ -205,7 +205,7 @@ struct RowCursor {
     }
 
     // The element of an input view that holds element 0 of the current row.
-    uint32_t base(uint32_t offset, const uint32_t* strides) const {
+    uint32_t base(uint32_t offset, const tt_l1_ptr uint32_t* strides) const {
         uint32_t b = offset;
         for (uint32_t k = 0; k + 1 < R; ++k) {
             b += idx[k] * strides[k];

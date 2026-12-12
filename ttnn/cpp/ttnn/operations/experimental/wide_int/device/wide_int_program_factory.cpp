@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <functional>
-#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -35,21 +34,6 @@ uint32_t wide_int_dtype_code(DataType dtype) {
     }
 }
 
-uint32_t wide_int_dtype_bytes(DataType dtype) {
-    switch (dtype) {
-        case DataType::INT64:
-        case DataType::UINT64: return 8;
-        case DataType::INT32:
-        case DataType::UINT32:
-        case DataType::FLOAT32: return 4;
-        case DataType::UINT16:
-        case DataType::BFLOAT16: return 2;
-        case DataType::UINT8:
-        case DataType::INT8: return 1;
-        default: TT_THROW("wide_int: unsupported dtype {}", dtype);
-    }
-}
-
 namespace {
 
 // Bytes of each input and output window held in L1: a multiple of 64 (DRAM reads into L1 need 64-byte
@@ -65,7 +49,7 @@ constexpr uint32_t kTileBytes = 8 * kLanes;
 
 // An input that is a 64-bit tensor of the output's shape, read as it is: the reader copies its pages.
 bool reads_as_is(const Tensor& t, const WideIntView& view, const ttnn::Shape& shape) {
-    if (wide_int_dtype_bytes(t.dtype()) != 8 || t.logical_shape() != shape || view.offset != 0) {
+    if (t.element_size() != 8 || t.logical_shape() != shape || view.offset != 0) {
         return false;
     }
     uint64_t stride = 1;
@@ -84,13 +68,7 @@ bool reads_as_is(const Tensor& t, const WideIntView& view, const ttnn::Shape& sh
 // writer stores the lanes as the output dtype. A tile holds either several whole rows or a segment of one row.
 ttnn::device_operation::ProgramArtifacts WideIntProgramFactory::create_program_artifacts(
     const WideIntParams& params, const WideIntInputs& tensor_args, Tensor& output) {
-    std::vector<const Tensor*> inputs = {&tensor_args.a};
-    if (tensor_args.b) {
-        inputs.push_back(&*tensor_args.b);
-    }
-    if (tensor_args.c) {
-        inputs.push_back(&*tensor_args.c);
-    }
+    const auto& inputs = tensor_args.tensors;
     const uint32_t nin = inputs.size();
     const auto& out_shape = params.output_shape;
     const uint32_t rank = std::max<uint32_t>(out_shape.rank(), 1);
@@ -106,7 +84,7 @@ ttnn::device_operation::ProgramArtifacts WideIntProgramFactory::create_program_a
     // output boundaries so that even a staged byte write never overlaps another core's segment.
     const uint32_t grid_cores = grid.x * grid.y;
     const uint32_t cores_per_row = std::max(1u, grid_cores / std::max(num_rows, 1u));
-    const uint32_t output_bytes = wide_int_dtype_bytes(params.output_dtype);
+    const uint32_t output_bytes = output.element_size();
     const uint32_t group = std::max(32u, 64 / output_bytes);
     const uint32_t groups = div_up(wo, group * cores_per_row);
     const uint32_t segment = std::clamp(groups, 1u, kLanes / group) * group;
@@ -138,7 +116,7 @@ ttnn::device_operation::ProgramArtifacts WideIntProgramFactory::create_program_a
     KernelSpec::CompilerOptions writer_options{.opt_level = tt::tt_metal::KernelBuildOptLevel::O2};
     ComputeHardwareConfig compute_hw{.enable_32_bit_dest = true};
 
-    std::map<std::string, uint32_t> plan = {
+    KernelSpec::CompileTimeArgs plan = {
         {"op", static_cast<uint32_t>(params.op)},
         {"is_signed", params.is_signed ? 1u : 0u},
         {"wo", wo},
@@ -146,46 +124,23 @@ ttnn::device_operation::ProgramArtifacts WideIntProgramFactory::create_program_a
         {"rows_per_tile", rows_per_tile},
         {"segs", segs},
     };
-    std::map<std::string, uint32_t> reader_ct = plan;
-    reader_ct["rank"] = rank;
+    auto reader_ct = plan;
     reader_ct["window"] = kWindowBytes;
-    std::vector<std::string> common_names = {"num_rows"};
-    std::vector<std::pair<std::string, uint32_t>> common_values = {{"num_rows", num_rows}};
-    for (uint32_t k = 0; k < kWideIntMaxRank; ++k) {
-        const std::string name = "d" + std::to_string(k);
-        common_names.push_back(name);
-        common_values.emplace_back(name, k < out_shape.rank() ? out_shape[k] : 1);
-    }
     const bool update = params.op == WideIntOp::UpdateSlice;
-    for (uint32_t i = 0; i < 3; ++i) {
-        const bool present = i < nin;
-        const Tensor* t = present ? inputs[i] : nullptr;
-        const WideIntView* view = present ? &params.views[i] : nullptr;
-        const bool overlay = update && i > 0;
-        const bool as_is = present && !overlay && reads_as_is(*t, *view, out_shape);
+    const uint32_t num_views = update ? 1 : nin;
+    std::vector<uint32_t> dims(rank, 1), offsets(num_views), strides(num_views * rank);
+    std::copy(out_shape.begin(), out_shape.end(), dims.begin());
+    std::vector<uint32_t> dtypes, widths, element_bytes, page_bytes, fast;
+    for (uint32_t i = 0; i < nin; ++i) {
+        const auto& t = inputs[i];
+        const auto& view = params.views[i];
+        const bool as_is = i < num_views && reads_as_is(t, view, out_shape);
         const std::string n = std::to_string(i);
-        reader_ct["e" + n] = present ? wide_int_dtype_code(t->dtype()) : 0;
-        reader_ct["b" + n] = present ? wide_int_dtype_bytes(t->dtype()) : 8;
-        reader_ct["w" + n] = present ? std::max<uint32_t>(last_dim(t->logical_shape()), 1) : 1;
-        reader_ct["pa" + n] = present ? t->buffer()->aligned_page_size() : kWindowBytes;
-        reader_ct["fast" + n] = as_is ? 1 : 0;
-        TT_FATAL(!present || view->offset < (uint64_t{1} << 32), "wide_int: view offset out of range");
-        common_names.push_back("o" + n);
-        common_values.emplace_back("o" + n, present ? static_cast<uint32_t>(view->offset) : 0);
-        for (uint32_t k = 0; k < kWideIntMaxRank; ++k) {
-            uint64_t stride = present && k < view->strides.size() ? view->strides[k] : 0;
-            if (update && i == 2 && k < rank) {
-                // The index vector is dense. Its unused stride slots carry the update dimensions.
-                stride = inputs[1]->logical_shape()[k];
-            }
-            TT_FATAL(stride < (uint64_t{1} << 32), "wide_int: view stride too large");
-            const std::string name = "s" + n + "_" + std::to_string(k);
-            common_names.push_back(name);
-            common_values.emplace_back(name, static_cast<uint32_t>(stride));
-        }
-        if (!present) {
-            continue;
-        }
+        dtypes.push_back(wide_int_dtype_code(t.dtype()));
+        widths.push_back(std::max<uint32_t>(last_dim(t.logical_shape()), 1));
+        element_bytes.push_back(t.element_size());
+        page_bytes.push_back(t.buffer()->aligned_page_size());
+        fast.push_back(as_is);
         if (!as_is) {
             reader_options.defines["HAS_WIN" + n] = "1";
             dataflow_buffers.push_back({.unique_id = WIN_DFB[i], .entry_size = kWindowBytes, .num_entries = 1});
@@ -196,10 +151,15 @@ ttnn::device_operation::ProgramArtifacts WideIntProgramFactory::create_program_a
         }
         reader_tensors.push_back(
             TensorBinding{.tensor_parameter_name = IN_T[i], .accessor_name = i == 0 ? "a" : (i == 1 ? "b" : "c")});
-        tensor_parameters.push_back(TensorParameter{.unique_id = IN_T[i], .spec = t->tensor_spec()});
-        if (overlay) {
-            reader_options.defines["UPDATE_SLICE"] = "1";
+        tensor_parameters.push_back(TensorParameter{.unique_id = IN_T[i], .spec = t.tensor_spec()});
+        if (i >= num_views) {
             continue;
+        }
+        TT_FATAL(view.offset <= UINT32_MAX, "wide_int: view offset out of range");
+        offsets[i] = view.offset;
+        for (size_t k = 0; k < view.strides.size(); ++k) {
+            TT_FATAL(view.strides[k] <= UINT32_MAX, "wide_int: view stride too large");
+            strides[i * rank + k] = view.strides[k];
         }
         if (i > 0) {
             reader_options.defines["HAS_IN" + n] = "1";
@@ -243,27 +203,28 @@ ttnn::device_operation::ProgramArtifacts WideIntProgramFactory::create_program_a
         }
     }
     tensor_parameters.push_back(TensorParameter{.unique_id = OUT_T, .spec = out_mesh.tensor_spec()});
-    std::map<std::string, uint32_t> writer_ct = plan;
+    auto writer_ct = plan;
     writer_ct["eo"] = wide_int_dtype_code(params.output_dtype);
     writer_ct["bo"] = output_bytes;
     writer_ct["pao"] = output.buffer()->aligned_page_size();
 
-    auto to_args = [](const std::map<std::string, uint32_t>& m) {
-        KernelSpec::CompileTimeArgs args;
-        for (const auto& [name, value] : m) {
-            args[name] = value;
-        }
-        return args;
-    };
     KernelSpec reader{
         .unique_id = READER,
         .source = kernel_dir + "dataflow/reader_wide_int.cpp",
         .compiler_options = reader_options,
         .dfb_bindings = reader_dfbs,
         .tensor_bindings = reader_tensors,
-        .compile_time_args = to_args(reader_ct),
+        .compile_time_args = reader_ct,
+        .compile_time_array_args =
+            {{"dtypes", dtypes},
+             {"widths", widths},
+             {"element_bytes", element_bytes},
+             {"page_bytes", page_bytes},
+             {"fast", fast}},
         .runtime_arg_schema =
-            {.runtime_arg_names = {"first_tile", "num_tiles"}, .common_runtime_arg_names = common_names},
+            {.runtime_arg_names = {"first_tile", "num_tiles"},
+             .common_runtime_arg_names = {"num_rows"},
+             .common_runtime_array_args = {{"dims", rank}, {"offsets", num_views}, {"strides", num_views * rank}}},
         .hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
     };
     KernelSpec compute{
@@ -271,7 +232,7 @@ ttnn::device_operation::ProgramArtifacts WideIntProgramFactory::create_program_a
         .source = kernel_dir + "compute/wide_int.cpp",
         .compiler_options = compute_options,
         .dfb_bindings = compute_dfbs,
-        .compile_time_args = to_args(plan),
+        .compile_time_args = plan,
         .runtime_arg_schema =
             {.runtime_arg_names = {"first_tile", "num_tiles"}, .common_runtime_arg_names = {"num_rows"}},
         .hw_config = compute_hw,
@@ -282,25 +243,30 @@ ttnn::device_operation::ProgramArtifacts WideIntProgramFactory::create_program_a
         .compiler_options = writer_options,
         .dfb_bindings = writer_dfbs,
         .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUT_T, .accessor_name = "output"}},
-        .compile_time_args = to_args(writer_ct),
+        .compile_time_args = writer_ct,
         .runtime_arg_schema =
             {.runtime_arg_names = {"first_tile", "num_tiles"}, .common_runtime_arg_names = {"num_rows"}},
         .hw_config = ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
     };
 
     KernelRunArgs reader_args{.kernel = READER}, compute_args{.kernel = COMPUTE}, writer_args{.kernel = WRITER};
-    for (const auto& [name, value] : common_values) {
-        reader_args.common_runtime_arg_values[name] = value;
+    reader_args.common_runtime_array_arg_values = {{"dims", dims}, {"offsets", offsets}, {"strides", strides}};
+    if (update) {
+        const auto& extent = inputs[1].logical_shape();
+        reader.compiler_options.defines["UPDATE_SLICE"] = "1";
+        reader.runtime_arg_schema.common_runtime_array_args.push_back({"extent", rank});
+        reader_args.common_runtime_array_arg_values["extent"] = std::vector<uint32_t>(extent.begin(), extent.end());
     }
-    writer_args.common_runtime_arg_values["num_rows"] = num_rows;
-    compute_args.common_runtime_arg_values["num_rows"] = num_rows;
+    for (auto* args : {&reader_args, &compute_args, &writer_args}) {
+        args->common_runtime_arg_values["num_rows"] = num_rows;
+    }
     const auto cores = tt::tt_metal::corerange_to_cores(all_cores, num_cores, /*row_wise=*/true);
     for (uint32_t i = 0, first = 0; i < num_cores; ++i) {
         const uint32_t count =
             num_tiles == 0 ? 0 : (core_group_1.contains(cores[i]) ? tiles_per_core_1 : tiles_per_core_2);
-        AddRuntimeArgsForNode(reader_args.runtime_arg_values, cores[i], {{"first_tile", first}, {"num_tiles", count}});
-        AddRuntimeArgsForNode(compute_args.runtime_arg_values, cores[i], {{"first_tile", first}, {"num_tiles", count}});
-        AddRuntimeArgsForNode(writer_args.runtime_arg_values, cores[i], {{"first_tile", first}, {"num_tiles", count}});
+        for (auto* args : {&reader_args, &compute_args, &writer_args}) {
+            AddRuntimeArgsForNode(args->runtime_arg_values, cores[i], {{"first_tile", first}, {"num_tiles", count}});
+        }
         first += count;
     }
 
@@ -323,7 +289,7 @@ ttnn::device_operation::ProgramArtifacts WideIntProgramFactory::create_program_a
          .kernels = compute_lanes ? Group<KernelSpecName>{READER, COMPUTE, WRITER} : Group<KernelSpecName>{READER, WRITER},
          .target_nodes = all_cores}};
     for (uint32_t i = 0; i < nin; ++i) {
-        program_run_args.tensor_args.emplace(IN_T[i], std::cref(inputs[i]->mesh_tensor()));
+        program_run_args.tensor_args.emplace(IN_T[i], std::cref(inputs[i].mesh_tensor()));
     }
     program_run_args.tensor_args.emplace(OUT_T, std::cref(out_mesh));
     return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(program_run_args)};

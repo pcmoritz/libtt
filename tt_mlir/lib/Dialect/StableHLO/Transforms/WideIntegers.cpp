@@ -64,7 +64,9 @@ using Opcode = ::ttnn::experimental::WideIntOp;
 
 using ::ttnn::experimental::kWideIntMaxRank;
 
-enum Demand : uint8_t { kNone = 0, kLow = 1, kAll = 2 };
+// Strongest use wins. Narrow constants wrap for arithmetic but saturate for
+// other narrow uses (e.g. min/max reduction identities). Views forward demand.
+enum Demand : uint8_t { kNone, kWrap, kSaturate, kAll };
 
 bool isNarrowI64(Type type) {
   auto tensor = dyn_cast<RankedTensorType>(type);
@@ -175,10 +177,16 @@ std::optional<Opcode> elementwiseOpcode(Operation *op) {
   }
   if (auto bitcast = dyn_cast<shlo::BitcastConvertOp>(op)) {
     // Changing just the signedness preserves every bit.
-    Type in = bitcast.getOperand().getType();
-    Type out = bitcast.getType();
+    auto in = cast<RankedTensorType>(bitcast.getOperand().getType());
+    auto out = cast<RankedTensorType>(bitcast.getType());
     if ((isNarrowI64(in) && isU64(out)) || (isU64(in) && isNarrowI64(out))) {
       return Opcode::Copy;
+    }
+    if (isU64(in) && out.getElementType().isF64()) {
+      return Opcode::BitcastToFloat64;
+    }
+    if (isU64(out) && in.getElementType().isF64()) {
+      return Opcode::Float64Bits;
     }
   }
   if (auto compare = dyn_cast<shlo::CompareOp>(op)) {
@@ -378,17 +386,17 @@ std::optional<unsigned> halvesDataOperands(Operation *op) {
 // What the op needs of operand `index`'s bits, given what its results need.
 Demand operandDemand(Operation *op, unsigned index, Demand resultDemand) {
   if (isa<shlo::AddOp, shlo::SubtractOp, shlo::MulOp, shlo::AndOp, shlo::OrOp,
-          shlo::XorOp, shlo::NotOp, shlo::NegOp>(op)) {
-    return resultDemand;
-  }
-  if (isa<shlo::ShiftLeftOp>(op)) {
-    return index == 0 ? resultDemand : (resultDemand == kNone ? kNone : kAll);
+          shlo::XorOp, shlo::NotOp, shlo::NegOp, shlo::ShiftLeftOp>(op)) {
+    if (isa<shlo::ShiftLeftOp>(op) && index == 1) {
+      return resultDemand == kNone ? kNone : kAll;
+    }
+    return resultDemand == kSaturate ? kWrap : resultDemand;
   }
   if (isView(op) || isa<shlo::SelectOp>(op)) {
     return resultDemand;
   }
   if (auto data = halvesDataOperands(op)) {
-    return index < *data ? resultDemand : kLow;
+    return index < *data ? resultDemand : kSaturate;
   }
   if (auto convert = dyn_cast<shlo::ConvertOp>(op)) {
     auto resultType = cast<RankedTensorType>(convert.getType());
@@ -398,7 +406,7 @@ Demand operandDemand(Operation *op, unsigned index, Demand resultDemand) {
         return intType.isUnsigned() ? kAll : resultDemand;
       }
       if (intType.getWidth() > 1) {
-        return kLow;
+        return kWrap;
       }
     }
     return kAll;
@@ -537,7 +545,7 @@ private:
         }
         // Unsupported ops (scatter indices, sort keys, dots, custom calls)
         // always take the low word.
-        Demand d = kLow;
+        Demand d = kSaturate;
         if (isa<func::ReturnOp, ttir::WideIntOp>(op)) {
           d = kAll;
         } else if (Value to = forwardedTo(operand)) {
@@ -614,35 +622,6 @@ private:
             llvm::all_of(op->getOperandTypes(), kernelType));
   }
 
-  // Normalization saturates i64 constants so reduction min/max identities
-  // remain identities in i32. Only wrap constants used by low-word arithmetic;
-  // follow data movement too, so a broadcast or select cannot hide a reduction
-  // identity. A scalar arithmetic constant is usually broadcast first.
-  bool hasOnlyWrappingUsers(Value value) const {
-    SmallVector<Value> pending{value};
-    llvm::DenseSet<Value> visited;
-    while (!pending.empty()) {
-      Value v = pending.pop_back_val();
-      if (!visited.insert(v).second) {
-        continue;
-      }
-      for (OpOperand &use : v.getUses()) {
-        Operation *user = use.getOwner();
-        auto data = halvesDataOperands(user);
-        if (isView(user) || isa<shlo::SelectOp>(user) ||
-            (isa<shlo::ConvertOp>(user) &&
-             isNarrowI64(user->getResult(0).getType())) ||
-            (data && use.getOperandNumber() < *data)) {
-          pending.push_back(user->getResult(0));
-        } else if (data || !capable(user) ||
-                   operandDemand(user, use.getOperandNumber(), kLow) != kLow) {
-          return false;
-        }
-      }
-    }
-    return true;
-  }
-
   // With demand known, a single forward pass suffices for both the range
   // analysis and the choice of wide values. A shard_map only forwards a
   // wide value if its receiving side also needs all the bits.
@@ -683,8 +662,8 @@ private:
         if (needsWide && attr) {
           wideValues.insert(result);
           wide.insert(op);
-        } else if (attr && demand.lookup(result) == kLow &&
-                   !fits.contains(result) && hasOnlyWrappingUsers(result)) {
+        } else if (attr && demand.lookup(result) == kWrap &&
+                   !fits.contains(result)) {
           constant.setValueAttr(
               attr.mapValues(attr.getElementType(), [](const APInt &v) {
                 return v.trunc(32).sext(64);
@@ -966,7 +945,7 @@ private:
     op.erase();
   }
 
-  // Bitcasts that change the element width or interpret float64 bits.
+  // uint64 <-> two 32-bit words, low word first.
   bool lowerBitcast(shlo::BitcastConvertOp op) {
     auto inType = cast<RankedTensorType>(op.getOperand().getType());
     auto outType = cast<RankedTensorType>(op.getType());
@@ -990,24 +969,6 @@ private:
       Value hiColumn = builder.create<shlo::ReshapeOp>(loc, columnType, hi);
       Value result = builder.create<shlo::ConcatenateOp>(
           loc, outType, ValueRange{loColumn, hiColumn}, inType.getRank());
-      op.getResult().replaceAllUsesWith(result);
-      op.erase();
-      return true;
-    }
-    // uint64 <-> float64 (which the device holds as float32), shape for shape.
-    // Integer signedness changes are handled by elementwiseOpcode.
-    if (inType.getShape() == outType.getShape() &&
-        (isU64(inType) || isU64(outType))) {
-      Type other =
-          isU64(inType) ? outType.getElementType() : inType.getElementType();
-      Opcode opcode;
-      if (other.isF64()) {
-        opcode = isU64(inType) ? Opcode::BitcastToFloat64 : Opcode::Float64Bits;
-      } else {
-        return false;
-      }
-      Value result = elementwise(builder, loc, outType, {op.getOperand()},
-                                 opcode, /*isSigned=*/false);
       op.getResult().replaceAllUsesWith(result);
       op.erase();
       return true;

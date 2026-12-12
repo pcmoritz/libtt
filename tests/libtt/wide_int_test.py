@@ -198,23 +198,17 @@ def test_wide_constants():
     assert_same(run(f, SMALL), reference(f, SMALL))
 
 
-@pytest.mark.parametrize(
-    "constant",
-    [
-        0x123456789A, -0x123456789A, 0x12FFFFFFFF, -(1 << 63), (1 << 63) - 1,
-        pytest.param(
-            np.array([0x123456789A, -0x123456789A, 0x12FFFFFFFF, -(1 << 63), (1 << 63) - 1], np.int64),
-            id="tensor",
-        ),
-    ],
-)
+NARROW_CONSTANTS = np.array([0x123456789A, -0x123456789A, 0x12FFFFFFFF, -(1 << 63), (1 << 63) - 1], np.int64)
+
+
+@pytest.mark.parametrize("constant", [*NARROW_CONSTANTS, pytest.param(NARROW_CONSTANTS, id="tensor")])
 @pytest.mark.parametrize("op", [operator.mul, operator.add, operator.xor])
 def test_narrow_constants_wrap(constant, op):
     # The broadcast constant stays narrow: only the result's low word is used.
     values = np.array([-123, -1, 0, 1, 123], dtype=np.int64)
 
     def f(a):
-        return op(a, np.asarray(constant, dtype=np.int64)).astype(np.int32)
+        return op(a, constant).astype(np.int32)
 
     assert_same(run(f, values), reference(f, values))
 

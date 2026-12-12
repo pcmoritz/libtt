@@ -8,7 +8,6 @@
 
 #include <cstdint>
 
-#include "../wide_int_tile.hpp"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/mul_int_sfpu.h"
 #include "api/compute/pack.h"
@@ -17,15 +16,12 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
 #include "ttnn/operations/experimental/wide_int/wide_int_op.hpp"
+#include "../wide_int_tile.hpp"
 #include "wide_int_sfpu.h"
 
 void kernel_main() {
     constexpr auto op = static_cast<ttnn::experimental::WideIntOp>(get_arg(args::op));
     constexpr bool is_signed = get_arg(args::is_signed) != 0;
-    constexpr uint32_t wo = get_arg(args::wo);
-    constexpr uint32_t lane_stride = get_arg(args::lane_stride);
-    constexpr uint32_t rows_per_tile = get_arg(args::rows_per_tile);
-    constexpr uint32_t segs = get_arg(args::segs);
     const uint32_t first_tile = get_arg(args::first_tile);
     const uint32_t num_tiles = get_arg(args::num_tiles);
     const uint32_t num_rows = get_arg(args::num_rows);
@@ -56,8 +52,7 @@ void kernel_main() {
         copy_init(dfb::in2);
         copy_tile(dfb::in2, 0, 2);
 #endif
-        const auto runs = wide_int::tile_runs<wo, lane_stride, rows_per_tile, segs>(t, num_rows);
-        const uint32_t lanes = runs.lanes(lane_stride);
+        const uint32_t lanes = wide_int::tile_runs(t, num_rows).lanes();
         MATH((ckernel::sfpu::wide_int_tile<op, is_signed>((lanes + 31) / 32)));
         tile_regs_commit();
 
