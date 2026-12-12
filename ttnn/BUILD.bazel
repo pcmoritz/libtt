@@ -23,5 +23,8 @@ cc_library(
 # Compiled at run time, like tt-metal's kernels.
 filegroup(
     name = "kernels",
-    srcs = glob(KERNELS),
+    srcs = glob(KERNELS) + [
+        # The opcode enum is shared by the compiler, host and device kernels.
+        "cpp/ttnn/operations/experimental/wide_int/wide_int_op.hpp",
+    ],
 )

@@ -1,3 +1,4 @@
+load("@bazel_skylib//rules:native_binary.bzl", "native_test")
 load("@rules_cc//cc:defs.bzl", "cc_test")
 load("@jax_test_pip//:requirements.bzl", "requirement")
 load("@rules_python//python:defs.bzl", "py_test")
@@ -148,6 +149,7 @@ TORCH_TPU_SMOKE_TEST_ARGS = [
     "--local-test=$(rlocationpath :libtt_torch_tpu/complex_rope_test.py)",
     "--local-test=$(rlocationpath :libtt_torch_tpu/exported_counted_loop_test.py)",
     "--local-test=$(rlocationpath :libtt_torch_tpu/fsdp2_flat_buffers_test.py)",
+    "--local-test=$(rlocationpath :libtt_torch_tpu/int64_exact_test.py)",
     "--local-test=$(rlocationpath :libtt_torch_tpu/long_eager_trace_test.py)",
     "--local-test=$(rlocationpath :libtt_torch_tpu/multi_result_custom_call_test.py)",
     "--local-test=$(rlocationpath :libtt_torch_tpu/peer_address_collective_test.py)",
@@ -160,6 +162,15 @@ TORCH_TPU_SMOKE_TEST_ARGS = [
     "tests/optimizers/sgd_test.py",
     "tests/scan_test.py",
     "tests/untyped_storage_test.py",
+    # Large int64 values in arithmetic, random ranges, overflow checks and scatter.
+    "tests/ops_test.py::TestOps::test_abs",
+    "tests/ops_unit_test.py::OpsUnitTest::test_arange_large_int",
+    "tests/ops_unit_test.py::OpsUnitTest::test_randint_range_u32_not_pow2",
+    "tests/ops_unit_test.py::OpsUnitTest::test_randint_range_u64_pow2",
+    "tests/ops_unit_test.py::OpsUnitTest::test_randint_range_u32_pow2_high_low",
+    "tests/ops_unit_test.py::OpsUnitTest::test_randint_range_u32_not_pow2_high_low",
+    "tests/errors_test.py::TpuVsGpuErrorTest::test_masked_fill_value_overflow",
+    "tests/jagged_tensor_test.py::JaggedTensorTest::test_jagged_to_padded_dense_padding_values_and_dtypes",
     # unique and unique_consecutive sort with a non-strict comparator,
     # with duplicates, returned inverse indices and counts.
     "tests/ops_unit_test.py::OpsGradUnitTest::test_unique2_distributions",
@@ -175,6 +186,7 @@ TORCH_TPU_SMOKE_TEST_DATA = [
     "libtt_torch_tpu/complex_rope_test.py",
     "libtt_torch_tpu/exported_counted_loop_test.py",
     "libtt_torch_tpu/fsdp2_flat_buffers_test.py",
+    "libtt_torch_tpu/int64_exact_test.py",
     "libtt_torch_tpu/long_eager_trace_test.py",
     "libtt_torch_tpu/multi_result_custom_call_test.py",
     "libtt_torch_tpu/peer_address_collective_test.py",
@@ -258,6 +270,17 @@ py_test(
     main = "torch_tpu_runner.py",
     tags = DEVICE_TEST_TAGS,
     timeout = "eternal",
+)
+
+native_test(
+    name = "wide_int_verifier_test",
+    src = "@tt_mlir_src//:ttmlir_opt",
+    args = [
+        "-split-input-file",
+        "-verify-diagnostics",
+        "$(location :tt_mlir/wide_int.mlir)",
+    ],
+    data = ["tt_mlir/wide_int.mlir"],
 )
 
 cc_test(
