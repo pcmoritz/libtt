@@ -1124,6 +1124,19 @@ public:
         WideIntegers(func).run();
       }
       walkInScope(func, lowerUnsigned);
+      // TTNN divides via float32, so even x / 1 can round a 32-bit integer.
+      // This includes signless i64 divisions left at 32 bits by the analysis.
+      func.walk([](shlo::DivOp div) {
+        auto type = div.getType();
+        Type elem = type.getElementType();
+        if (!elem.isInteger(32) && !isNarrowI64(type)) {
+          return;
+        }
+        if (Value result = lowerWide(div, type, !elem.isUnsignedInteger())) {
+          div.replaceAllUsesWith(result);
+          div.erase();
+        }
+      });
       foldViews(func);
     }
     // LIBTT_WIDE_INTEGERS_REPORT=1 prints, per function, the ops that run on

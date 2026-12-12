@@ -165,6 +165,7 @@ TORCH_TPU_SMOKE_TEST_ARGS = [
     # Large int64 values in arithmetic, random ranges, overflow checks and scatter.
     "tests/ops_test.py::TestOps::test_abs",
     "tests/ops_unit_test.py::OpsUnitTest::test_arange_large_int",
+    "tests/ops_unit_test.py::OpsUnitTest::test_lcm_narrow_overflow_and_int_min",
     "tests/ops_unit_test.py::OpsUnitTest::test_randint_range_u32_not_pow2",
     "tests/ops_unit_test.py::OpsUnitTest::test_randint_range_u64_pow2",
     "tests/ops_unit_test.py::OpsUnitTest::test_randint_range_u32_pow2_high_low",
