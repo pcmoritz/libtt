@@ -12,7 +12,7 @@ using namespace wide_int;
 void kernel_main() {
     constexpr auto op = static_cast<Op>(get_arg(args::op));
     constexpr bool is_signed = get_arg(args::is_signed) != 0;
-    constexpr uint32_t eo = get_arg(args::eo);
+    constexpr auto eo = static_cast<DType>(get_arg(args::eo));
     constexpr uint32_t bo = get_arg(args::bo);
     constexpr uint32_t pao = get_arg(args::pao);
 

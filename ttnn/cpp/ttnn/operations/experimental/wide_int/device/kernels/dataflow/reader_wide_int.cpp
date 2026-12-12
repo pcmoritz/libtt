@@ -15,7 +15,7 @@ namespace {
 
 template <uint32_t I, bool raw = false, uint32_t R, typename Accessor, typename Dfb>
 void fill(Noc& noc, Window<Accessor>& win, Dfb& in, RowCursor<R>& cursor, const TileRuns& tile, bool is_signed) {
-    constexpr uint32_t code = get_arg(args::dtypes)[I];
+    constexpr auto code = static_cast<DType>(get_arg(args::dtypes)[I]);
     constexpr uint32_t elems_per_page = get_arg(args::widths)[I];
     constexpr uint32_t elem_bytes = get_arg(args::element_bytes)[I];
     constexpr uint32_t page_bytes = get_arg(args::page_bytes)[I];
@@ -99,7 +99,8 @@ void kernel_main() {
 
 #ifdef UPDATE_SLICE
     const auto extent = get_arg(args::extent);
-    constexpr uint32_t e1 = get_arg(args::dtypes)[1], e2 = get_arg(args::dtypes)[2];
+    constexpr auto e1 = static_cast<DType>(get_arg(args::dtypes)[1]);
+    constexpr auto e2 = static_cast<DType>(get_arg(args::dtypes)[2]);
     constexpr uint32_t w1 = get_arg(args::widths)[1], w2 = get_arg(args::widths)[2];
     constexpr uint32_t b1 = get_arg(args::element_bytes)[1], b2 = get_arg(args::element_bytes)[2];
     uint32_t starts[R];

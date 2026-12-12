@@ -66,7 +66,7 @@ inline uint64_t float_to_int(float f, bool is_signed) {
 
 // Reads element `p` of dtype `code` as 64 bits: integers sign- or zero-extend by their own signedness; floats
 // convert with the operation's signedness, or give their float32 bits when `raw`.
-template <uint32_t code, bool raw = false>
+template <DType code, bool raw = false>
 uint64_t load(uint32_t addr, bool is_signed) {
     if constexpr (code == DType::Int64 || code == DType::UInt64) {
         volatile tt_l1_ptr uint32_t* w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr);
@@ -91,7 +91,7 @@ uint64_t load(uint32_t addr, bool is_signed) {
 }
 
 // Writes `value` as dtype `code`; to a float, `raw` writes `value`'s low word as float32 bits.
-template <uint32_t code, bool raw = false>
+template <DType code, bool raw = false>
 void store(uint32_t addr, uint64_t value, bool is_signed) {
     if constexpr (code == DType::Int64 || code == DType::UInt64) {
         volatile tt_l1_ptr uint32_t* w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr);
@@ -153,7 +153,7 @@ struct Window {
 
 // Element `index` (row-major, into the input's shape) of an input with `elems_per_page` elements of
 // `elem_bytes` per page, through its window.
-template <uint32_t code, bool raw = false, typename Accessor>
+template <DType code, bool raw = false, typename Accessor>
 uint64_t read(
     Noc& noc,
     Window<Accessor>& w,

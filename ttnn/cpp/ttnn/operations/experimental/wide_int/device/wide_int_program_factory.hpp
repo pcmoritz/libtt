@@ -15,7 +15,7 @@ struct WideIntProgramFactory {
         const WideIntParams&, const WideIntInputs&, Tensor&);
 };
 
-// Kernel dtype codes (compile-time args e0..e2, eo).
-uint32_t wide_int_dtype_code(tt::tt_metal::DataType dtype);
+// Kernel dtype codes (compile-time args dtypes and eo).
+WideIntDtype wide_int_dtype_code(tt::tt_metal::DataType dtype);
 
 }  // namespace ttnn::experimental::prim

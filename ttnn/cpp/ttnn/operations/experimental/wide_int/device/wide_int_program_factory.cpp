@@ -19,7 +19,7 @@ using namespace tt::tt_metal;
 
 namespace ttnn::experimental::prim {
 
-uint32_t wide_int_dtype_code(DataType dtype) {
+WideIntDtype wide_int_dtype_code(DataType dtype) {
     switch (dtype) {
         case DataType::INT64: return WideIntDtype::Int64;
         case DataType::UINT64: return WideIntDtype::UInt64;
@@ -136,7 +136,7 @@ ttnn::device_operation::ProgramArtifacts WideIntProgramFactory::create_program_a
         const auto& view = params.views[i];
         const bool as_is = i < num_views && reads_as_is(t, view, out_shape);
         const std::string n = std::to_string(i);
-        dtypes.push_back(wide_int_dtype_code(t.dtype()));
+        dtypes.push_back(static_cast<uint32_t>(wide_int_dtype_code(t.dtype())));
         widths.push_back(std::max<uint32_t>(last_dim(t.logical_shape()), 1));
         element_bytes.push_back(t.element_size());
         page_bytes.push_back(t.buffer()->aligned_page_size());
@@ -204,7 +204,7 @@ ttnn::device_operation::ProgramArtifacts WideIntProgramFactory::create_program_a
     }
     tensor_parameters.push_back(TensorParameter{.unique_id = OUT_T, .spec = out_mesh.tensor_spec()});
     auto writer_ct = plan;
-    writer_ct["eo"] = wide_int_dtype_code(params.output_dtype);
+    writer_ct["eo"] = static_cast<uint32_t>(wide_int_dtype_code(params.output_dtype));
     writer_ct["bo"] = output_bytes;
     writer_ct["pao"] = output.buffer()->aligned_page_size();
 

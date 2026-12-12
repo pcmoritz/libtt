@@ -52,7 +52,7 @@ enum class WideIntOp : uint32_t {
 
 // Shared by the compiler, host validation and device kernels.
 constexpr uint32_t kWideIntMaxRank = 8;
-enum WideIntDtype : uint32_t {
+enum class WideIntDtype : uint32_t {
     Int64 = 0,
     UInt64 = 1,
     Int32 = 2,
