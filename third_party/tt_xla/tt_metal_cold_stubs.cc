@@ -6,7 +6,6 @@
 #include "ttnn/operations/ccl/ccl_op_fusion.hpp"
 #include "ttnn/operations/experimental/ccl/ring_attention_all_gather_async/device/ring_attention_all_gather_async_device_operation.hpp"
 #include "ttnn/operations/experimental/ccl/ring_attention_all_gather_async/device/ring_attention_all_gather_async_multi_core_with_workers_program_factory.hpp"
-#include "ttnn/operations/experimental/conv3d/conv3d.hpp"
 #include "ttnn/operations/experimental/quasar/binary/binary.hpp"
 #include "ttnn/operations/experimental/quasar/to_layout/to_layout_op.hpp"
 #include "ttnn/operations/experimental/transformer/dit_rms_norm_unary_fused/dit_rms_norm_unary_fused.hpp"
@@ -106,20 +105,6 @@ ttnn::Tensor upsample(
 } // namespace ttnn::operations::upsample
 
 namespace ttnn::experimental {
-
-ttnn::Tensor conv3d(
-    const ttnn::Tensor &, const ttnn::Tensor &, std::optional<MeshDevice *>,
-    const std::optional<ttnn::Tensor> &,
-    const std::optional<ttnn::experimental::prim::Conv3dConfig> &,
-    DataType, uint32_t, const std::array<uint32_t, 3> &,
-    const std::array<uint32_t, 3> &, const std::array<uint32_t, 3> &,
-    const std::array<uint32_t, 3> &, const std::string &, uint32_t,
-    const std::optional<MemoryConfig> &,
-    std::optional<DeviceComputeKernelConfig>, const std::optional<ttnn::Tensor> &,
-    uint32_t, uint32_t, const std::optional<ttnn::Tensor> &, uint32_t,
-    uint32_t, const std::optional<ttnn::Tensor> &) {
-  unsupported("ttnn::conv3d");
-}
 
 ttnn::Tensor dit_rms_norm_unary_fused(
     const ttnn::Tensor &, float, const std::optional<const ttnn::Tensor> &,

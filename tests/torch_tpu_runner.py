@@ -152,7 +152,8 @@ def main() -> int:
     if args.one_chip_mesh:
         use_one_chip(args.one_chip_mesh)
 
-    root = _rlocation(args.tests_anchor).resolve(strict=True).parent
+    anchor = _rlocation(args.tests_anchor)
+    root = anchor.resolve(strict=True).parent
     plugin_wheel = _rlocation(args.jax_plugin_wheel).resolve(strict=True)
     plugin_root = extract_plugin_wheel(plugin_wheel)
     selections = [arg for arg in rest if (root / arg.split("::")[0]).exists()]
@@ -168,7 +169,12 @@ def main() -> int:
     overlay = tmp / "torch_tpu_overlay"
     _overlay_test_modules(root, overlay)
 
-    env = dict(os.environ)
+    # TorchTPU's C++ linters and API scanner look for this runfiles path.
+    repo = tmp / "google3" / "third_party" / "py" / "torch_tpu"
+    repo.parent.mkdir(parents=True, exist_ok=True)
+    repo.symlink_to(anchor.parent, target_is_directory=True)
+
+    env = dict(os.environ, TEST_SRCDIR=str(tmp))
     for name in ("TT_METAL_RUNTIME_ROOT", "PJRT_NAMES_AND_LIBRARY_PATHS"):
         env.pop(name, None)
     # The plugin wheel, torch_tpu_pytest_plugin, a sitecustomize that runs

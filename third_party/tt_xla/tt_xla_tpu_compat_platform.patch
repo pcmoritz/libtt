@@ -93,13 +93,14 @@ diff --git a/pjrt_implementation/src/api/compile_options.cc b/pjrt_implementatio
    // By default, export tensors for codegen paths.
    options.export_tensors =
        internal::parseBoolOption(compile_options, "export_tensors")
-@@ -170,6 +190,10 @@ std::optional<std::string> CompileOptions::validate(
+@@ -170,6 +190,11 @@ std::optional<std::string> CompileOptions::validate(
        // XLA consumes these options. TT-XLA has no equivalent behavior, but
        // accepts them for PJRT compatibility.
        "xla_embed_ir_in_executable",
 +      // torch_tpu's options for a TPU, in TPU compatibility mode.
 +      CompileOptions::xla_optimization_level_key,
 +      "xla_tpu_autofdo",
++      "xla_tpu_enable_deduplicated_calls",
 +      "xla_tpu_vmem_scavenging_mode",
        "xla_dump_max_hlo_modules",
        "xla_gpu_auto_spmd_partitioning_memory_budget_ratio",

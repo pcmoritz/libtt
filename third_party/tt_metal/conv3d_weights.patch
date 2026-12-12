@@ -1,0 +1,10 @@
+diff --git ttnn/cpp/ttnn/operations/experimental/conv3d/prepare_conv3d_weights.cpp ttnn/cpp/ttnn/operations/experimental/conv3d/prepare_conv3d_weights.cpp
+--- ttnn/cpp/ttnn/operations/experimental/conv3d/prepare_conv3d_weights.cpp
++++ ttnn/cpp/ttnn/operations/experimental/conv3d/prepare_conv3d_weights.cpp
+@@ -200,5 +200,5 @@
+     ttsl::SmallVector<int64_t> dims_2 = {3, 0, 1, 2, 4, 5};
+     prepare_weights = ttnn::permute(prepare_weights, dims_2);
+-    prepare_weights = ttnn::reshape(prepare_weights, ttnn::Shape{-1, out_channels});
++    prepare_weights = ttnn::reshape(prepare_weights, ttnn::Shape{kD * kH * kW * C_in_aligned, out_channels});
+     return prepare_weights;
+ }

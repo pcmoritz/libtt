@@ -1,0 +1,134 @@
+diff --git tt_metal/api/tt-metalium/experimental/allocator.hpp tt_metal/api/tt-metalium/experimental/allocator.hpp
+--- tt_metal/api/tt-metalium/experimental/allocator.hpp
++++ tt_metal/api/tt-metalium/experimental/allocator.hpp
+@@ -13,2 +13,11 @@
++// Bytes across all DRAM banks, taken under the allocator lock.
++struct DramStatistics {
++    size_t bytes_in_use;
++    size_t peak_bytes_in_use;
++    size_t largest_free_block_bytes;
++};
++
++DramStatistics get_dram_statistics(Allocator& allocator, bool reset_peak = false);
++
+ // Merges the allocator states from the given source allocators into |target|,
+ // replacing its current state. This is a convenience wrapper around
+diff --git tt_metal/impl/allocator/algorithms/allocator_algorithm.hpp tt_metal/impl/allocator/algorithms/allocator_algorithm.hpp
+--- tt_metal/impl/allocator/algorithms/allocator_algorithm.hpp
++++ tt_metal/impl/allocator/algorithms/allocator_algorithm.hpp
+@@ -70,1 +70,8 @@
++    size_t peak_allocated_bytes(bool reset_peak) {
++        if (reset_peak) {
++            peak_allocated_bytes_ = allocated_bytes_;
++        }
++        return peak_allocated_bytes_;
++    }
++
+     virtual void dump_blocks(std::ostream& out) const = 0;
+@@ -85,2 +92,4 @@
+     DeviceAddr shrink_size_ = 0;
++    size_t allocated_bytes_ = 0;
++    size_t peak_allocated_bytes_ = 0;
+     std::optional<DeviceAddr> lowest_occupied_address_;
+diff --git tt_metal/impl/allocator/algorithms/free_list_opt.cpp tt_metal/impl/allocator/algorithms/free_list_opt.cpp
+--- tt_metal/impl/allocator/algorithms/free_list_opt.cpp
++++ tt_metal/impl/allocator/algorithms/free_list_opt.cpp
+@@ -48,2 +48,3 @@
+ void FreeListOpt::init() {
++    allocated_bytes_ = 0;
+     max_size_bytes_ += shrink_size_;
+@@ -194,2 +195,3 @@
+     size_t block_index = *block_index_opt;
++    allocated_bytes_ -= block_size_[block_index];
+     block_is_allocated_[block_index] = false;
+@@ -340,22 +342,7 @@
+ Statistics FreeListOpt::get_statistics() const {
+-    // TODO: Cache the statistics
+-    size_t total_allocated_bytes = 0;
+-    size_t total_free_bytes = 0;
+     size_t largest_free_block_bytes = 0;
+-
+-    for (size_t i = 0; i < block_address_.size(); i++) {
+-        if (!meta_block_is_allocated_[i]) {
+-            continue;
+-        }
+-        if (block_is_allocated_[i]) {
+-            total_allocated_bytes += block_size_[i];
+-        } else {
+-            total_free_bytes += block_size_[i];
++    for (size_t i = 0; i < block_address_.size(); i++) {
++        if (meta_block_is_allocated_[i] && !block_is_allocated_[i]) {
+             largest_free_block_bytes = std::max(block_size_[i], largest_free_block_bytes);
+         }
+-    }
+-
+-    if (total_allocated_bytes == 0) {
+-        total_free_bytes = max_size_bytes_;
+-        largest_free_block_bytes = max_size_bytes_;
+     }
+@@ -364,4 +351,4 @@
+         .total_allocatable_size_bytes = max_size_bytes_,
+-        .total_allocated_bytes = total_allocated_bytes,
+-        .total_free_bytes = total_free_bytes,
++        .total_allocated_bytes = allocated_bytes_,
++        .total_free_bytes = max_size_bytes_ - allocated_bytes_,
+         .largest_free_block_bytes = largest_free_block_bytes,
+@@ -561,2 +548,4 @@
+     allocated_block_table_[bucket].emplace_back(address, block_index);
++    allocated_bytes_ += block_size_[block_index];
++    peak_allocated_bytes_ = std::max(peak_allocated_bytes_, allocated_bytes_);
+ }
+diff --git tt_metal/impl/allocator/bank_manager.hpp tt_metal/impl/allocator/bank_manager.hpp
+--- tt_metal/impl/allocator/bank_manager.hpp
++++ tt_metal/impl/allocator/bank_manager.hpp
+@@ -124,2 +124,4 @@
++    size_t peak_allocated_bytes(bool reset_peak);
++
+     Statistics get_statistics(
+         AllocatorDependencies::AllocatorID allocator_id = AllocatorDependencies::AllocatorID{0}) const;
+diff --git tt_metal/impl/allocator/bank_manager.cpp tt_metal/impl/allocator/bank_manager.cpp
+--- tt_metal/impl/allocator/bank_manager.cpp
++++ tt_metal/impl/allocator/bank_manager.cpp
+@@ -554,2 +554,7 @@
++size_t BankManager::peak_allocated_bytes(bool reset_peak) {
++    auto* alloc = get_allocator_from_id(AllocatorDependencies::AllocatorID{0});
++    return alloc ? alloc->peak_allocated_bytes(reset_peak) : 0;
++}
++
+ Statistics BankManager::get_statistics(BankManager::AllocatorDependencies::AllocatorID allocator_id) const {
+     const auto* alloc = this->get_allocator_from_id(allocator_id);
+diff --git tt_metal/impl/allocator/allocator.hpp tt_metal/impl/allocator/allocator.hpp
+--- tt_metal/impl/allocator/allocator.hpp
++++ tt_metal/impl/allocator/allocator.hpp
+@@ -14,2 +14,3 @@
++#include <tt-metalium/experimental/allocator.hpp>
+ #include <tt-metalium/mesh/allocator.hpp>
+ #include <tt-metalium/mesh/legacy/device.hpp>
+@@ -133,2 +134,3 @@
+     Statistics get_statistics(const BufferType& buffer_type) const;
++    experimental::DramStatistics get_dram_statistics(bool reset_peak);
+     MemoryBlockTable get_memory_block_table(const BufferType& buffer_type) const;
+diff --git tt_metal/impl/allocator/allocator.cpp tt_metal/impl/allocator/allocator.cpp
+--- tt_metal/impl/allocator/allocator.cpp
++++ tt_metal/impl/allocator/allocator.cpp
+@@ -557,2 +557,13 @@
++experimental::DramStatistics AllocatorImpl::get_dram_statistics(bool reset_peak) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    const auto stats = dram_manager_->get_statistics();
++    const auto banks = dram_manager_->num_banks();
++    return {
++        .bytes_in_use = banks * stats.total_allocated_bytes,
++        .peak_bytes_in_use = banks * dram_manager_->peak_allocated_bytes(reset_peak),
++        .largest_free_block_bytes = banks * stats.largest_free_block_bytes,
++    };
++}
++
+ Statistics AllocatorImpl::get_statistics(const BufferType& buffer_type) const {
+     std::lock_guard<std::mutex> lock(mutex_);
+@@ -891,2 +902,6 @@
++DramStatistics get_dram_statistics(Allocator& allocator, bool reset_peak) {
++    return allocator.impl().get_dram_statistics(reset_peak);
++}
++
+ void synchronize_allocator_state(Allocator* target, const std::vector<Allocator*>& sources) {
+     AllocatorState merged_state;
