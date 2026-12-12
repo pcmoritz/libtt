@@ -966,6 +966,7 @@ TTNN_CCL_OPERATION_SRCS = [
 ]
 
 TTNN_EXPERIMENTAL_OPERATION_SRCS = [
+    "ttnn/cpp/ttnn/operations/experimental/conv3d/**/*.cpp",
     "ttnn/cpp/ttnn/operations/experimental/dropout/**/*.cpp",
     "ttnn/cpp/ttnn/operations/experimental/indexer_score/**/*.cpp",
     "ttnn/cpp/ttnn/operations/experimental/paged_cache/**/*.cpp",
