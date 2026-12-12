@@ -41,19 +41,24 @@ def ngram_hash(t, m, s):
 
 
 @pytest.mark.parametrize("level", ["O0", "O1"])
-def test_ngram_hash(level, tmp_path):
+@pytest.mark.parametrize("dtype", [np.int64, np.int32])
+def test_ngram_hash(level, dtype, tmp_path):
+    def hash_ids(t, m, s):
+        return ngram_hash(t, m, s).astype(dtype)
+
     args = TOKENS, MULTIPLIERS, SIZES
     with jax.enable_x64(True):
-        f = jax.jit(ngram_hash, compiler_options={"optimization_level": level, "export_path": str(tmp_path)})
+        f = jax.jit(hash_ids, compiler_options={"optimization_level": level, "export_path": str(tmp_path)})
         result = f(*jax.device_put(args, jax.devices("tt")[0]))
         result.copy_to_host_async()
-        assert_same(np.asarray(result), reference(ngram_hash, *args))
+        assert_same(np.asarray(result), reference(hash_ids, *args))
 
-    # Tiling the three inputs and the result would add four host round trips.
+    # Three multiplies, two XORs and one modulo even for a 32-bit index.
+    # Only the int32 output may need tiling.
     (ir,) = (tmp_path / "irs").glob("ttnn_[0-9]*.mlir")
     program = ir.read_text()
-    assert '"ttnn.wide_int"' in program
-    assert '"ttnn.to_layout"' not in program
+    assert program.count('"ttnn.wide_int"') == 6
+    assert program.count('"ttnn.to_layout"') <= (1 if dtype == np.int32 else 0)
     assert '"ttnn.from_device"' not in program
 
 
@@ -119,12 +124,13 @@ def test_elementwise(f):
     assert_same(run(f, BIG, SMALL), reference(f, BIG, SMALL))
 
 
-def test_signed_modulo():
+@pytest.mark.parametrize("dtype", [np.int64, np.int32])
+def test_signed_modulo(dtype):
     # Include both divisor signs, division by zero, exact multiples and INT64_MIN % -1.
     values = np.array([0, 1, -1, 6, -6, 1 << 44, -(1 << 44), np.iinfo(np.int64).min, np.iinfo(np.int64).max])
     with np.errstate(divide="ignore", over="ignore"):
         expected = values[:, None] % values[None, :]
-    assert_same(run(lambda x, y: x[:, None] % y[None, :], values, values), expected)
+    assert_same(run(lambda x, y: (x[:, None] % y[None, :]).astype(dtype), values, values), expected.astype(dtype))
 
 
 def test_different_broadcasts_are_not_modulo():

@@ -268,7 +268,7 @@ Value lowerElementwise(Operation *op, Type resultType, ValueRange inputs,
 // then adds the divisor if the nonzero remainder has the wrong sign.
 // Recognize the entire expression, including a broadcast of the divisor.
 // A plain stablehlo.remainder has different semantics and stays a Rem.
-Value tryLowerModulo(shlo::SelectOp select) {
+Value tryLowerModulo(shlo::SelectOp select, Type resultType) {
   auto rem = select.getOnFalse().getDefiningOp<shlo::RemOp>();
   auto add = select.getOnTrue().getDefiningOp<shlo::AddOp>();
   auto both = select.getPred().getDefiningOp<shlo::AndOp>();
@@ -325,13 +325,14 @@ Value tryLowerModulo(shlo::SelectOp select) {
   }
 
   Value rhs = guard.getOnFalse();
-  if (broadcast) {
+  // elementwise already broadcasts a scalar with zero strides.
+  if (broadcast && !broadcast.getBroadcastDimensions().empty()) {
     rhs = lowerElementwise(broadcast, toWide(broadcast.getType()), {rhs},
                            Opcode::Copy, true);
   }
   OpBuilder builder(select);
-  return elementwise(builder, select.getLoc(), toWide(select.getType()),
-                     {rem.getLhs(), rhs}, Opcode::Mod, true);
+  return elementwise(builder, select.getLoc(), resultType, {rem.getLhs(), rhs},
+                     Opcode::Mod, true);
 }
 
 // A splat would become a ttnn.full, which has no 64-bit kernel. Split the
@@ -350,42 +351,6 @@ Value lowerConstant(shlo::ConstantOp op, Type resultType, bool isSigned) {
   Value hi = word(isSigned ? builder.getI32Type() : u32, 32);
   return elementwise(builder, op.getLoc(), resultType, {lo, hi},
                      Opcode::JoinWords, isSigned);
-}
-
-// What the op needs of operand `index`'s bits, given what its results need.
-Demand operandDemand(Operation *op, unsigned index, Demand resultDemand) {
-  if (isa<shlo::AddOp, shlo::SubtractOp, shlo::MulOp, shlo::AndOp, shlo::OrOp,
-          shlo::XorOp, shlo::NotOp, shlo::NegOp>(op)) {
-    return resultDemand;
-  }
-  if (isa<shlo::ShiftLeftOp>(op)) {
-    return index == 0 ? resultDemand : (resultDemand == kNone ? kNone : kAll);
-  }
-  if (isa<shlo::ReshapeOp, shlo::BroadcastInDimOp, shlo::TransposeOp,
-          shlo::SliceOp, shlo::ReverseOp, shlo::ConcatenateOp, shlo::PadOp,
-          shlo::SelectOp>(op)) {
-    return resultDemand;
-  }
-  if (isa<shlo::DynamicSliceOp, shlo::GatherOp>(op)) {
-    return index == 0 ? resultDemand : kLow;
-  }
-  if (isa<shlo::DynamicUpdateSliceOp>(op)) {
-    return index <= 1 ? resultDemand : kLow;
-  }
-  if (auto convert = dyn_cast<shlo::ConvertOp>(op)) {
-    auto resultType = cast<RankedTensorType>(convert.getType());
-    if (auto intType = dyn_cast<IntegerType>(resultType.getElementType())) {
-      if (intType.getWidth() == 64) {
-        // Demand tracks only signless values. A ui64 result is always wide.
-        return intType.isUnsigned() ? kAll : resultDemand;
-      }
-      if (intType.getWidth() > 1) {
-        return kLow;
-      }
-    }
-    return kAll;
-  }
-  return kAll;
 }
 
 // Data movement that runs on the low and the high 32-bit words of 64-bit
@@ -407,6 +372,37 @@ std::optional<unsigned> halvesDataOperands(Operation *op) {
     return op->getNumOperands();
   }
   return std::nullopt;
+}
+
+// What the op needs of operand `index`'s bits, given what its results need.
+Demand operandDemand(Operation *op, unsigned index, Demand resultDemand) {
+  if (isa<shlo::AddOp, shlo::SubtractOp, shlo::MulOp, shlo::AndOp, shlo::OrOp,
+          shlo::XorOp, shlo::NotOp, shlo::NegOp>(op)) {
+    return resultDemand;
+  }
+  if (isa<shlo::ShiftLeftOp>(op)) {
+    return index == 0 ? resultDemand : (resultDemand == kNone ? kNone : kAll);
+  }
+  if (isView(op) || isa<shlo::SelectOp>(op)) {
+    return resultDemand;
+  }
+  if (auto data = halvesDataOperands(op)) {
+    return index < *data ? resultDemand : kLow;
+  }
+  if (auto convert = dyn_cast<shlo::ConvertOp>(op)) {
+    auto resultType = cast<RankedTensorType>(convert.getType());
+    if (auto intType = dyn_cast<IntegerType>(resultType.getElementType())) {
+      if (intType.getWidth() == 64) {
+        // Demand tracks only signless values. A ui64 result is always wide.
+        return intType.isUnsigned() ? kAll : resultDemand;
+      }
+      if (intType.getWidth() > 1) {
+        return kLow;
+      }
+    }
+    return kAll;
+  }
+  return kAll;
 }
 
 // Run the same data movement on each word, with identical indices. The
@@ -586,24 +582,18 @@ private:
       return type.getDimSize(iota.getIotaDimension()) <=
              std::numeric_limits<int32_t>::max();
     }
-    if (isa<shlo::ReshapeOp, shlo::BroadcastInDimOp, shlo::TransposeOp,
-            shlo::SliceOp, shlo::ReverseOp, shlo::DynamicSliceOp,
-            shlo::GatherOp>(op)) {
+    if (isView(op) || isa<shlo::ShiftRightArithmeticOp>(op)) {
       return allFit(op->getOperands().take_front(1));
     }
-    if (isa<shlo::ConcatenateOp, shlo::PadOp, shlo::AndOp, shlo::OrOp,
-            shlo::XorOp, shlo::NotOp, shlo::MinOp, shlo::MaxOp, shlo::ClampOp>(
-            op)) {
-      return allFit(op->getOperands());
+    if (auto data = halvesDataOperands(op)) {
+      return allFit(op->getOperands().take_front(*data));
     }
-    if (isa<shlo::DynamicUpdateSliceOp>(op)) {
-      return allFit(op->getOperands().take_front(2));
+    if (isa<shlo::AndOp, shlo::OrOp, shlo::XorOp, shlo::NotOp, shlo::MinOp,
+            shlo::MaxOp, shlo::ClampOp>(op)) {
+      return allFit(op->getOperands());
     }
     if (isa<shlo::SelectOp>(op)) {
       return allFit(op->getOperands().drop_front(1));
-    }
-    if (isa<shlo::ShiftRightArithmeticOp>(op)) {
-      return allFit(op->getOperands().take_front(1));
     }
     if (isa<shlo::RemOp>(op)) {
       Value dividend = op->getOperand(0);
@@ -696,11 +686,14 @@ private:
     return result;
   }
 
+  Type resultTypeFor(Value result) const {
+    return wideValues.contains(result) ? Type(toWide(result.getType()))
+                                       : result.getType();
+  }
+
   void rewriteOp(Operation *op) {
     Value oldResult = op->getResult(0);
-    const bool resultWide = wideValues.contains(oldResult);
-    Type resultType =
-        resultWide ? Type(toWide(oldResult.getType())) : oldResult.getType();
+    Type resultType = resultTypeFor(oldResult);
     Value newResult;
     if (auto constant = dyn_cast<shlo::ConstantOp>(op)) {
       newResult = lowerConstant(constant, resultType, /*isSigned=*/true);
@@ -721,7 +714,11 @@ private:
                        : lowerElementwise(op, resultType, inputs,
                                           *elementwiseOpcode(op), true);
     }
-    if (resultWide) {
+    replaceResult(oldResult, newResult);
+  }
+
+  void replaceResult(Value oldResult, Value newResult) {
+    if (wideValues.contains(oldResult)) {
       wideOf[oldResult] = newResult;
     } else {
       oldResult.replaceAllUsesWith(newResult);
@@ -742,15 +739,21 @@ private:
   void rewrite() {
     // Match before rewriting the individual comparisons. The new kernel's
     // operands are updated along with the other wide users below.
+    bool fused = false;
     for (Operation *op : ops) {
-      if (auto select = dyn_cast<shlo::SelectOp>(op);
-          select && wideValues.contains(select.getResult())) {
-        if (Value mod = tryLowerModulo(select)) {
-          wideOf[select.getResult()] = mod;
-        }
+      auto select = dyn_cast<shlo::SelectOp>(op);
+      // An index may need only the low word of a 64-bit remainder.
+      if (!select || (!wide.contains(op) &&
+                      !wide.contains(select.getOnFalse().getDefiningOp()))) {
+        continue;
+      }
+      Value result = select.getResult();
+      if (Value mod = tryLowerModulo(select, resultTypeFor(result))) {
+        fused = true;
+        replaceResult(result, mod);
+        wide.erase(op);
       }
     }
-    const bool fused = !wideOf.empty();
 
     // Entry arguments that need 64 bits become si64, and so do the shard_map
     // arguments and results that carry wide values.
@@ -758,7 +761,7 @@ private:
       wideOf[carrier] = carrier;
     }
     for (Operation *op : ops) {
-      if (wide.contains(op) && !wideOf.contains(op->getResult(0))) {
+      if (wide.contains(op)) {
         rewriteOp(op);
       }
     }
