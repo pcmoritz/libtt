@@ -12,5 +12,6 @@ def test_bytes_in_use_counts_device_arrays():
     arrays.block_until_ready()
     stats = device.memory_stats()
     assert stats["bytes_in_use"] - before >= 1024 * 1024 * 4
+    assert stats["peak_bytes_in_use"] >= stats["bytes_in_use"]
     assert stats["bytes_limit"] > stats["bytes_in_use"]
     del arrays
