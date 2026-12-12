@@ -219,14 +219,18 @@ def test_narrow_constants_wrap(constant, op):
 
 
 @pytest.mark.parametrize("minimum", [True, False])
-def test_narrow_reduction_identity_still_saturates(minimum):
-    values = np.array([-123, -1, 0, 1, 123], dtype=np.int64)
+def test_shared_reduction_identity(minimum):
+    values = np.array([1, 2, 123], dtype=np.int64) * (1 if minimum else -1)
     identity = np.int64(np.iinfo(np.int64).max if minimum else np.iinfo(np.int64).min)
 
     def f(a):
-        return jax.lax.reduce(a, identity, jax.lax.min if minimum else jax.lax.max, (0,))
+        c = jnp.asarray(identity)
+        reduced = jax.lax.reduce(a, c, jax.lax.min if minimum else jax.lax.max, (0,))
+        return reduced, (a * c).astype(jnp.int32)
 
-    assert_same(run(f, values), values.min() if minimum else values.max())
+    reduced, product = run(f, values)
+    assert_same(reduced, values.min() if minimum else values.max())
+    assert_same(product, (values * identity).astype(np.int32))
 
 
 def test_narrow_int64_keeps_working():

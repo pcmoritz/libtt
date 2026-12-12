@@ -631,6 +631,15 @@ private:
         } else if (supported) {
           d = operandDemand(op, operand.getOperandNumber(), resultDemand);
         }
+        // A shared constant can be a saturating reduction identity here
+        // and need its low word (or all bits) elsewhere.
+        if (d == kSaturate && !v.hasOneUse()) {
+          if (auto c = v.getDefiningOp<shlo::ConstantOp>();
+              c && !computeFitsOf(c)) {
+            operand.set(OpBuilder(op).clone(*c)->getResult(0));
+            continue;
+          }
+        }
         demand[v] = std::max(demand.lookup(v), d);
       }
     }
