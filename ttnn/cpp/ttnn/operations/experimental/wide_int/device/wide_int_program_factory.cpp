@@ -22,15 +22,15 @@ namespace ttnn::experimental::prim {
 
 uint32_t wide_int_dtype_code(DataType dtype) {
     switch (dtype) {
-        case DataType::INT64: return 0;
-        case DataType::UINT64: return 1;
-        case DataType::INT32: return 2;
-        case DataType::UINT32: return 3;
-        case DataType::UINT16: return 4;
-        case DataType::UINT8: return 5;
-        case DataType::INT8: return 6;
-        case DataType::FLOAT32: return 7;
-        case DataType::BFLOAT16: return 8;
+        case DataType::INT64: return WideIntDtype::Int64;
+        case DataType::UINT64: return WideIntDtype::UInt64;
+        case DataType::INT32: return WideIntDtype::Int32;
+        case DataType::UINT32: return WideIntDtype::UInt32;
+        case DataType::UINT16: return WideIntDtype::UInt16;
+        case DataType::UINT8: return WideIntDtype::UInt8;
+        case DataType::INT8: return WideIntDtype::Int8;
+        case DataType::FLOAT32: return WideIntDtype::Float32;
+        case DataType::BFLOAT16: return WideIntDtype::BFloat16;
         default: TT_THROW("wide_int: unsupported dtype {}", dtype);
     }
 }

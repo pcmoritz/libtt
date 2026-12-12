@@ -8,9 +8,28 @@
 #include "tt/runtime/detail/ttnn/operations/utils.h"
 #include "tt/runtime/detail/ttnn/ttnn.h"
 #include "tt/runtime/detail/ttnn/utils.h"
+#include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/experimental/wide_int/wide_int.hpp"
 
 namespace tt::runtime::ttnn::operations::wide_int {
+
+bool needsTypecast(::ttnn::DataType input, ::ttnn::DataType output) {
+  const auto is64 = [](::ttnn::DataType dtype) {
+    return dtype == ::ttnn::DataType::INT64 ||
+           dtype == ::ttnn::DataType::UINT64;
+  };
+  return input != output && (is64(input) || is64(output));
+}
+
+::ttnn::Tensor typecast(const ::ttnn::Tensor &input, ::ttnn::DataType output) {
+  auto rowMajor = input.layout() == ::ttnn::Layout::ROW_MAJOR
+                      ? input
+                      : ::ttnn::to_layout(input, ::ttnn::Layout::ROW_MAJOR);
+  return ::ttnn::experimental::wide_int_eltwise(
+      ::ttnn::experimental::WideIntOp::Copy, {rowMajor}, output,
+      /*is_signed=*/input.dtype() != ::ttnn::DataType::UINT64 &&
+          input.dtype() != ::ttnn::DataType::UINT32);
+}
 
 void run(const ::tt::target::ttnn::WideIntOp *op, ProgramContext &context) {
   ProgramTensorPool &tensorPool = context.getTensorPool();

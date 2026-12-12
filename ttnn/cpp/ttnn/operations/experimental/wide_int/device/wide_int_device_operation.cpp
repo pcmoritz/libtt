@@ -14,14 +14,6 @@ namespace {
 
 uint32_t num_inputs(const WideIntInputs& in) { return 1 + in.b.has_value() + in.c.has_value(); }
 
-uint32_t expected_inputs(WideIntOp op) {
-    const auto code = static_cast<uint32_t>(op);
-    if (code < 10 || code >= 50) {
-        return 1;
-    }
-    return code >= 40 ? 3 : 2;
-}
-
 void validate_input(const Tensor& t, const char* name) {
     TT_FATAL(
         t.storage_type() == ttnn::StorageType::DEVICE && t.buffer() != nullptr,
@@ -43,11 +35,13 @@ WideIntOperation::program_factory_t WideIntOperation::select_program_factory(
 }
 
 void WideIntOperation::validate_on_program_cache_miss(const operation_attributes_t& attrs, const tensor_args_t& in) {
+    const auto arity = wide_int_num_inputs(attrs.op);
+    TT_FATAL(arity != 0, "wide_int: invalid opcode {}", static_cast<uint32_t>(attrs.op));
     TT_FATAL(
-        num_inputs(in) == expected_inputs(attrs.op),
+        num_inputs(in) == arity,
         "wide_int: op {} takes {} inputs, got {}",
         static_cast<uint32_t>(attrs.op),
-        expected_inputs(attrs.op),
+        arity,
         num_inputs(in));
     TT_FATAL(!in.c.has_value() || in.b.has_value(), "wide_int: input c needs input b");
     TT_FATAL(attrs.views.size() == num_inputs(in), "wide_int: expected a view per input");
@@ -69,10 +63,24 @@ void WideIntOperation::validate_on_program_cache_miss(const operation_attributes
             TT_FATAL(shape[k] <= attrs.output_shape[k], "wide_int: update exceeds output shape");
         }
     }
-    for (const auto& view : attrs.views) {
+    const Tensor* inputs[] = {&in.a, in.b ? &*in.b : nullptr, in.c ? &*in.c : nullptr};
+    for (size_t n = 0; n < attrs.views.size(); ++n) {
+        const auto& view = attrs.views[n];
         TT_FATAL(
             view.strides.size() == attrs.output_shape.rank() || (attrs.output_shape.rank() == 0 && view.strides.size() <= 1),
             "wide_int: a view needs one stride per output dimension");
+        // UpdateSlice reads the update and starts densely, not through views.
+        if (attrs.op != WideIntOp::UpdateSlice || n == 0) {
+            TT_FATAL(
+                wide_int_view_fits(
+                    inputs[n]->logical_shape().volume(),
+                    view.offset,
+                    attrs.output_shape.rank(),
+                    attrs.output_shape,
+                    view.strides),
+                "wide_int: view {} exceeds its input",
+                n);
+        }
     }
     (void)wide_int_dtype_code(attrs.output_dtype);
     TT_FATAL(

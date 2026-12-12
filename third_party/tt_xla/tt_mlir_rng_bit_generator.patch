@@ -8,8 +8,8 @@ diff --git a/include/ttmlir/Dialect/TTIR/IR/TTIROps.td b/include/ttmlir/Dialect/
 +def TTIR_RngBitGeneratorOp : TTIR_NamedOp<"rng_bit_generator"> {
 +  let summary = "Counter-based random bits from a state.";
 +  let description = [{
-+    stablehlo.rng_bit_generator with a state of two uint64 values represented
-+    as uint32[2, 2] low/high pairs. For low words w0, w1 and high words h0, h1,
++    stablehlo.rng_bit_generator with a state of two uint64 values.
++    For low words w0, w1 and high words h0, h1,
 +    element i of `output` is the first word of Threefry-2x32-20 with counter
 +    (i, w1) and key Threefry((w0, h0), (h1, 0x1BD11BDA)), or with `philox`,
 +    Philox-4x32-10 with key (w0, h0) and counter (i, w1, 0, h1).
@@ -30,7 +30,7 @@ diff --git a/include/ttmlir/Dialect/TTIR/IR/TTIROps.td b/include/ttmlir/Dialect/
 diff --git a/include/ttmlir/Dialect/TTNN/IR/TTNNOps.td b/include/ttmlir/Dialect/TTNN/IR/TTNNOps.td
 --- a/include/ttmlir/Dialect/TTNN/IR/TTNNOps.td
 +++ b/include/ttmlir/Dialect/TTNN/IR/TTNNOps.td
-@@ -3749,6 +3749,31 @@ def TTNN_RandOp : TTNN_CreationOp<"rand", [TTCore_NonCacheableTrait]> {
+@@ -3749,6 +3749,34 @@ def TTNN_RandOp : TTNN_CreationOp<"rand", [TTCore_NonCacheableTrait]> {
    let hasVerifier = 1;
  }
  
@@ -38,7 +38,8 @@ diff --git a/include/ttmlir/Dialect/TTNN/IR/TTNNOps.td b/include/ttmlir/Dialect/
 +    let summary = "Counter-based random bits from a state.";
 +    let description = [{
 +      ttnn::experimental::rng_bits: see ttir.rng_bit_generator. The kernels
-+      read the state on the device. The state and both results are tiled.
++      read a row-major uint64 state on the device. The updated state is
++      row-major too; the uint32 bits are tiled.
 +    }];
 +
 +    let arguments = (ins AnyRankedTensor:$initial_state,
@@ -51,9 +52,11 @@ diff --git a/include/ttmlir/Dialect/TTNN/IR/TTNNOps.td b/include/ttmlir/Dialect/
 +      wa::TTNNOperandsWorkarounds getOperandsWorkarounds() {
 +        wa::TTNNOperandWorkarounds tile;
 +        tile.tensorLayoutWorkaround = Layout::Tile;
++        wa::TTNNOperandWorkarounds state;
++        state.tensorLayoutWorkaround = Layout::RowMajor;
 +        return wa::TTNNOperandsWorkarounds::createEmptyTTNNOperandsWorkarounds()
-+            .addInputOperandWorkaround(tile)
-+            .addOutputOperandWorkaround(tile)
++            .addInputOperandWorkaround(state)
++            .addOutputOperandWorkaround(state)
 +            .addOutputOperandWorkaround(tile);
 +      }
 +    }];

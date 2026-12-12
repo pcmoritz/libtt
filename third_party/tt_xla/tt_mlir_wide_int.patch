@@ -76,7 +76,7 @@ diff --git a/include/ttmlir/Dialect/TTCore/IR/TTCoreOpsTypes.h b/include/ttmlir/
 diff --git a/include/ttmlir/Dialect/TTIR/IR/TTIROps.td b/include/ttmlir/Dialect/TTIR/IR/TTIROps.td
 --- a/include/ttmlir/Dialect/TTIR/IR/TTIROps.td
 +++ b/include/ttmlir/Dialect/TTIR/IR/TTIROps.td
-@@ -5850,6 +5850,26 @@ def TTIR_RandOp : TTIR_CreationOp<"rand", [TTCore_NonCacheableTrait]> {
+@@ -5850,6 +5850,27 @@ def TTIR_RandOp : TTIR_CreationOp<"rand", [TTCore_NonCacheableTrait]> {
    let hasVerifier = 1;
  }
  
@@ -98,6 +98,7 @@ diff --git a/include/ttmlir/Dialect/TTIR/IR/TTIROps.td b/include/ttmlir/Dialect/
 +                       DenseI64ArrayAttr:$strides);
 +
 +  let results = (outs AnyRankedTensor:$result);
++  let hasVerifier = 1;
 +}
 +
  def TTIR_RngBitGeneratorOp : TTIR_NamedOp<"rng_bit_generator"> {
@@ -142,25 +143,6 @@ diff --git a/include/ttmlir/Dialect/TTNN/IR/TTNNOps.td b/include/ttmlir/Dialect/
  def TTNN_RngBitGeneratorOp : TTNN_Op<"rng_bit_generator", [OpModelExempt]> {
      let summary = "Counter-based random bits from a state.";
      let description = [{
-@@ -3832,9 +3861,16 @@ def TTNN_RngBitGeneratorOp : TTNN_Op<"rng_bit_generator", [OpModelExempt]> {
-       wa::TTNNOperandsWorkarounds getOperandsWorkarounds() {
-         wa::TTNNOperandWorkarounds tile;
-         tile.tensorLayoutWorkaround = Layout::Tile;
-+        // libtt: a uint64 state (two uint64 values) is row-major.
-+        wa::TTNNOperandWorkarounds state = tile;
-+        if (auto intType = mlir::dyn_cast<IntegerType>(
-+                getInitialState().getType().getElementType());
-+            intType && intType.getWidth() == 64) {
-+          state.tensorLayoutWorkaround = Layout::RowMajor;
-+        }
-         return wa::TTNNOperandsWorkarounds::createEmptyTTNNOperandsWorkarounds()
--            .addInputOperandWorkaround(tile)
--            .addOutputOperandWorkaround(tile)
-+            .addInputOperandWorkaround(state)
-+            .addOutputOperandWorkaround(state)
-             .addOutputOperandWorkaround(tile);
-       }
-     }];
 diff --git a/include/ttmlir/Target/TTNN/operations/eltwise.fbs b/include/ttmlir/Target/TTNN/operations/eltwise.fbs
 --- a/include/ttmlir/Target/TTNN/operations/eltwise.fbs
 +++ b/include/ttmlir/Target/TTNN/operations/eltwise.fbs
@@ -411,28 +393,16 @@ diff --git a/runtime/lib/ttnn/operations/trace/capture_or_execute_trace.cpp b/ru
  #include "ttnn/operations/core/core.hpp"
  #include "ttnn/operations/data_movement/clone/clone.hpp"
  #include "ttnn/operations/data_movement/copy/copy.hpp"
-+#include "ttnn/operations/experimental/wide_int/wide_int.hpp"
++#include "operations/wide_int/wide_int.h"
  
  namespace tt::runtime::ttnn::operations::trace {
  
-@@ -75,6 +76,21 @@ static void copyTensorFromDeviceToDevice(const ::ttnn::Tensor &srcTensor,
+@@ -75,6 +76,9 @@ static void copyTensorFromDeviceToDevice(const ::ttnn::Tensor &srcTensor,
  static void copyTensorOnDevice(const ::ttnn::Tensor &srcTensor,
                                 ::ttnn::Tensor &dstTensor) {
    ::ttnn::Tensor src = srcTensor;
-+  // libtt: 64-bit integers convert with wide_int (ttnn.typecast has none); they
-+  // are row-major on both sides.
-+  const auto is64 = [](::ttnn::DataType t) {
-+    return t == ::ttnn::DataType::INT64 || t == ::ttnn::DataType::UINT64;
-+  };
-+  if (src.dtype() != dstTensor.dtype() &&
-+      (is64(src.dtype()) || is64(dstTensor.dtype()))) {
-+    if (src.layout() != ::ttnn::Layout::ROW_MAJOR) {
-+      src = ::ttnn::to_layout(src, ::ttnn::Layout::ROW_MAJOR);
-+    }
-+    src = ::ttnn::experimental::wide_int_eltwise(
-+        ::ttnn::experimental::WideIntOp::Copy, {src}, dstTensor.dtype(),
-+        /*is_signed=*/src.dtype() != ::ttnn::DataType::UINT64 &&
-+            src.dtype() != ::ttnn::DataType::UINT32);
++  if (wide_int::needsTypecast(src.dtype(), dstTensor.dtype())) {
++    src = wide_int::typecast(src, dstTensor.dtype());
 +  }
    if (src.layout() != dstTensor.layout() || src.dtype() != dstTensor.dtype() ||
        src.memory_config() != dstTensor.memory_config()) {
@@ -536,7 +506,7 @@ diff --git a/runtime/lib/ttnn/runtime.cpp b/runtime/lib/ttnn/runtime.cpp
          default:
            LOG_FATAL("Unsupported data type for a strided host view");
          }
-@@ -1476,8 +1500,9 @@ void memcpy(void *dst, ::tt::runtime::Tensor src,
+@@ -1476,8 +1503,9 @@ void memcpy(void *dst, ::tt::runtime::Tensor src,
    const ::ttnn::Tensor srcTensor = utils::materializeStridedHostTensor(
        utils::getTTNNTensorFromRuntimeTensor(src));
  
@@ -556,11 +526,11 @@ diff --git a/runtime/lib/ttnn/types/layout_converter.cpp b/runtime/lib/ttnn/type
  #include <tt-metalium/constants.hpp>
 +#include <tt-metalium/memory/tensor/tensor_apis.hpp>
 +
-+#include "ttnn/operations/experimental/wide_int/wide_int.hpp"
++#include "operations/wide_int/wide_int.h"
  
  #include <algorithm>
  #include <cstdint>
-@@ -71,8 +74,24 @@ LayoutConverter::LayoutConverter(const LayoutDesc &inputDesc,
+@@ -71,8 +74,20 @@ LayoutConverter::LayoutConverter(const LayoutDesc &inputDesc,
  LayoutConverter::convertTensorLayout(const ::ttnn::Tensor &input,
                                       OptionalMeshDeviceRef targetDevice) {
    if (inputDesc.isOnHost()) {
@@ -571,11 +541,7 @@ diff --git a/runtime/lib/ttnn/types/layout_converter.cpp b/runtime/lib/ttnn/type
 +    // libtt: 64-bit integer host tensors convert to and from a program input
 +    // of another dtype on the host (int64 data that fits in 32 bits is stored
 +    // in 32, see createOwnedTTNNTensor).
-+    const auto is64 = [](::ttnn::DataType t) {
-+      return t == ::ttnn::DataType::INT64 || t == ::ttnn::DataType::UINT64;
-+    };
-+    if ((is64(host.dtype()) || is64(outputDesc.dataType)) &&
-+        outputDesc.dataType != host.dtype()) {
++    if (operations::wide_int::needsTypecast(host.dtype(), outputDesc.dataType)) {
 +      LayoutDesc narrowed = inputDesc;
 +      narrowed.dataType = outputDesc.dataType;
 +      ::ttnn::Tensor converted(::tt::tt_metal::to_dtype(
@@ -587,26 +553,13 @@ diff --git a/runtime/lib/ttnn/types/layout_converter.cpp b/runtime/lib/ttnn/type
    }
    return convertDeviceTensorLayout(input);
  }
-@@ -421,6 +440,28 @@ LayoutConverter::handleDeviceInputLayoutTypecast(const ::ttnn::Tensor &input) {
+@@ -421,6 +436,15 @@ LayoutConverter::handleDeviceInputLayoutTypecast(const ::ttnn::Tensor &input) {
  
  ::ttnn::Tensor
  LayoutConverter::convertDeviceTensorLayout(const ::ttnn::Tensor &input) {
-+  // libtt: ttnn.typecast has no 64-bit integers; wide_int converts them, in
-+  // row-major, before any other conversion.
-+  const auto is64 = [](::ttnn::DataType t) {
-+    return t == ::ttnn::DataType::INT64 || t == ::ttnn::DataType::UINT64;
-+  };
-+  if (shouldTypecast && (is64(input.dtype()) || is64(outputDesc.dataType))) {
-+    ::ttnn::Tensor rowMajor = input;
-+    if (rowMajor.layout() != ::ttnn::Layout::ROW_MAJOR) {
-+      rowMajor = ::ttnn::to_layout(rowMajor, ::ttnn::Layout::ROW_MAJOR,
-+                                   std::nullopt, std::nullopt);
-+    }
-+    ::ttnn::Tensor converted = ::ttnn::experimental::wide_int_eltwise(
-+        ::ttnn::experimental::WideIntOp::Copy, {rowMajor},
-+        outputDesc.dataType,
-+        /*is_signed=*/input.dtype() != ::ttnn::DataType::UINT64 &&
-+            input.dtype() != ::ttnn::DataType::UINT32);
++  if (operations::wide_int::needsTypecast(input.dtype(), outputDesc.dataType)) {
++    ::ttnn::Tensor converted =
++        operations::wide_int::typecast(input, outputDesc.dataType);
 +    LayoutDesc converted_desc = inputDesc;
 +    converted_desc.dataType = outputDesc.dataType;
 +    converted_desc.layout = ::ttnn::Layout::ROW_MAJOR;

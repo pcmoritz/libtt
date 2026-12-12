@@ -57,7 +57,7 @@ void fill(
                     if constexpr (raw) {
                         v = float64_bits_of_float32(v);
                     }
-                    store<kUInt64>(lanes + l * 8, v, is_signed);
+                    store<DType::UInt64>(lanes + l * 8, v, is_signed);
                 }
             }
         });
@@ -87,7 +87,7 @@ void kernel_main() {
         return;
     }
     const uint32_t num_rows = get_arg(args::num_rows);
-    const uint32_t dims[8] = {
+    const uint32_t dims[] = {
         get_arg(args::d0),
         get_arg(args::d1),
         get_arg(args::d2),
@@ -97,7 +97,8 @@ void kernel_main() {
         get_arg(args::d6),
         get_arg(args::d7)};
     const uint32_t offsets[3] = {get_arg(args::o0), get_arg(args::o1), get_arg(args::o2)};
-    const uint32_t strides[3][8] = {
+    static_assert(sizeof(dims) / sizeof(dims[0]) == ttnn::experimental::kWideIntMaxRank);
+    const uint32_t strides[3][ttnn::experimental::kWideIntMaxRank] = {
         {get_arg(args::s0_0),
          get_arg(args::s0_1),
          get_arg(args::s0_2),
@@ -165,7 +166,7 @@ void kernel_main() {
     uint32_t starts[R];
     for (uint32_t k = 0; k < R; ++k) {
         const uint64_t v = read<e2>(noc, win2, w2, b2, k, true);
-        constexpr bool signed_index = e2 == kInt64 || e2 == kInt32 || e2 == kInt8;
+        constexpr bool signed_index = e2 == DType::Int64 || e2 == DType::Int32 || e2 == DType::Int8;
         const uint32_t limit = dims[k] - extent[k];
         starts[k] = signed_index && (v >> 63) ? 0 : v > limit ? limit : static_cast<uint32_t>(v);
     }
@@ -202,7 +203,7 @@ void kernel_main() {
                 const uint32_t col = starts[R - 1];
                 for (uint32_t j = j0 > col ? j0 : col; j < j1 && j - col < w1; ++j) {
                     const uint64_t v = read<e1>(noc, win1, w1, b1, src * w1 + j - col, is_signed);
-                    store<kUInt64>(lanes0 + (lane + j - j0) * 8, v, is_signed);
+                    store<DType::UInt64>(lanes0 + (lane + j - j0) * 8, v, is_signed);
                 }
             });
 #endif

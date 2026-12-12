@@ -58,6 +58,27 @@ std::vector<int64_t> random_int64(size_t n, uint64_t seed) {
     return v;
 }
 
+TEST_F(WideIntTest, RejectsInvalidViewsAndOpcodes) {
+    const auto input = put<int64_t>({1, 2, 3, 4}, {4});
+    auto copy = [&](WideIntView view, ttnn::Shape shape = ttnn::Shape({2})) {
+        return ttnn::experimental::wide_int(WideIntOp::Copy, {input}, {view}, shape, DataType::INT64, true);
+    };
+    EXPECT_ANY_THROW(copy({4, {0}}));
+    EXPECT_ANY_THROW(copy({1, {3}}));
+    EXPECT_ANY_THROW(copy({0, {std::numeric_limits<uint64_t>::max()}}));
+    EXPECT_ANY_THROW(copy({0, {uint64_t{1} << 63}}, ttnn::Shape({3})));
+    EXPECT_ANY_THROW(copy({0, {}}));
+    for (uint32_t opcode : {6u, 25u, 36u, 43u, 52u, 0xFFFFFFFFu}) {
+        EXPECT_ANY_THROW(
+            ttnn::experimental::wide_int(
+                static_cast<WideIntOp>(opcode), {input}, {{0, {1}}}, ttnn::Shape({2}), DataType::INT64, true));
+    }
+    EXPECT_ANY_THROW(
+        ttnn::experimental::wide_int(WideIntOp::Add, {input}, {{0, {1}}}, ttnn::Shape({2}), DataType::INT64, true));
+    EXPECT_EQ(copy({1, {2}}).cpu().to_vector<int64_t>(), (std::vector<int64_t>{2, 4}));
+    EXPECT_EQ(copy({3, {0}}).cpu().to_vector<int64_t>(), (std::vector<int64_t>{4, 4}));
+}
+
 TEST_F(WideIntTest, Int64RoundTripsRowMajorAndTiled) {
     for (Layout layout : {Layout::ROW_MAJOR, Layout::TILE}) {
         const auto values = random_int64(3 * 37, 1);

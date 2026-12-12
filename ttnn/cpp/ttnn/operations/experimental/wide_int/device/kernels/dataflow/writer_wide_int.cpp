@@ -20,7 +20,7 @@ void kernel_main() {
     constexpr uint32_t rows_per_tile = get_arg(args::rows_per_tile);
     constexpr uint32_t segs = get_arg(args::segs);
     // BitcastToFloat64 turns the lanes' float64 bits into float32 ones here.
-    constexpr bool direct = (eo == kInt64 || eo == kUInt64) && op != Op::BitcastToFloat64;
+    constexpr bool direct = (eo == DType::Int64 || eo == DType::UInt64) && op != Op::BitcastToFloat64;
 
     const uint32_t first_tile = get_arg(args::first_tile);
     const uint32_t num_tiles = get_arg(args::num_tiles);

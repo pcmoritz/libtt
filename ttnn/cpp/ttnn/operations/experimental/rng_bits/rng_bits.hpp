@@ -14,10 +14,9 @@ namespace ttnn::experimental {
 enum class RngAlgorithm : uint32_t { Threefry = 0, Philox = 1 };
 
 // StableHLO's rng_bit_generator with device state: returns {bits, new_state}.
-// The state is two uint64 values: a row-major UINT64 [2] tensor, or a tiled
-// UINT32 [2, 2] tensor of their low/high pairs. w0, w1 are the low words and
-// h0, h1 the high words. Element i of bits, in
-// row-major order, is the first word of:
+// The state is two uint64 values in a row-major UINT64 [2] tensor. w0, w1 are
+// the low words and h0, h1 the high words. Element i of bits, in row-major
+// order, is the first word of:
 //
 //   Threefry-2x32-20: key Threefry((w0, h0), (h1, 0x1BD11BDA)), counter (i, w1)
 //   Philox-4x32-10:   key (w0, h0), counter (i, w1, 0, h1)

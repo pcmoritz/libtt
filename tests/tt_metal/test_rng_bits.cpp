@@ -82,15 +82,6 @@ TEST(RngBitsReference, KnownAnswers) {
     EXPECT_EQ(philox(0, 0, {0, 0, 0, 0}), 0x6627E8D5u);
 }
 
-std::vector<uint32_t> pack_state(const std::vector<uint64_t>& words) {
-    std::vector<uint32_t> pairs;
-    for (uint64_t word : words) {
-        pairs.push_back(static_cast<uint32_t>(word));
-        pairs.push_back(static_cast<uint32_t>(word >> 32));
-    }
-    return pairs;
-}
-
 struct Case {
     std::vector<uint32_t> shape;
     RngAlgorithm algorithm;
@@ -120,14 +111,6 @@ protected:
     }
 
     ttnn::Tensor state_tensor(const std::vector<uint64_t>& words) {
-        const TensorSpec spec(
-            ttnn::Shape({static_cast<uint32_t>(words.size()), 2}),
-            TensorLayout(DataType::UINT32, PageConfig(Layout::TILE), MemoryConfig{}));
-        return ttnn::Tensor::from_vector(pack_state(words), spec).to_device(mesh_device_.get());
-    }
-
-    // The same state as two native uint64 values, row-major.
-    ttnn::Tensor u64_state_tensor(const std::vector<uint64_t>& words) {
         const TensorSpec spec(
             ttnn::Shape({static_cast<uint32_t>(words.size())}),
             TensorLayout(DataType::UINT64, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
@@ -163,18 +146,6 @@ TEST_P(RngBitsTest, MatchesReference) {
     }
     EXPECT_EQ(mismatches, 0u) << "of " << want.size();
 
-    auto new_state = c.state;
-    new_state[1] += 1;
-    EXPECT_EQ(outputs[1].cpu().to_vector<uint32_t>(), pack_state(new_state));
-}
-
-TEST_P(RngBitsTest, MatchesReferenceWithUInt64State) {
-    const Case& c = GetParam();
-    const auto outputs =
-        ttnn::experimental::rng_bits(u64_state_tensor(c.state), ttnn::Shape(c.shape), c.algorithm);
-    ASSERT_EQ(outputs.size(), 2u);
-    const auto bits = outputs[0].cpu().to_vector<uint32_t>();
-    EXPECT_EQ(bits, expected(c.algorithm, c.state, volume(c.shape)));
     auto new_state = c.state;
     new_state[1] += 1;
     EXPECT_EQ(outputs[1].dtype(), DataType::UINT64);

@@ -18,6 +18,5 @@ struct WideIntProgramFactory {
 // Kernel dtype codes (compile-time args e0..e2, eo).
 uint32_t wide_int_dtype_code(tt::tt_metal::DataType dtype);
 uint32_t wide_int_dtype_bytes(tt::tt_metal::DataType dtype);
-constexpr uint32_t kWideIntMaxRank = 8;
 
 }  // namespace ttnn::experimental::prim

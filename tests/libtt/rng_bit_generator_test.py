@@ -1,6 +1,6 @@
 """stablehlo.rng_bit_generator draws Threefry-2x32-20 (DEFAULT/THREE_FRY)
-or Philox-4x32-10 (PHILOX) words from uint64 state represented as low/high
-uint32 pairs. The references below specify libtt's key/counter mapping.
+or Philox-4x32-10 (PHILOX) words from native uint64 state. The references
+below specify libtt's key/counter mapping.
 The second state element advances once per nonempty call, modulo 2^64.
 Narrow outputs keep the low bits; uint64 outputs have 32 random low bits.
 """

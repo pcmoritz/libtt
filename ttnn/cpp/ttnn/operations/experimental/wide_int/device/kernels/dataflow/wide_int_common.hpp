@@ -16,14 +16,14 @@
 #include "api/tensor/noc_traits.h"
 #include "experimental/kernel_args.h"
 
+#include "../wide_int_tile.hpp"
 #include "ttnn/operations/experimental/wide_int/wide_int_op.hpp"
 
 namespace wide_int {
 
 using Op = ttnn::experimental::WideIntOp;
 
-constexpr uint32_t kInt64 = 0, kUInt64 = 1, kInt32 = 2, kUInt32 = 3, kUInt16 = 4, kUInt8 = 5, kInt8 = 6, kFloat32 = 7,
-                   kBFloat16 = 8;
+using DType = ttnn::experimental::WideIntDtype;
 
 inline float bits_to_float(uint32_t bits) {
     union {
@@ -68,20 +68,20 @@ inline uint64_t float_to_int(float f, bool is_signed) {
 // convert with the operation's signedness, or give their float32 bits when `raw`.
 template <uint32_t code, bool raw = false>
 uint64_t load(uint32_t addr, bool is_signed) {
-    if constexpr (code == kInt64 || code == kUInt64) {
+    if constexpr (code == DType::Int64 || code == DType::UInt64) {
         volatile tt_l1_ptr uint32_t* w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr);
         return static_cast<uint64_t>(w[0]) | (static_cast<uint64_t>(w[1]) << 32);
-    } else if constexpr (code == kInt32) {
+    } else if constexpr (code == DType::Int32) {
         return static_cast<uint64_t>(static_cast<int64_t>(*reinterpret_cast<volatile tt_l1_ptr int32_t*>(addr)));
-    } else if constexpr (code == kUInt32) {
+    } else if constexpr (code == DType::UInt32) {
         return *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr);
-    } else if constexpr (code == kUInt16) {
+    } else if constexpr (code == DType::UInt16) {
         return *reinterpret_cast<volatile tt_l1_ptr uint16_t*>(addr);
-    } else if constexpr (code == kUInt8) {
+    } else if constexpr (code == DType::UInt8) {
         return *reinterpret_cast<volatile tt_l1_ptr uint8_t*>(addr);
-    } else if constexpr (code == kInt8) {
+    } else if constexpr (code == DType::Int8) {
         return static_cast<uint64_t>(static_cast<int64_t>(*reinterpret_cast<volatile tt_l1_ptr int8_t*>(addr)));
-    } else if constexpr (code == kFloat32) {
+    } else if constexpr (code == DType::Float32) {
         const uint32_t bits = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr);
         return raw ? bits : float_to_int(bits_to_float(bits), is_signed);
     } else {
@@ -93,20 +93,20 @@ uint64_t load(uint32_t addr, bool is_signed) {
 // Writes `value` as dtype `code`; to a float, `raw` writes `value`'s low word as float32 bits.
 template <uint32_t code, bool raw = false>
 void store(uint32_t addr, uint64_t value, bool is_signed) {
-    if constexpr (code == kInt64 || code == kUInt64) {
+    if constexpr (code == DType::Int64 || code == DType::UInt64) {
         volatile tt_l1_ptr uint32_t* w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr);
         w[0] = static_cast<uint32_t>(value);
         w[1] = static_cast<uint32_t>(value >> 32);
-    } else if constexpr (code == kInt32 || code == kUInt32) {
+    } else if constexpr (code == DType::Int32 || code == DType::UInt32) {
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr) = static_cast<uint32_t>(value);
-    } else if constexpr (code == kUInt16) {
+    } else if constexpr (code == DType::UInt16) {
         *reinterpret_cast<volatile tt_l1_ptr uint16_t*>(addr) = static_cast<uint16_t>(value);
-    } else if constexpr (code == kUInt8 || code == kInt8) {
+    } else if constexpr (code == DType::UInt8 || code == DType::Int8) {
         *reinterpret_cast<volatile tt_l1_ptr uint8_t*>(addr) = static_cast<uint8_t>(value);
     } else {
         const float f = is_signed ? static_cast<float>(static_cast<int64_t>(value)) : static_cast<float>(value);
         uint32_t bits = raw ? static_cast<uint32_t>(value) : float_to_bits(f);
-        if constexpr (code == kFloat32) {
+        if constexpr (code == DType::Float32) {
             *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr) = bits;
         } else {
             // round to nearest even into bfloat16
@@ -175,31 +175,13 @@ uint64_t read(
     return load<code, raw>(w.base + (byte - w.start), is_signed);
 }
 
-// The runs of output elements that tile `t` holds: fn(row, j0, j1, lane) for elements [j0, j1) of output row `row`,
-// the first of them in lane `lane`. A tile holds rows_per_tile rows spaced lane_stride lanes apart,
-// or one segment of up to lane_stride lanes when the row spans several tiles.
-template <uint32_t wo, uint32_t lane_stride, uint32_t rows_per_tile, uint32_t segs, typename Fn>
-inline void for_each_run(uint32_t t, uint32_t num_rows, Fn&& fn) {
-    if constexpr (segs == 1) {
-        const uint32_t r0 = t * rows_per_tile;
-        const uint32_t r1 = r0 + rows_per_tile < num_rows ? r0 + rows_per_tile : num_rows;
-        for (uint32_t r = r0; r < r1; ++r) {
-            fn(r, 0u, wo, (r - r0) * lane_stride);
-        }
-    } else {
-        const uint32_t row = t / segs;
-        const uint32_t j0 = (t - row * segs) * lane_stride;
-        fn(row, j0, wo - j0 < lane_stride ? wo : j0 + lane_stride, 0u);
-    }
-}
-
 // The multi-index of an output row over the outer dimensions (all but the last of rank R), kept up to date as the
 // rows advance.
 template <uint32_t R>
 struct RowCursor {
     const uint32_t* dims;
     uint32_t row = 0xFFFFFFFFu;
-    uint32_t idx[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    uint32_t idx[ttnn::experimental::kWideIntMaxRank] = {};
 
     void go(uint32_t r) {
         if (r == row) {

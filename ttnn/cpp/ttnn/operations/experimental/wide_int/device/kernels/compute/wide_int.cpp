@@ -8,6 +8,7 @@
 
 #include <cstdint>
 
+#include "../wide_int_tile.hpp"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/mul_int_sfpu.h"
 #include "api/compute/pack.h"
@@ -55,16 +56,8 @@ void kernel_main() {
         copy_init(dfb::in2);
         copy_tile(dfb::in2, 0, 2);
 #endif
-        // The lanes that hold elements (dataflow/wide_int_common.hpp's for_each_run), in groups of 32.
-        uint32_t lanes;
-        if constexpr (segs == 1) {
-            const uint32_t r0 = t * rows_per_tile;
-            const uint32_t rows = r0 + rows_per_tile < num_rows ? rows_per_tile : num_rows - r0;
-            lanes = (rows - 1) * lane_stride + wo;
-        } else {
-            const uint32_t j0 = (t % segs) * lane_stride;
-            lanes = wo - j0 < lane_stride ? wo - j0 : lane_stride;
-        }
+        const auto runs = wide_int::tile_runs<wo, lane_stride, rows_per_tile, segs>(t, num_rows);
+        const uint32_t lanes = runs.lanes(lane_stride);
         MATH((ckernel::sfpu::wide_int_tile<op, is_signed>((lanes + 31) / 32)));
         tile_regs_commit();
 

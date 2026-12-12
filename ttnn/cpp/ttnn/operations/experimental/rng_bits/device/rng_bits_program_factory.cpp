@@ -3,7 +3,6 @@
 
 #include "ttnn/operations/experimental/rng_bits/device/rng_bits_program_factory.hpp"
 
-#include <algorithm>
 #include <optional>
 #include <string>
 #include <utility>
@@ -53,19 +52,14 @@ ttnn::device_operation::ProgramArtifacts RngBitsProgramFactory::create_program_a
     const TensorParamName BITS{"bits"};
     const TensorParamName NEW_STATE{"new_state"};
 
-    // DRAM pages read into L1 need 64-byte aligned entries. A UINT64 state (one 16-byte row) is read to the
-    // start of the entry and laid out like the tile's first face for the compute kernel; its new value is
-    // assembled 128 bytes in.
-    const bool u64_state = tensor_args.state.dtype() == DataType::UINT64;
-    const uint32_t state_page_bytes =
-        u64_state ? tensor_args.state.buffer()->aligned_page_size() : state.tensor_spec().compute_page_size_bytes();
+    // Keep the input and updated state in separate aligned pages of one entry.
+    const uint32_t state_page_bytes = tensor_args.state.buffer()->aligned_page_size();
     // Rows in the top halves of their tiles are packed and written as 16x32 tiles (see top_half_tile).
     const std::optional<tt::tt_metal::Tile> half_tile = ttnn::operations::top_half_tile(bits.tensor_spec());
     const uint32_t tile_bytes = ttnn::operations::tile_size_of(half_tile, tt::DataFormat::UInt32);
     Group<DataflowBufferSpec> dataflow_buffers = {
         {.unique_id = STATE_DFB,
-         .entry_size = u64_state ? std::max<uint32_t>(192, (128 + state_page_bytes + 63) / 64 * 64)
-                                 : (state_page_bytes + 63) / 64 * 64,
+         .entry_size = 2 * state_page_bytes,
          .num_entries = 1,
          .data_format_metadata = tt::DataFormat::UInt32},
         {.unique_id = OUT_DFB,
@@ -84,7 +78,8 @@ ttnn::device_operation::ProgramArtifacts RngBitsProgramFactory::create_program_a
             {
                 DFBBinding{
                     .dfb_spec_name = STATE_DFB, .accessor_name = "state", .endpoint_type = DFBEndpointType::PRODUCER},
-                DFBBinding{.dfb_spec_name = OUT_DFB, .accessor_name = "out", .endpoint_type = DFBEndpointType::CONSUMER},
+                DFBBinding{
+                    .dfb_spec_name = OUT_DFB, .accessor_name = "out", .endpoint_type = DFBEndpointType::CONSUMER},
             },
         .tensor_bindings =
             {
@@ -92,7 +87,7 @@ ttnn::device_operation::ProgramArtifacts RngBitsProgramFactory::create_program_a
                 TensorBinding{.tensor_parameter_name = BITS, .accessor_name = "bits"},
                 TensorBinding{.tensor_parameter_name = NEW_STATE, .accessor_name = "new_state"},
             },
-        .compile_time_args = {{"state_page_bytes", state_page_bytes}, {"u64_state", u64_state ? 1u : 0u}},
+        .compile_time_args = {{"state_page_bytes", state_page_bytes}},
         .runtime_arg_schema =
             {.runtime_arg_names = {"first_tile", "num_tiles", "write_state"},
              .common_runtime_arg_names = common_arg_names},

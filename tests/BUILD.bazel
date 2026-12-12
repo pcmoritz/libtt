@@ -1,3 +1,4 @@
+load("@bazel_skylib//rules:native_binary.bzl", "native_test")
 load("@rules_cc//cc:defs.bzl", "cc_test")
 load("@jax_test_pip//:requirements.bzl", "requirement")
 load("@rules_python//python:defs.bzl", "py_test")
@@ -258,6 +259,17 @@ py_test(
     main = "torch_tpu_runner.py",
     tags = DEVICE_TEST_TAGS,
     timeout = "eternal",
+)
+
+native_test(
+    name = "wide_int_verifier_test",
+    src = "@tt_mlir_src//:ttmlir_opt",
+    args = [
+        "-split-input-file",
+        "-verify-diagnostics",
+        "$(location :tt_mlir/wide_int.mlir)",
+    ],
+    data = ["tt_mlir/wide_int.mlir"],
 )
 
 cc_test(

@@ -5,6 +5,8 @@ Qwen4's N-gram hash multiplies token ids by 63-bit constants, XORs the products 
 table sizes near 1e7: every id was wrong when int64 values were stored in 32 bits on device.
 """
 
+import operator
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -194,6 +196,38 @@ def test_wide_constants():
         return a * np.int64(0x123456789A) + np.int64(1 << 40)
 
     assert_same(run(f, SMALL), reference(f, SMALL))
+
+
+@pytest.mark.parametrize(
+    "constant",
+    [
+        0x123456789A, -0x123456789A, 0x12FFFFFFFF, -(1 << 63), (1 << 63) - 1,
+        pytest.param(
+            np.array([0x123456789A, -0x123456789A, 0x12FFFFFFFF, -(1 << 63), (1 << 63) - 1], np.int64),
+            id="tensor",
+        ),
+    ],
+)
+@pytest.mark.parametrize("op", [operator.mul, operator.add, operator.xor])
+def test_narrow_constants_wrap(constant, op):
+    # The broadcast constant stays narrow: only the result's low word is used.
+    values = np.array([-123, -1, 0, 1, 123], dtype=np.int64)
+
+    def f(a):
+        return op(a, np.asarray(constant, dtype=np.int64)).astype(np.int32)
+
+    assert_same(run(f, values), reference(f, values))
+
+
+@pytest.mark.parametrize("minimum", [True, False])
+def test_narrow_reduction_identity_still_saturates(minimum):
+    values = np.array([-123, -1, 0, 1, 123], dtype=np.int64)
+    identity = np.int64(np.iinfo(np.int64).max if minimum else np.iinfo(np.int64).min)
+
+    def f(a):
+        return jax.lax.reduce(a, identity, jax.lax.min if minimum else jax.lax.max, (0,))
+
+    assert_same(run(f, values), values.min() if minimum else values.max())
 
 
 def test_narrow_int64_keeps_working():
