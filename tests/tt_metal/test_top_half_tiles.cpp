@@ -170,7 +170,9 @@ TEST_F(TopHalfTilesTest, SamplerChain) {
     using ttnn::operations::unary::EltwiseUnaryWithParam;
     using ttnn::operations::unary::UnaryOpType;
     const ttnn::Shape scalar({1, 1});
-    const ttnn::Tensor state = tensor(std::vector<uint32_t>{0xDEADBEEFu, 0, 3, 0}, ttnn::Shape({2, 2}), DataType::UINT32);
+    const TensorSpec state_spec(ttnn::Shape({2}), TensorLayout(DataType::UINT64, PageConfig(Layout::ROW_MAJOR), {}));
+    const ttnn::Tensor state =
+        ttnn::Tensor::from_vector(std::vector<uint64_t>{0xDEADBEEFu, 3}, state_spec).to_device(mesh_device_.get());
     const ttnn::Tensor nine = tensor(std::vector<uint32_t>{9}, scalar, DataType::UINT32);
     const ttnn::Tensor exponent = tensor(std::vector<uint32_t>{0x3F800000u}, scalar, DataType::UINT32);
     const ttnn::Tensor one = tensor(std::vector<float>{1.0f}, scalar, DataType::FLOAT32);

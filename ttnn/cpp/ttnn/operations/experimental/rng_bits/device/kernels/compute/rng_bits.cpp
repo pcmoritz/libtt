@@ -185,9 +185,8 @@ void kernel_main() {
     DataflowBuffer out_dfb(dfb::out);
     compute_kernel_hw_startup(dfb::state, dfb::out);
 
-    // Low/high pairs occupy the first two columns of the tile's 16-wide first face.
-    // The mover restores the original state before push_back; wait_front keeps
-    // these reads after its temporary update and the new-state write barrier.
+    // Two native uint64 values, low word first. The mover writes the updated
+    // state from a separate part of the entry, leaving these words unchanged.
     state_dfb.wait_front(1);
     const uint32_t state_address = state_dfb.get_tile_address(0);
     uint32_t w0 = 0, w1 = 0, key_high = 0, counter_high = 0;
@@ -195,9 +194,9 @@ void kernel_main() {
     MATH({
         const volatile uint32_t* words = reinterpret_cast<const volatile uint32_t*>(state_address);
         w0 = words[0];
-        w1 = words[16];
+        w1 = words[2];
         key_high = words[1];
-        counter_high = words[17];
+        counter_high = words[3];
         if constexpr (!philox) {
             // Hash the counter high word under the seed once per core. XORing
             // it into the seed would alias neighboring seeds after 2^32 units.

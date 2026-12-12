@@ -1,0 +1,517 @@
+diff --git tt_metal/api/tt-metalium/memory/tensor/tensor_types.hpp tt_metal/api/tt-metalium/memory/tensor/tensor_types.hpp
+--- tt_metal/api/tt-metalium/memory/tensor/tensor_types.hpp
++++ tt_metal/api/tt-metalium/memory/tensor/tensor_types.hpp
+@@ -54,6 +54,9 @@ enum class DataType {
+     INVALID = 19,
+     // float8_e5m2 (DataFormat::Lf8), e.g. as matmul operands.
+     FP8_E5M2 = 20,
++    // 64-bit integers: 8-byte little-endian elements, row-major or in 32x32 tiles of elements (8 KB pages).
++    INT64 = 21,
++    UINT64 = 22,
+ };
+ 
+ std::ostream& operator<<(std::ostream& os, const tt::tt_metal::DataType& data_type);
+@@ -70,6 +73,10 @@ consteval DataType convert_to_data_type() {
+         return DataType::INT32;
+     } else if constexpr (std::is_same_v<T, uint32_t>) {
+         return DataType::UINT32;
++    } else if constexpr (std::is_same_v<T, int64_t>) {
++        return DataType::INT64;
++    } else if constexpr (std::is_same_v<T, uint64_t>) {
++        return DataType::UINT64;
+     } else if constexpr (std::is_same_v<T, float>) {
+         return DataType::FLOAT32;
+     } else if constexpr (std::is_same_v<T, ::bfloat16>) {
+diff --git tt_metal/impl/data_format/tilize_utils.cpp tt_metal/impl/data_format/tilize_utils.cpp
+--- tt_metal/impl/data_format/tilize_utils.cpp
++++ tt_metal/impl/data_format/tilize_utils.cpp
+@@ -565,6 +565,8 @@ template std::vector<float> convert_layout<float>(ttsl::Span<const float>, const
+ template std::vector<int> convert_layout<int>(ttsl::Span<const int>, const PhysicalSize&, TensorLayoutType, TensorLayoutType, std::optional<PhysicalSize>, std::optional<PhysicalSize>, const bool, const bool);
+ template std::vector<int8_t> convert_layout<int8_t>(ttsl::Span<const int8_t>, const PhysicalSize&, TensorLayoutType, TensorLayoutType, std::optional<PhysicalSize>, std::optional<PhysicalSize>, const bool, const bool);
+ template std::vector<tt::tt_metal::float16> convert_layout<tt::tt_metal::float16>(ttsl::Span<const tt::tt_metal::float16>, const PhysicalSize&, TensorLayoutType, TensorLayoutType, std::optional<PhysicalSize>, std::optional<PhysicalSize>, const bool, const bool);
++template std::vector<int64_t> convert_layout<int64_t>(ttsl::Span<const int64_t>, const PhysicalSize&, TensorLayoutType, TensorLayoutType, std::optional<PhysicalSize>, std::optional<PhysicalSize>, const bool, const bool);
++template std::vector<uint64_t> convert_layout<uint64_t>(ttsl::Span<const uint64_t>, const PhysicalSize&, TensorLayoutType, TensorLayoutType, std::optional<PhysicalSize>, std::optional<PhysicalSize>, const bool, const bool);
+ template std::vector<uint8_t> convert_layout<uint8_t>(ttsl::Span<const uint8_t>, const PhysicalSize&, TensorLayoutType, TensorLayoutType, std::optional<PhysicalSize>, std::optional<PhysicalSize>, const bool, const bool);
+ template std::vector<float8_e5m2> convert_layout<float8_e5m2>(ttsl::Span<const float8_e5m2>, const PhysicalSize&, TensorLayoutType, TensorLayoutType, std::optional<PhysicalSize>, std::optional<PhysicalSize>, const bool, const bool);
+ template std::vector<float8_e4m3> convert_layout<float8_e4m3>(ttsl::Span<const float8_e4m3>, const PhysicalSize&, TensorLayoutType, TensorLayoutType, std::optional<PhysicalSize>, std::optional<PhysicalSize>, const bool, const bool);
+diff --git tt_metal/impl/tensor/distributed_tensor_apis.cpp tt_metal/impl/tensor/distributed_tensor_apis.cpp
+--- tt_metal/impl/tensor/distributed_tensor_apis.cpp
++++ tt_metal/impl/tensor/distributed_tensor_apis.cpp
+@@ -411,6 +411,10 @@ void validate_datatype(DataType dtype) {
+             dtype);
+     } else if constexpr (std::is_same_v<BaseType, int32_t>) {
+         TT_FATAL(dtype == DataType::INT32, "Incorrect data type {}", dtype);
++    } else if constexpr (std::is_same_v<BaseType, int64_t>) {
++        TT_FATAL(dtype == DataType::INT64, "Incorrect data type {}", dtype);
++    } else if constexpr (std::is_same_v<BaseType, uint64_t>) {
++        TT_FATAL(dtype == DataType::UINT64, "Incorrect data type {}", dtype);
+     } else if constexpr (std::is_same_v<BaseType, int8_t>) {
+         TT_FATAL(dtype == DataType::INT8, "Incorrect data type {}", dtype);
+     } else if constexpr (std::is_same_v<BaseType, float>) {
+@@ -466,6 +470,8 @@ INSTANTIATE_HOST_BUFFER_FUNCTIONS(uint32_t)
+ INSTANTIATE_HOST_BUFFER_FUNCTIONS(int32_t)
+ INSTANTIATE_HOST_BUFFER_FUNCTIONS(float)
+ INSTANTIATE_HOST_BUFFER_FUNCTIONS(float16)
++INSTANTIATE_HOST_BUFFER_FUNCTIONS(int64_t)
++INSTANTIATE_HOST_BUFFER_FUNCTIONS(uint64_t)
+ INSTANTIATE_HOST_BUFFER_FUNCTIONS(bfloat16)
+ INSTANTIATE_HOST_BUFFER_FUNCTIONS(uint16_t)
+ INSTANTIATE_HOST_BUFFER_FUNCTIONS(uint8_t)
+diff --git tt_metal/impl/tensor/host_tensor.cpp tt_metal/impl/tensor/host_tensor.cpp
+--- tt_metal/impl/tensor/host_tensor.cpp
++++ tt_metal/impl/tensor/host_tensor.cpp
+@@ -91,6 +91,8 @@ std::size_t HostTensor::element_size() const {
+     switch (dtype()) {
+         case DataType::BFLOAT16: return sizeof(bfloat16);
+         case DataType::FLOAT16: return sizeof(float16);
++        case DataType::INT64: return sizeof(int64_t);
++        case DataType::UINT64: return sizeof(uint64_t);
+         case DataType::FLOAT32: return sizeof(float);
+         case DataType::INT32: return sizeof(int32_t);
+         case DataType::UINT32: return sizeof(uint32_t);
+diff --git tt_metal/impl/tensor/host_tensor_factory.cpp tt_metal/impl/tensor/host_tensor_factory.cpp
+--- tt_metal/impl/tensor/host_tensor_factory.cpp
++++ tt_metal/impl/tensor/host_tensor_factory.cpp
+@@ -295,6 +295,8 @@ std::vector<T> HostTensor::to_vector() const {
+ template HostTensor host_tensor_from_span_with_pad_value<bfloat16>(ttsl::Span<const bfloat16>, TensorSpec, bfloat16);
+ template HostTensor host_tensor_from_span_with_pad_value<float>(ttsl::Span<const float>, TensorSpec, float);
+ template HostTensor host_tensor_from_span_with_pad_value<float16>(ttsl::Span<const float16>, TensorSpec, float16);
++template HostTensor host_tensor_from_span_with_pad_value<int64_t>(ttsl::Span<const int64_t>, TensorSpec, int64_t);
++template HostTensor host_tensor_from_span_with_pad_value<uint64_t>(ttsl::Span<const uint64_t>, TensorSpec, uint64_t);
+ template HostTensor host_tensor_from_span_with_pad_value<int32_t>(ttsl::Span<const int32_t>, TensorSpec, int32_t);
+ template HostTensor host_tensor_from_span_with_pad_value<uint32_t>(ttsl::Span<const uint32_t>, TensorSpec, uint32_t);
+ template HostTensor host_tensor_from_span_with_pad_value<uint16_t>(ttsl::Span<const uint16_t>, TensorSpec, uint16_t);
+@@ -306,6 +308,8 @@ template HostTensor host_tensor_from_span_with_pad_value<float8_e5m2>(ttsl::Span
+ template HostTensor HostTensor::from_span<bfloat16>(ttsl::Span<const bfloat16>, TensorSpec);
+ template HostTensor HostTensor::from_span<float>(ttsl::Span<const float>, TensorSpec);
+ template HostTensor HostTensor::from_span<float16>(ttsl::Span<const float16>, TensorSpec);
++template HostTensor HostTensor::from_span<int64_t>(ttsl::Span<const int64_t>, TensorSpec);
++template HostTensor HostTensor::from_span<uint64_t>(ttsl::Span<const uint64_t>, TensorSpec);
+ template HostTensor HostTensor::from_span<int32_t>(ttsl::Span<const int32_t>, TensorSpec);
+ template HostTensor HostTensor::from_span<uint32_t>(ttsl::Span<const uint32_t>, TensorSpec);
+ template HostTensor HostTensor::from_span<uint16_t>(ttsl::Span<const uint16_t>, TensorSpec);
+@@ -317,6 +321,8 @@ template HostTensor HostTensor::from_span<float8_e5m2>(ttsl::Span<const float8_e
+ template HostTensor HostTensor::from_borrowed_data<bfloat16>(ttsl::Span<bfloat16>, const Shape&, MemoryPin);
+ template HostTensor HostTensor::from_borrowed_data<float>(ttsl::Span<float>, const Shape&, MemoryPin);
+ template HostTensor HostTensor::from_borrowed_data<float16>(ttsl::Span<float16>, const Shape&, MemoryPin);
++template HostTensor HostTensor::from_borrowed_data<int64_t>(ttsl::Span<int64_t>, const Shape&, MemoryPin);
++template HostTensor HostTensor::from_borrowed_data<uint64_t>(ttsl::Span<uint64_t>, const Shape&, MemoryPin);
+ template HostTensor HostTensor::from_borrowed_data<int32_t>(ttsl::Span<int32_t>, const Shape&, MemoryPin);
+ template HostTensor HostTensor::from_borrowed_data<uint32_t>(ttsl::Span<uint32_t>, const Shape&, MemoryPin);
+ template HostTensor HostTensor::from_borrowed_data<uint16_t>(ttsl::Span<uint16_t>, const Shape&, MemoryPin);
+@@ -329,6 +335,8 @@ template HostTensor host_tensor_from_vector_with_pad_value<bfloat16>(
+     const std::vector<bfloat16>&, TensorSpec, bfloat16);
+ template HostTensor host_tensor_from_vector_with_pad_value<float>(const std::vector<float>&, TensorSpec, float);
+ template HostTensor host_tensor_from_vector_with_pad_value<float16>(const std::vector<float16>&, TensorSpec, float16);
++template HostTensor host_tensor_from_vector_with_pad_value<int64_t>(const std::vector<int64_t>&, TensorSpec, int64_t);
++template HostTensor host_tensor_from_vector_with_pad_value<uint64_t>(const std::vector<uint64_t>&, TensorSpec, uint64_t);
+ template HostTensor host_tensor_from_vector_with_pad_value<int32_t>(const std::vector<int32_t>&, TensorSpec, int32_t);
+ template HostTensor host_tensor_from_vector_with_pad_value<uint32_t>(
+     const std::vector<uint32_t>&, TensorSpec, uint32_t);
+@@ -342,6 +350,8 @@ template HostTensor host_tensor_from_vector_with_pad_value<float8_e5m2>(const st
+ template HostTensor host_tensor_from_vector_with_pad_value<bfloat16>(std::vector<bfloat16>&&, TensorSpec, bfloat16);
+ template HostTensor host_tensor_from_vector_with_pad_value<float>(std::vector<float>&&, TensorSpec, float);
+ template HostTensor host_tensor_from_vector_with_pad_value<float16>(std::vector<float16>&&, TensorSpec, float16);
++template HostTensor host_tensor_from_vector_with_pad_value<int64_t>(std::vector<int64_t>&&, TensorSpec, int64_t);
++template HostTensor host_tensor_from_vector_with_pad_value<uint64_t>(std::vector<uint64_t>&&, TensorSpec, uint64_t);
+ template HostTensor host_tensor_from_vector_with_pad_value<int32_t>(std::vector<int32_t>&&, TensorSpec, int32_t);
+ template HostTensor host_tensor_from_vector_with_pad_value<uint32_t>(std::vector<uint32_t>&&, TensorSpec, uint32_t);
+ template HostTensor host_tensor_from_vector_with_pad_value<uint16_t>(std::vector<uint16_t>&&, TensorSpec, uint16_t);
+@@ -353,6 +363,8 @@ template HostTensor host_tensor_from_vector_with_pad_value<float8_e5m2>(std::vec
+ template HostTensor HostTensor::from_vector<bfloat16>(const std::vector<bfloat16>&, TensorSpec);
+ template HostTensor HostTensor::from_vector<float>(const std::vector<float>&, TensorSpec);
+ template HostTensor HostTensor::from_vector<float16>(const std::vector<float16>&, TensorSpec);
++template HostTensor HostTensor::from_vector<int64_t>(const std::vector<int64_t>&, TensorSpec);
++template HostTensor HostTensor::from_vector<uint64_t>(const std::vector<uint64_t>&, TensorSpec);
+ template HostTensor HostTensor::from_vector<int32_t>(const std::vector<int32_t>&, TensorSpec);
+ template HostTensor HostTensor::from_vector<uint32_t>(const std::vector<uint32_t>&, TensorSpec);
+ template HostTensor HostTensor::from_vector<uint16_t>(const std::vector<uint16_t>&, TensorSpec);
+@@ -364,6 +376,8 @@ template HostTensor HostTensor::from_vector<float8_e5m2>(const std::vector<float
+ template HostTensor HostTensor::from_vector<bfloat16>(std::vector<bfloat16>&&, TensorSpec);
+ template HostTensor HostTensor::from_vector<float>(std::vector<float>&&, TensorSpec);
+ template HostTensor HostTensor::from_vector<float16>(std::vector<float16>&&, TensorSpec);
++template HostTensor HostTensor::from_vector<int64_t>(std::vector<int64_t>&&, TensorSpec);
++template HostTensor HostTensor::from_vector<uint64_t>(std::vector<uint64_t>&&, TensorSpec);
+ template HostTensor HostTensor::from_vector<int32_t>(std::vector<int32_t>&&, TensorSpec);
+ template HostTensor HostTensor::from_vector<uint32_t>(std::vector<uint32_t>&&, TensorSpec);
+ template HostTensor HostTensor::from_vector<uint16_t>(std::vector<uint16_t>&&, TensorSpec);
+@@ -374,6 +388,8 @@ template HostTensor HostTensor::from_vector<float8_e5m2>(std::vector<float8_e5m2
+ 
+ template std::vector<float> HostTensor::to_vector() const;
+ template std::vector<float16> HostTensor::to_vector() const;
++template std::vector<int64_t> HostTensor::to_vector() const;
++template std::vector<uint64_t> HostTensor::to_vector() const;
+ template std::vector<bfloat16> HostTensor::to_vector() const;
+ template std::vector<int32_t> HostTensor::to_vector() const;
+ template std::vector<uint32_t> HostTensor::to_vector() const;
+diff --git tt_metal/impl/tensor/host_to_tensor_spec_apis.cpp tt_metal/impl/tensor/host_to_tensor_spec_apis.cpp
+--- tt_metal/impl/tensor/host_to_tensor_spec_apis.cpp
++++ tt_metal/impl/tensor/host_to_tensor_spec_apis.cpp
+@@ -74,6 +74,8 @@ void validate_pad_for_integral_dest(PadT pad_value, DataType dest_dtype) {
+         case DataType::UINT16: validate_float_pad_against_integral<uint16_t>(pad_value); break;
+         case DataType::UINT32: validate_float_pad_against_integral<uint32_t>(pad_value); break;
+         case DataType::INT32: validate_float_pad_against_integral<int32_t>(pad_value); break;
++        case DataType::INT64: validate_float_pad_against_integral<int64_t>(pad_value); break;
++        case DataType::UINT64: validate_float_pad_against_integral<uint64_t>(pad_value); break;
+         default: break;
+     }
+ }
+@@ -183,6 +185,8 @@ HostTensor to_tensor_spec(const HostTensor& tensor, const TensorSpec& dest_spec)
+ template HostTensor host_tensor_to_tensor_spec_with_pad_value<float>(const HostTensor&, const TensorSpec&, float);
+ template HostTensor host_tensor_to_tensor_spec_with_pad_value<bfloat16>(const HostTensor&, const TensorSpec&, bfloat16);
+ template HostTensor host_tensor_to_tensor_spec_with_pad_value<float16>(const HostTensor&, const TensorSpec&, float16);
++template HostTensor host_tensor_to_tensor_spec_with_pad_value<int64_t>(const HostTensor&, const TensorSpec&, int64_t);
++template HostTensor host_tensor_to_tensor_spec_with_pad_value<uint64_t>(const HostTensor&, const TensorSpec&, uint64_t);
+ template HostTensor host_tensor_to_tensor_spec_with_pad_value<int32_t>(const HostTensor&, const TensorSpec&, int32_t);
+ template HostTensor host_tensor_to_tensor_spec_with_pad_value<uint32_t>(const HostTensor&, const TensorSpec&, uint32_t);
+ template HostTensor host_tensor_to_tensor_spec_with_pad_value<uint16_t>(const HostTensor&, const TensorSpec&, uint16_t);
+@@ -194,6 +198,8 @@ template HostTensor host_tensor_to_tensor_spec_with_pad_value<float8_e5m2>(const
+ template HostTensor to_tensor_spec<float>(const HostTensor&, const TensorSpec&);
+ template HostTensor to_tensor_spec<bfloat16>(const HostTensor&, const TensorSpec&);
+ template HostTensor to_tensor_spec<float16>(const HostTensor&, const TensorSpec&);
++template HostTensor to_tensor_spec<int64_t>(const HostTensor&, const TensorSpec&);
++template HostTensor to_tensor_spec<uint64_t>(const HostTensor&, const TensorSpec&);
+ template HostTensor to_tensor_spec<int32_t>(const HostTensor&, const TensorSpec&);
+ template HostTensor to_tensor_spec<uint32_t>(const HostTensor&, const TensorSpec&);
+ template HostTensor to_tensor_spec<uint16_t>(const HostTensor&, const TensorSpec&);
+diff --git tt_metal/impl/tensor/mesh_tensor.cpp tt_metal/impl/tensor/mesh_tensor.cpp
+--- tt_metal/impl/tensor/mesh_tensor.cpp
++++ tt_metal/impl/tensor/mesh_tensor.cpp
+@@ -68,6 +68,8 @@ std::size_t MeshTensor::element_size() const {
+     switch (dtype()) {
+         case DataType::BFLOAT16: return sizeof(bfloat16);
+         case DataType::FLOAT16: return sizeof(float16);
++        case DataType::INT64: return sizeof(int64_t);
++        case DataType::UINT64: return sizeof(uint64_t);
+         case DataType::FLOAT32: return sizeof(float);
+         case DataType::INT32: return sizeof(int32_t);
+         case DataType::UINT32: return sizeof(uint32_t);
+diff --git tt_metal/impl/tensor/spec/layout/page_config.cpp tt_metal/impl/tensor/spec/layout/page_config.cpp
+--- tt_metal/impl/tensor/spec/layout/page_config.cpp
++++ tt_metal/impl/tensor/spec/layout/page_config.cpp
+@@ -25,6 +25,8 @@ size_t rm_element_size_bytes(DataType dtype) {
+         case DataType::FLOAT32: return sizeof(float);
+         case DataType::INT32: return sizeof(int32_t);
+         case DataType::UINT32: return sizeof(uint32_t);
++        case DataType::INT64: return sizeof(int64_t);
++        case DataType::UINT64: return sizeof(uint64_t);
+         case DataType::UINT16: return sizeof(uint16_t);
+         case DataType::FP8_E4M3: return sizeof(float8_e4m3);
+         case DataType::FP8_E5M2: return sizeof(float8_e5m2);
+@@ -142,7 +144,8 @@ Shape2D get_page_shape_rm(
+ size_t get_page_size_bytes_tile(const TilePageConfig& config, const Shape2D& page_shape, DataType dtype) {
+     const auto tiles_count =
+         page_shape.height() / config.tile.get_height() * page_shape.width() / config.tile.get_width();
+-    return tiles_count * config.tile.get_tile_size(datatype_to_dataformat_converter(dtype));
++    const bool wide = dtype == DataType::INT64 || dtype == DataType::UINT64;
++    return tiles_count * config.tile.get_tile_size(datatype_to_dataformat_converter(dtype)) * (wide ? 2 : 1);
+ }
+ 
+ size_t get_page_size_bytes_rm(const RowMajorPageConfig&, const Shape2D& page_shape, DataType dtype) {
+diff --git tt_metal/impl/tensor/spec/tensor_spec.cpp tt_metal/impl/tensor/spec/tensor_spec.cpp
+--- tt_metal/impl/tensor/spec/tensor_spec.cpp
++++ tt_metal/impl/tensor/spec/tensor_spec.cpp
+@@ -134,7 +134,7 @@ void validate_dtype_and_layout(DataType dtype, Layout layout) {
+              dtype == DataType::UINT8 || dtype == DataType::INT8 || dtype == DataType::UINT16 ||
+              dtype == DataType::BFLOAT16 || dtype == DataType::FLOAT16 || dtype == DataType::BFLOAT8_B ||
+              dtype == DataType::BFLOAT4_B || dtype == DataType::FP8_E4M3 || dtype == DataType::FP8_E5M2 ||
+-             is_mx(dtype)),
++             dtype == DataType::INT64 || dtype == DataType::UINT64 || is_mx(dtype)),
+             "Unsupported device dtype!");
+     };
+     auto supported_layout = [&dtype, &layout]() {
+@@ -151,7 +151,9 @@ void validate_dtype_and_layout(DataType dtype, Layout layout) {
+             // the unpacker reads as Fp8_e4m3, e.g. as matmul operands. Arch
+             // validation is each producer op's responsibility.
+             case DataType::FP8_E4M3:
+-            case DataType::FP8_E5M2: break;
++            case DataType::FP8_E5M2:
++            case DataType::INT64:
++            case DataType::UINT64: break;
+             case DataType::BFLOAT8_B:
+             case DataType::BFLOAT4_B:
+                 TT_FATAL(layout == Layout::TILE, "Only TILE layout is supported for BFLOAT8_B dtype!");
+diff --git tt_metal/impl/tensor/tensor_apis.cpp tt_metal/impl/tensor/tensor_apis.cpp
+--- tt_metal/impl/tensor/tensor_apis.cpp
++++ tt_metal/impl/tensor/tensor_apis.cpp
+@@ -451,6 +451,10 @@ tt::tt_metal::DistributedHostBuffer transform_buffers(
+         }
+     } else if constexpr (std::is_same_v<DstType, bfloat4_tag> || std::is_same_v<DstType, bfloat8_tag>) {
+         auto transform_fn = [&](const tt::tt_metal::HostBuffer& buffer) {
++            if constexpr (std::is_same_v<SrcType, int64_t> || std::is_same_v<SrcType, uint64_t>) {
++                TT_THROW("to_dtype: 64-bit integers convert to block floats through FLOAT32");
++                return tt::tt_metal::HostBuffer(std::vector<uint32_t>{});
++            } else {
+             ttsl::Span<const SrcType> data = buffer.view_as<const SrcType>();
+             std::vector<SrcType> tilized_data;  // empty if `data` is already in tile layout.
+             if (input_tensor_spec.layout() == Layout::ROW_MAJOR) {
+@@ -471,6 +475,7 @@ tt::tt_metal::DistributedHostBuffer transform_buffers(
+                 }
+             }();
+             return tt::tt_metal::HostBuffer(std::move(float_packed_data));
++            }
+         };
+ 
+         return input_buffer.transform(transform_fn);
+@@ -509,7 +514,11 @@ tt::tt_metal::DistributedHostBuffer transform_buffers(
+             auto data = buffer.view_as<const SrcType>();
+             std::vector<DstType> output_vector(data.size());
+             std::transform(data.begin(), data.end(), output_vector.begin(), [](SrcType value) {
+-                if constexpr (std::is_same_v<SrcType, float16> || std::is_same_v<DstType, float16>) {
++                constexpr bool src64 = std::is_same_v<SrcType, int64_t> || std::is_same_v<SrcType, uint64_t>;
++                constexpr bool dst64 = std::is_same_v<DstType, int64_t> || std::is_same_v<DstType, uint64_t>;
++                if constexpr (
++                    std::is_same_v<SrcType, float16> || std::is_same_v<DstType, float16> ||
++                    (src64 && std::is_same_v<DstType, bfloat16>) || (dst64 && std::is_same_v<SrcType, bfloat16>)) {
+                     return static_cast<DstType>(static_cast<float>(value));
+                 } else {
+                     return static_cast<DstType>(value);
+@@ -582,6 +591,8 @@ HostTensor to_dtype(const HostTensor& input_tensor, DataType dtype) {
+                     return with_src_and_dst.operator()<SrcType, CMAKE_UNIQUE_NAMESPACE::bfloat8_tag>();
+                 case DataType::FLOAT32: return with_src_and_dst.operator()<SrcType, float>();
+                 case DataType::FLOAT16: return with_src_and_dst.operator()<SrcType, float16>();
++                case DataType::INT64: return with_src_and_dst.operator()<SrcType, int64_t>();
++                case DataType::UINT64: return with_src_and_dst.operator()<SrcType, uint64_t>();
+                 case DataType::BFLOAT16: return with_src_and_dst.operator()<SrcType, bfloat16>();
+                 case DataType::UINT8: return with_src_and_dst.operator()<SrcType, uint8_t>();
+                 case DataType::UINT16: return with_src_and_dst.operator()<SrcType, uint16_t>();
+@@ -617,6 +628,8 @@ HostTensor to_dtype(const HostTensor& input_tensor, DataType dtype) {
+             case DataType::MXINT2:
+             case DataType::FLOAT32: return with_src.operator()<float>();
+             case DataType::FLOAT16: return with_src.operator()<float16>();
++            case DataType::INT64: return with_src.operator()<int64_t>();
++            case DataType::UINT64: return with_src.operator()<uint64_t>();
+             case DataType::BFLOAT16: return with_src.operator()<bfloat16>();
+             case DataType::UINT8: return with_src.operator()<uint8_t>();
+             case DataType::UINT16: return with_src.operator()<uint16_t>();
+@@ -674,6 +687,8 @@ INSTANTIATE_HOST_BUFFER_FUNCTIONS(uint32_t)
+ INSTANTIATE_HOST_BUFFER_FUNCTIONS(int32_t)
+ INSTANTIATE_HOST_BUFFER_FUNCTIONS(float)
+ INSTANTIATE_HOST_BUFFER_FUNCTIONS(float16)
++INSTANTIATE_HOST_BUFFER_FUNCTIONS(int64_t)
++INSTANTIATE_HOST_BUFFER_FUNCTIONS(uint64_t)
+ INSTANTIATE_HOST_BUFFER_FUNCTIONS(bfloat16)
+ INSTANTIATE_HOST_BUFFER_FUNCTIONS(uint16_t)
+ INSTANTIATE_HOST_BUFFER_FUNCTIONS(uint8_t)
+diff --git tt_metal/impl/tensor/tensor_impl.cpp tt_metal/impl/tensor/tensor_impl.cpp
+--- tt_metal/impl/tensor/tensor_impl.cpp
++++ tt_metal/impl/tensor/tensor_impl.cpp
+@@ -67,6 +67,8 @@ HostBuffer allocate_host_buffer(const TensorSpec& tensor_spec) {
+     switch (tensor_spec.data_type()) {
+         case DataType::BFLOAT16: return HostBuffer(std::vector<bfloat16>(size_bytes / sizeof(bfloat16)));
+         case DataType::FLOAT16: return HostBuffer(std::vector<float16>(size_bytes / sizeof(float16)));
++        case DataType::INT64: return HostBuffer(std::vector<int64_t>(size_bytes / sizeof(int64_t)));
++        case DataType::UINT64: return HostBuffer(std::vector<uint64_t>(size_bytes / sizeof(uint64_t)));
+         case DataType::FLOAT32: return HostBuffer(std::vector<float>(size_bytes / sizeof(float)));
+         case DataType::INT8: return HostBuffer(std::vector<int8_t>(size_bytes / sizeof(int8_t)));
+         case DataType::INT32: return HostBuffer(std::vector<int32_t>(size_bytes / sizeof(int32_t)));
+@@ -104,6 +106,8 @@ HostBuffer allocate_uninitialized_host_buffer(const TensorSpec& tensor_spec) {
+     switch (tensor_spec.data_type()) {
+         case DataType::BFLOAT16: return uninitialized_host_buffer<bfloat16>(size_bytes);
+         case DataType::FLOAT16: return uninitialized_host_buffer<float16>(size_bytes);
++        case DataType::INT64: return uninitialized_host_buffer<int64_t>(size_bytes);
++        case DataType::UINT64: return uninitialized_host_buffer<uint64_t>(size_bytes);
+         case DataType::FLOAT32: return uninitialized_host_buffer<float>(size_bytes);
+         case DataType::INT8: return uninitialized_host_buffer<int8_t>(size_bytes);
+         case DataType::INT32: return uninitialized_host_buffer<int32_t>(size_bytes);
+@@ -326,6 +330,10 @@ template std::vector<float> encode_tensor_data<float>(
+     ttsl::Span<const float> logical_data, const TensorSpec& tensor_spec, float pad_value);
+ template std::vector<float16> encode_tensor_data<float16>(
+     ttsl::Span<const float16> logical_data, const TensorSpec& tensor_spec, float16 pad_value);
++template std::vector<int64_t> encode_tensor_data<int64_t>(
++    ttsl::Span<const int64_t> logical_data, const TensorSpec& tensor_spec, int64_t pad_value);
++template std::vector<uint64_t> encode_tensor_data<uint64_t>(
++    ttsl::Span<const uint64_t> logical_data, const TensorSpec& tensor_spec, uint64_t pad_value);
+ template std::vector<int32_t> encode_tensor_data<int32_t>(
+     ttsl::Span<const int32_t> logical_data, const TensorSpec& tensor_spec, int32_t pad_value);
+ template std::vector<int8_t> encode_tensor_data<int8_t>(
+@@ -348,6 +356,10 @@ template std::vector<float> to_tile_major_layout<float>(
+     const Shape2D& shape, const Tile& tile, ttsl::Span<const float> data_to_convert);
+ template std::vector<float16> to_tile_major_layout<float16>(
+     const Shape2D& shape, const Tile& tile, ttsl::Span<const float16> data_to_convert);
++template std::vector<int64_t> to_tile_major_layout<int64_t>(
++    const Shape2D& shape, const Tile& tile, ttsl::Span<const int64_t> data_to_convert);
++template std::vector<uint64_t> to_tile_major_layout<uint64_t>(
++    const Shape2D& shape, const Tile& tile, ttsl::Span<const uint64_t> data_to_convert);
+ template std::vector<int32_t> to_tile_major_layout<int32_t>(
+     const Shape2D& shape, const Tile& tile, ttsl::Span<const int32_t> data_to_convert);
+ template std::vector<int8_t> to_tile_major_layout<int8_t>(
+@@ -421,6 +433,10 @@ template std::vector<float> decode_tensor_data<float>(
+     ttsl::Span<const float> physical_data, const TensorSpec& tensor_spec);
+ template std::vector<float16> decode_tensor_data<float16>(
+     ttsl::Span<const float16> physical_data, const TensorSpec& tensor_spec);
++template std::vector<int64_t> decode_tensor_data<int64_t>(
++    ttsl::Span<const int64_t> physical_data, const TensorSpec& tensor_spec);
++template std::vector<uint64_t> decode_tensor_data<uint64_t>(
++    ttsl::Span<const uint64_t> physical_data, const TensorSpec& tensor_spec);
+ template std::vector<int32_t> decode_tensor_data<int32_t>(
+     ttsl::Span<const int32_t> physical_data, const TensorSpec& tensor_spec);
+ template std::vector<int8_t> decode_tensor_data<int8_t>(
+diff --git tt_metal/impl/tensor/tensor_impl.hpp tt_metal/impl/tensor/tensor_impl.hpp
+--- tt_metal/impl/tensor/tensor_impl.hpp
++++ tt_metal/impl/tensor/tensor_impl.hpp
+@@ -125,6 +125,10 @@ auto dispatch(DataType dtype, Func&& func, Args&&... args) {
+             return (std::forward<Func>(func)).template operator()<float>(std::forward<Args>(args)...);
+         case DataType::FLOAT16:
+             return (std::forward<Func>(func)).template operator()<float16>(std::forward<Args>(args)...);
++        case DataType::INT64:
++            return (std::forward<Func>(func)).template operator()<int64_t>(std::forward<Args>(args)...);
++        case DataType::UINT64:
++            return (std::forward<Func>(func)).template operator()<uint64_t>(std::forward<Args>(args)...);
+         case DataType::INT32:
+             return (std::forward<Func>(func)).template operator()<int32_t>(std::forward<Args>(args)...);
+         case DataType::INT8: return (std::forward<Func>(func)).template operator()<int8_t>(std::forward<Args>(args)...);
+diff --git tt_metal/impl/tensor/tensor_types.cpp tt_metal/impl/tensor/tensor_types.cpp
+--- tt_metal/impl/tensor/tensor_types.cpp
++++ tt_metal/impl/tensor/tensor_types.cpp
+@@ -19,6 +19,8 @@ std::ostream& operator<<(std::ostream& os, const tt::tt_metal::DataType& data_ty
+         case DataType::INT32: return os << "DataType::INT32";
+         case DataType::FP8_E4M3: return os << "DataType::FP8_E4M3";
+         case DataType::FP8_E5M2: return os << "DataType::FP8_E5M2";
++        case DataType::INT64: return os << "DataType::INT64";
++        case DataType::UINT64: return os << "DataType::UINT64";
+         case DataType::INT8: return os << "DataType::INT8";
+         case DataType::MXFP8_E4M3: return os << "DataType::MXFP8_E4M3";
+         case DataType::MXFP8_E5M2: return os << "DataType::MXFP8_E5M2";
+@@ -134,6 +136,9 @@ tt::DataFormat datatype_to_dataformat_converter(tt::tt_metal::DataType datatype)
+         case tt::tt_metal::DataType::MXINT2: return tt::DataFormat::MxInt2;
+         case tt::tt_metal::DataType::FP8_E5M2: return tt::DataFormat::Lf8;
+         case tt::tt_metal::DataType::FLOAT16: return tt::DataFormat::Float16;
++        // No hardware format: buffers of 64-bit integers move as 32-bit words, two per element.
++        case tt::tt_metal::DataType::INT64:
++        case tt::tt_metal::DataType::UINT64: return tt::DataFormat::UInt32;
+         default: TT_THROW("Unsupported DataType"); return tt::DataFormat::Float16_b;  // for clang-tidy
+     }
+ }
+@@ -190,6 +195,8 @@ auto fmt::formatter<tt::tt_metal::DataType>::format(tt::tt_metal::DataType dt, f
+         case tt::tt_metal::DataType::INT32: name = "DataType::INT32"; break;
+         case tt::tt_metal::DataType::FP8_E4M3: name = "DataType::FP8_E4M3"; break;
+         case tt::tt_metal::DataType::FP8_E5M2: name = "DataType::FP8_E5M2"; break;
++        case tt::tt_metal::DataType::INT64: name = "DataType::INT64"; break;
++        case tt::tt_metal::DataType::UINT64: name = "DataType::UINT64"; break;
+         case tt::tt_metal::DataType::INT8: name = "DataType::INT8"; break;
+         case tt::tt_metal::DataType::MXFP8_E4M3: name = "DataType::MXFP8_E4M3"; break;
+         case tt::tt_metal::DataType::MXFP8_E5M2: name = "DataType::MXFP8_E5M2"; break;
+diff --git ttnn/core/tensor/host_buffer/functions.cpp ttnn/core/tensor/host_buffer/functions.cpp
+--- ttnn/core/tensor/host_buffer/functions.cpp
++++ ttnn/core/tensor/host_buffer/functions.cpp
+@@ -40,6 +40,8 @@ INSTANTIATE_HOST_BUFFER_FUNCTIONS(int32_t)
+ INSTANTIATE_HOST_BUFFER_FUNCTIONS(float)
+ INSTANTIATE_HOST_BUFFER_FUNCTIONS(bfloat16)
+ INSTANTIATE_HOST_BUFFER_FUNCTIONS(float16)
++INSTANTIATE_HOST_BUFFER_FUNCTIONS(int64_t)
++INSTANTIATE_HOST_BUFFER_FUNCTIONS(uint64_t)
+ INSTANTIATE_HOST_BUFFER_FUNCTIONS(uint16_t)
+ INSTANTIATE_HOST_BUFFER_FUNCTIONS(uint8_t)
+ INSTANTIATE_HOST_BUFFER_FUNCTIONS(int8_t)
+diff --git ttnn/core/tensor/tensor.cpp ttnn/core/tensor/tensor.cpp
+--- ttnn/core/tensor/tensor.cpp
++++ ttnn/core/tensor/tensor.cpp
+@@ -233,6 +233,18 @@ template Tensor Tensor::from_span<float16>(
+     tt::tt_metal::distributed::MeshDevice* device,
+     std::optional<QueueId> cq_id,
+     float16 pad_value);
++template Tensor Tensor::from_span<int64_t>(
++    ttsl::Span<const int64_t> buffer,
++    const TensorSpec& spec,
++    tt::tt_metal::distributed::MeshDevice* device,
++    std::optional<QueueId> cq_id,
++    int64_t pad_value);
++template Tensor Tensor::from_span<uint64_t>(
++    ttsl::Span<const uint64_t> buffer,
++    const TensorSpec& spec,
++    tt::tt_metal::distributed::MeshDevice* device,
++    std::optional<QueueId> cq_id,
++    uint64_t pad_value);
+ template Tensor Tensor::from_span<int32_t>(
+     ttsl::Span<const int32_t> buffer,
+     const TensorSpec& spec,
+@@ -290,6 +302,16 @@ template Tensor Tensor::from_borrowed_data<float16>(
+     const tt::tt_metal::Shape& shape,
+     tt::tt_metal::MemoryPin buffer_pin,
+     const std::optional<Tile>& tile);
++template Tensor Tensor::from_borrowed_data<int64_t>(
++    ttsl::Span<int64_t> buffer,
++    const tt::tt_metal::Shape& shape,
++    tt::tt_metal::MemoryPin buffer_pin,
++    const std::optional<Tile>& tile);
++template Tensor Tensor::from_borrowed_data<uint64_t>(
++    ttsl::Span<uint64_t> buffer,
++    const tt::tt_metal::Shape& shape,
++    tt::tt_metal::MemoryPin buffer_pin,
++    const std::optional<Tile>& tile);
+ template Tensor Tensor::from_borrowed_data<int32_t>(
+     ttsl::Span<int32_t> buffer,
+     const tt::tt_metal::Shape& shape,
+@@ -343,6 +365,18 @@ template Tensor Tensor::from_vector<float16>(
+     tt::tt_metal::distributed::MeshDevice* device,
+     std::optional<QueueId> cq_id,
+     float16 pad_value);
++template Tensor Tensor::from_vector<int64_t>(
++    std::vector<int64_t>&& buffer,
++    const TensorSpec& spec,
++    tt::tt_metal::distributed::MeshDevice* device,
++    std::optional<QueueId> cq_id,
++    int64_t pad_value);
++template Tensor Tensor::from_vector<uint64_t>(
++    std::vector<uint64_t>&& buffer,
++    const TensorSpec& spec,
++    tt::tt_metal::distributed::MeshDevice* device,
++    std::optional<QueueId> cq_id,
++    uint64_t pad_value);
+ template Tensor Tensor::from_vector<int32_t>(
+     std::vector<int32_t>&& buffer,
+     const TensorSpec& spec,
+@@ -388,6 +422,8 @@ template Tensor Tensor::from_vector<float8_e5m2>(
+ 
+ template std::vector<float> Tensor::to_vector<float>(std::optional<QueueId> cq_id) const;
+ template std::vector<float16> Tensor::to_vector<float16>(std::optional<QueueId> cq_id) const;
++template std::vector<int64_t> Tensor::to_vector<int64_t>(std::optional<QueueId> cq_id) const;
++template std::vector<uint64_t> Tensor::to_vector<uint64_t>(std::optional<QueueId> cq_id) const;
+ template std::vector<bfloat16> Tensor::to_vector<bfloat16>(std::optional<QueueId> cq_id) const;
+ template std::vector<int32_t> Tensor::to_vector<int32_t>(std::optional<QueueId> cq_id) const;
+ template std::vector<uint8_t> Tensor::to_vector<uint8_t>(std::optional<QueueId> cq_id) const;
+@@ -451,6 +487,8 @@ uint32_t Tensor::element_size() const {
+         case DataType::BFLOAT16: return sizeof(bfloat16);
+         case DataType::FLOAT32: return sizeof(float);
+         case DataType::FLOAT16: return sizeof(float16);
++        case DataType::INT64: return sizeof(int64_t);
++        case DataType::UINT64: return sizeof(uint64_t);
+         case DataType::INT32: return sizeof(int32_t);
+         case DataType::UINT32: return sizeof(uint32_t);
+         case DataType::UINT16: return sizeof(uint16_t);
+diff --git ttnn/cpp/ttnn/operations/data_movement/copy/device/copy_device_operation.cpp ttnn/cpp/ttnn/operations/data_movement/copy/device/copy_device_operation.cpp
+--- ttnn/cpp/ttnn/operations/data_movement/copy/device/copy_device_operation.cpp
++++ ttnn/cpp/ttnn/operations/data_movement/copy/device/copy_device_operation.cpp
+@@ -79,8 +79,12 @@ void CopyDeviceOperation::validate_on_program_cache_miss(
+     using namespace tt::constants;
+ 
+     const Tensor& input_tensor_a = tensor_args.input;
++    // libtt: 64-bit integers copy as they are, row-major (their bytes move page by page).
++    const bool wide_move = (input_tensor_a.dtype() == DataType::INT64 || input_tensor_a.dtype() == DataType::UINT64) &&
++                           operation_attributes.output_dtype == input_tensor_a.dtype() &&
++                           input_tensor_a.layout() == Layout::ROW_MAJOR;
+     TT_FATAL(
+-        input_tensor_a.dtype() == DataType::BFLOAT16 or input_tensor_a.dtype() == DataType::BFLOAT8_B or
++        wide_move || input_tensor_a.dtype() == DataType::BFLOAT16 or input_tensor_a.dtype() == DataType::BFLOAT8_B or
+             input_tensor_a.dtype() == DataType::FLOAT32 or input_tensor_a.dtype() == DataType::BFLOAT4_B or
+             input_tensor_a.dtype() == DataType::UINT32 or input_tensor_a.dtype() == DataType::INT32 or
+             input_tensor_a.dtype() == DataType::UINT16 or input_tensor_a.dtype() == DataType::UINT8 or
+@@ -88,7 +92,7 @@ void CopyDeviceOperation::validate_on_program_cache_miss(
+         "ttnn.copy only supports float, bfloat, fp8_e4m3, fp8_e5m2, int32, uint32, uint16 and uint8 inputs but got {}",
+         input_tensor_a.dtype());
+     TT_FATAL(
+-        operation_attributes.output_dtype == DataType::BFLOAT16 or
++        wide_move || operation_attributes.output_dtype == DataType::BFLOAT16 or
+             operation_attributes.output_dtype == DataType::BFLOAT8_B or
+             operation_attributes.output_dtype == DataType::FLOAT32 or
+             operation_attributes.output_dtype == DataType::BFLOAT4_B or
+@@ -102,7 +106,7 @@ void CopyDeviceOperation::validate_on_program_cache_miss(
+         "got {}",
+         operation_attributes.output_dtype);
+     TT_FATAL(
+-        ttnn::operations::data_movement::is_datacopy_safe_dtype_conversion(
++        wide_move || ttnn::operations::data_movement::is_datacopy_safe_dtype_conversion(
+             input_tensor_a.dtype(), operation_attributes.output_dtype),
+         "ttnn.copy: datacopy cannot convert {} -> {} (reinterprets bits); use ttnn.typecast.",
+         input_tensor_a.dtype(),

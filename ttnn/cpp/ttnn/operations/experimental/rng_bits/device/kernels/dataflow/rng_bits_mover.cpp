@@ -31,19 +31,18 @@ void kernel_main() {
     noc.async_read(state, state_dfb, state_page_bytes, {.page_id = 0}, {.offset_bytes = 0});
     noc.async_read_barrier();
     if (write_state) {
-        // The new state goes out from the same entry before the compute kernel
-        // sees it, with w1 restored after the write.
+        // The state is one row (w0, h0, w1, h1); the next page holds its updated value.
         volatile uint32_t* words = reinterpret_cast<volatile uint32_t*>(state_dfb.get_write_ptr());
-        // The second low/high pair is in row 1 of the 16-wide tile face.
-        const uint32_t w1 = words[16];
-        const uint32_t high = words[17];
-        words[16] = w1 + 1;
-        words[17] = high + (w1 == 0xFFFFFFFFu);
-        const uint32_t entry_offset = state_dfb.get_write_ptr() - state_dfb.get_read_ptr();
+        volatile uint32_t* out = reinterpret_cast<volatile uint32_t*>(state_dfb.get_write_ptr() + state_page_bytes);
+        const uint32_t w1 = words[2];
+        const uint32_t h1 = words[3];
+        out[0] = words[0];
+        out[1] = words[1];
+        out[2] = w1 + 1;
+        out[3] = h1 + (w1 == 0xFFFFFFFFu);
+        const uint32_t entry_offset = state_dfb.get_write_ptr() - state_dfb.get_read_ptr() + state_page_bytes;
         noc.async_write(state_dfb, new_state, state_page_bytes, {.offset_bytes = entry_offset}, {.page_id = 0});
         noc.async_write_barrier();
-        words[16] = w1;
-        words[17] = high;
     }
     state_dfb.push_back(1);
 
