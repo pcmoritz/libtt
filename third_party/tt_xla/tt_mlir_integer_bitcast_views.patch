@@ -1,0 +1,80 @@
+diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
+--- a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
++++ b/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
+@@ -11940,6 +11940,65 @@
+ } // namespace
+
+ namespace {
++// StableHLO splits a word into a trailing dimension of smaller elements,
++// low bits first. TTIR's elementwise bitcast only handles equal widths.
++struct IntegerBitcastPattern
++    : OpConversionPattern<mlir::stablehlo::BitcastConvertOp> {
++  using OpConversionPattern::OpConversionPattern;
++
++  LogicalResult
++  matchAndRewrite(mlir::stablehlo::BitcastConvertOp op, OpAdaptor adaptor,
++                  ConversionPatternRewriter &rewriter) const override {
++    Location loc = op.getLoc();
++    Value input = adaptor.getOperand();
++    auto in = cast<RankedTensorType>(input.getType());
++    auto out = cast<RankedTensorType>(
++        getTypeConverter()->convertType(op.getType()));
++    bool split = in.getRank() < out.getRank();
++    Type word = (split ? in : out).getElementType();
++    auto parts = split ? out : in;
++    Type part = parts.getElementType();
++    if (!word.isUnsignedInteger(32) ||
++        !(part.isUnsignedInteger(8) || part.isUnsignedInteger(16))) {
++      rewriter.replaceOpWithNewOp<ttir::BitcastConvertOp>(op, out, input);
++      return success();
++    }
++
++    // Broadcast [0, 8, 16, 24] or [0, 16] along the last dimension.
++    unsigned bits = part.getIntOrFloatBitWidth();
++    auto shiftsType = RankedTensorType::get({32 / bits}, word);
++    SmallVector<uint32_t> offsets;
++    for (unsigned shift = 0; shift < 32; shift += bits) {
++      offsets.push_back(shift);
++    }
++    Value shifts = rewriter.create<ttir::ConstantOp>(
++        loc, shiftsType,
++        DenseElementsAttr::get(shiftsType, ArrayRef<uint32_t>(offsets)));
++    auto lanes = parts.clone(word);
++    if (split) {
++      ttir::utils::unsqueezeValue(rewriter, loc, input, lanes,
++                                  /*frontUnsqueeze=*/false);
++      Value shifted = rewriter.create<ttir::LogicalRightShiftOp>(
++          loc, lanes, input, shifts);
++      // A later conversion to bool can fold away the narrowing cast.
++      // Isolate each byte before testing it for nonzero.
++      Value mask = rewriter.create<ttir::FullOp>(
++          loc, lanes, rewriter.getI32IntegerAttr((1 << bits) - 1));
++      Value masked =
++          rewriter.create<ttir::BitwiseAndOp>(loc, lanes, shifted, mask);
++      rewriter.replaceOpWithNewOp<ttir::TypecastOp>(op, out, masked, true);
++    } else {
++      Value widened = rewriter.create<ttir::TypecastOp>(loc, lanes, input, true);
++      Value shifted = rewriter.create<ttir::LogicalLeftShiftOp>(
++          loc, lanes, widened, shifts);
++      rewriter.replaceOpWithNewOp<ttir::ReduceBitwiseOrOp>(
++          op, out, shifted, /*keepDim=*/false,
++          rewriter.getI32ArrayAttr({static_cast<int32_t>(out.getRank())}));
++    }
++    return success();
++  }
++};
++
+ class StableHLOToTTIRConvertOpConversionPattern
+     : public OpConversionPattern<mlir::stablehlo::ConvertOp> {
+   using OpConversionPattern<
+@@ -12222,9 +12281,7 @@
+
+   patterns.add<StableHLOToTTIROpDefaultConversionPattern<
+       mlir::stablehlo::AbsOp, mlir::tt::ttir::AbsOp>>(typeConverter, ctx);
+-  patterns.add<StableHLOToTTIROpDefaultConversionPattern<
+-      mlir::stablehlo::BitcastConvertOp, mlir::tt::ttir::BitcastConvertOp>>(
+-      typeConverter, ctx);
++  patterns.add<IntegerBitcastPattern>(typeConverter, ctx);
+   patterns.add<StableHLOToTTIRCountLeadingZerosOpConversionPattern>(
+       typeConverter, ctx);
+   patterns.add<StableHLOToTTIROpDefaultConversionPattern<

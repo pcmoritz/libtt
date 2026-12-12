@@ -162,6 +162,9 @@ TORCH_TPU_SMOKE_TEST_ARGS = [
     "tests/optimizers/sgd_test.py",
     "tests/scan_test.py",
     "tests/untyped_storage_test.py",
+    "tests/view_test.py::ViewDtypeTest",
+    "tests/view_test.py::ResizeTest::test_resize_view_different_dtype_false_grow",
+    "tests/view_test.py::ResizeTest::test_resize_view_different_dtype_true_grow",
     # Large int64 values in arithmetic, random ranges, overflow checks and scatter.
     "tests/ops_test.py::TestOps::test_abs",
     "tests/ops_unit_test.py::OpsUnitTest::test_arange_large_int",

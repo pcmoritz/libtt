@@ -6,6 +6,18 @@ import numpy as np
 import pytest
 
 
+@pytest.mark.parametrize("part", [np.uint8, np.uint16])
+@pytest.mark.parametrize("shape", [(), (33, 5)])
+def test_uint32_bitcast_parts(part, shape):
+    patterns = np.array([0x89ABCDEF, 0, 0xFFFFFFFF, 0x80000001], np.uint32)
+    words = np.resize(patterns, shape)
+    parts = words.ravel().view(part).reshape(*shape, 4 // np.dtype(part).itemsize)
+    split = jax.jit(lambda x: jax.lax.bitcast_convert_type(x, part))
+    join = jax.jit(lambda x: jax.lax.bitcast_convert_type(x, np.uint32))
+    np.testing.assert_array_equal(split(words), parts)
+    np.testing.assert_array_equal(join(parts), words)
+
+
 @pytest.mark.parametrize("dtype", [np.float16, np.float32])
 @pytest.mark.parametrize("integer", [np.int32, np.uint32])
 def test_float_integer_roundtrip(dtype, integer):
