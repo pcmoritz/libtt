@@ -9,9 +9,21 @@ diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Co
  #include "mlir/IR/PatternMatch.h"
  #include "mlir/IR/Region.h"
  #include "mlir/IR/Value.h"
-@@ -194,5 +195,158 @@
+@@ -194,5 +195,176 @@
  }
 -
++
++// TTNN pads explicitly when either edge exceeds half the kernel. That
++// changes the index space and fills the extra cells with zero.
++static bool needsExplicitPoolPadding(ArrayRef<int64_t> window,
++                                     ArrayRef<int64_t> padding) {
++  for (auto [i, pad] : llvm::enumerate(padding)) {
++    if (pad > window[i / 2] / 2) {
++      return true;
++    }
++  }
++  return false;
++}
 +
 +// Reduce one dimension at a time, innermost first. A 3x3x3 window takes
 +// nine strided slices per input, independent of the number of windows.
@@ -87,7 +99,8 @@ diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Co
 +// uses reduce over gathered windows instead of reduce_window.
 +template <typename Op>
 +static LogicalResult lowerMaxPoolSlices(Op op, typename Op::Adaptor adaptor,
-+                                        ConversionPatternRewriter &rewriter) {
++                                        ConversionPatternRewriter &rewriter,
++                                        bool identityInit = false) {
 +  Block &body = op.getBody().front();
 +  auto outputs = body.getTerminator()->getOperands();
 +  if (outputs.empty() || outputs.size() > 2 ||
@@ -154,6 +167,11 @@ diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Co
 +    return failure();
 +  }
 +
++  if (identityInit) {
++    rewriter.replaceOp(op, values);
++    return success();
++  }
++
 +  // Even an unpadded window must combine with its initial values. The
 +  // lowest finite float wins over -inf.
 +  SmallVector<Value> initial;
@@ -169,7 +187,7 @@ diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Co
  // Helper function to find the TTIR constant defining op by traversing through
  // operations that preserve constant semantics (ReshapeOp, BroadcastOp, and
  // TypecastOp).
-@@ -321,6 +475,9 @@
+@@ -321,6 +493,9 @@
          }
          replaceUsedValues<ttir::MinOp>(srcOp, *input, rewriter);
          return matchAndRewriteInternalArgMin(srcOp, *input, rewriter);
@@ -179,7 +197,7 @@ diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Co
        }
        return matchAndRewriteSeparable(srcOp, adaptor, rewriter);
      }
-@@ -3639,6 +3796,11 @@
+@@ -3639,6 +3814,11 @@
      // Validate init values.
      std::optional<llvm::SmallVector<TypicalInitReductionValue>> initValues =
          extractInitValues(srcOp);
@@ -191,39 +209,36 @@ diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Co
      if (!initValues) {
        return rewriter.notifyMatchFailure(
            srcOp, "Failed to extract constant init values.");
-@@ -3755,5 +3917,19 @@
+@@ -3755,5 +3935,20 @@
          replaceWithCumulativeReduction(srcOp, adaptor, extremum->first,
                                         extremum->second, rewriter);
          return success();
 +      }
 +
-+      // Keep exact, unpadded native pooling. TTNN max pooling otherwise
-+      // rounds through bfloat16 or pads with zero for large padding.
++      // Native max pooling is exact for bfloat16 and small integers
++      // when TTNN can handle the padding directly.
 +      if (isa<mlir::stablehlo::MaxOp>(reductionOps[0])) {
 +        Type elem = firstInputType.getElementType();
 +        bool exact = elem.isBF16() ||
 +                     (elem.isInteger() && elem.getIntOrFloatBitWidth() <= 8);
-+        bool padded = llvm::any_of(padding.asArrayRef(),
-+                                   [](int64_t p) { return p != 0; });
-+        if ((!exact || padded || (*initValues)[0] != NEG_INF) &&
-+            succeeded(lowerMaxPoolSlices(srcOp, adaptor, rewriter))) {
++        bool identity = (*initValues)[0] == NEG_INF;
++        if ((!exact || !identity ||
++             needsExplicitPoolPadding(windowDimensions.asArrayRef(),
++                                      padding.asArrayRef())) &&
++            succeeded(lowerMaxPoolSlices(srcOp, adaptor, rewriter, identity))) {
 +          return success();
 +        }
        }
      }
-@@ -5571,6 +5747,26 @@
+@@ -5571,6 +5766,22 @@
          getPool2DLayout(operandType.getShape(), windowDims.asArrayRef(),
                          windowStrides.asArrayRef(), unitDilations,
                          padding.asArrayRef());
 +    // Native pooling returns indices into an explicitly padded tensor for
 +    // large pads, and cannot represent three active dimensions. Carry flat
 +    // input indices through the same slices as the maxima in these cases.
-+    bool largePad = false;
-+    for (size_t d = 0; d < windowDims.size(); ++d) {
-+      largePad |= padding[2 * d] > windowDims[d] / 2 ||
-+                  padding[2 * d + 1] > windowDims[d] / 2;
-+    }
-+    if ((!layout || largePad) &&
++    if ((!layout || needsExplicitPoolPadding(windowDims.asArrayRef(),
++                                             padding.asArrayRef())) &&
 +        direction == mlir::stablehlo::ComparisonDirection::GE &&
 +        isa<FloatType>(operandType.getElementType()) &&
 +        operandType.getRank() <= 5) {
@@ -238,7 +253,7 @@ diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Co
      if (!layout) {
        return rewriter.notifyMatchFailure(
            srcOp, "Expected a static rank 2-5 pooling layout with at most two "
-@@ -5713,4 +5909,68 @@
+@@ -5713,4 +5924,68 @@
  private:
 +  LogicalResult scatterPoolSlices(mlir::stablehlo::SelectAndScatterOp op,
 +                                  const PoolWindow &window, Value full,

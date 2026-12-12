@@ -43,9 +43,11 @@ def test_padded_max_pool(dtype, spatial):
     check_on_device(pool, x)
 
 
-@pytest.mark.parametrize("start", [np.float32(-np.inf), np.finfo(np.float32).min])
-def test_max_pool_infinite_inputs(start):
-    x = np.array([[[-np.inf, -np.inf, -3.1255, -4, -8]]], np.float32)
+@pytest.mark.parametrize("dtype", [np.float32, jnp.bfloat16])
+@pytest.mark.parametrize("finite", [False, True])
+def test_max_pool_infinite_inputs(dtype, finite):
+    x = np.array([[[-np.inf, -np.inf, -3.1255, -4, -8]]], dtype)
+    start = np.array(jnp.finfo(dtype).min if finite else -np.inf, dtype)
 
     def pool(x):
         return lax.reduce_window(
