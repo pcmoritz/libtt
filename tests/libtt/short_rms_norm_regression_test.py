@@ -1,4 +1,4 @@
-"""Check RMSNorm precision on both sides of the single-tile FP32 path."""
+"""Check FP32 RMSNorm on single-tile, multi-tile, streamed and sharded rows."""
 
 import jax
 import jax.numpy as jnp
@@ -25,6 +25,12 @@ def rms_norm(x, w):
         (np.float32, 32),
         (np.float32, 33),
         (np.float32, 64),
+        (np.float32, 129),
+        (np.float32, 512),
+        (np.float32, 1024),
+        (np.float32, 4096),
+        (np.float32, 5120),
+        (np.float32, 8193),
         (np.float16, 4),
         (np.float16, 64),
     ],
@@ -38,19 +44,18 @@ def test_rms_norm_precision(level, dtype, width, tmp_path):
     xf = x.astype(np.float32)
     expected = xf / np.sqrt(np.mean(xf * xf, axis=-1, keepdims=True) + 1e-5) * w
     assert out.dtype == dtype
-    # Wider FP32 rows still use the matrix unit and round through Src registers.
-    # Check their existing error bound separately from the single-tile SFPU path.
-    rtol = 5e-3 if dtype == np.float32 and width > 32 else 1e-5
-    np.testing.assert_allclose(np.asarray(out), expected.astype(dtype), rtol=rtol, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(out), expected.astype(dtype), rtol=1e-5, atol=1e-5)
     (ir,) = [p.read_text() for p in (tmp_path / "irs").glob("ttnn_[0-9]*.mlir")]
     assert '"ttnn.from_device"' not in ir
     if dtype == np.float32:
         assert '"ttnn.rms_norm"' in ir
+        assert "xbf16" not in ir  # A fused norm can still narrow the weight.
 
 
-def test_short_rms_norm_without_weight(tmp_path):
-    # Multiple tile rows per core, a partial tile, and an epsilon-dominated row.
-    x = np.random.default_rng(0).normal(size=(8193, 19)).astype(np.float32)
+@pytest.mark.parametrize("shape", [(8193, 19), (8193, 97), (64, 4096), (65, 8193)])
+def test_rms_norm_without_weight(shape, tmp_path):
+    # Exercise the partial tile mask, scale reuse and an epsilon-dominated row.
+    x = np.random.default_rng(0).normal(size=shape).astype(np.float32)
     x[0] = x[0] * 1e-4 - 0.25
     eps = 1.2345e-5
 
