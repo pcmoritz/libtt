@@ -1,3 +1,25 @@
+diff --git ttnn/cpp/ttnn/operations/experimental/quasar/transformer/sdpa_decode/device/kernels/compute/compute_common.hpp ttnn/cpp/ttnn/operations/experimental/quasar/transformer/sdpa_decode/device/kernels/compute/compute_common.hpp
+--- ttnn/cpp/ttnn/operations/experimental/quasar/transformer/sdpa_decode/device/kernels/compute/compute_common.hpp
++++ ttnn/cpp/ttnn/operations/experimental/quasar/transformer/sdpa_decode/device/kernels/compute/compute_common.hpp
+@@ -414,3 +414,5 @@
+     // Enable packer ReLU to zero any negative values produced by the exponential approximation.
+-    exp_tile_init<true /* approx */, scale_fp32, InputClamping::None>();
++    if constexpr (EXP_APPROX_MODE || vector_mode != VectorMode::RC) {
++        exp_tile_init<true /* approx */, scale_fp32, InputClamping::None>();
++    }
+ #endif
+@@ -461,3 +463,10 @@
+                 constexpr VectorMode vector_mode_exp = (vector_mode == VectorMode::RC) ? VectorMode::None : vector_mode;
+-                exp_tile<true /* approx */, false /* scale_en */, InputClamping::None, iterations>(j, vector_mode_exp);
++                if constexpr (EXP_APPROX_MODE || vector_mode != VectorMode::RC) {
++                    exp_tile<true /* approx */, false /* scale_en */, InputClamping::None, iterations>(j, vector_mode_exp);
++                } else {
++                    binop_with_scalar_tile_init();
++                    mul_unary_tile(j, scale_fp32);
++                    exp_tile_init<false, 0x3F800000, InputClamping::ClampToNegative>();
++                    exp_tile<false, false, InputClamping::ClampToNegative, iterations>(j, vector_mode_exp);
++                }
+             }
 diff --git ttnn/cpp/ttnn/operations/experimental/quasar/transformer/sdpa_decode/device/kernels/compute/sdpa_flash_decode.cpp ttnn/cpp/ttnn/operations/experimental/quasar/transformer/sdpa_decode/device/kernels/compute/sdpa_flash_decode.cpp
 --- ttnn/cpp/ttnn/operations/experimental/quasar/transformer/sdpa_decode/device/kernels/compute/sdpa_flash_decode.cpp
 +++ ttnn/cpp/ttnn/operations/experimental/quasar/transformer/sdpa_decode/device/kernels/compute/sdpa_flash_decode.cpp
