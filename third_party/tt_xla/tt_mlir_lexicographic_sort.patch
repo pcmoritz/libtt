@@ -1,0 +1,177 @@
+diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
+--- a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
++++ b/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
+@@ -369,8 +369,9 @@
+           srcOp, adaptor, rewriter);
+     }
+     if (isLogical && mlir::isa<mlir::stablehlo::OrOp>(innerOp)) {
+-      return matchAndRewriteInternal<mlir::tt::ttir::ReduceOrOp>(srcOp, adaptor,
+-                                                                 rewriter);
++      // Boolean max preserves 0/1. TTNN lowers reduce_or to a sum, which
++      // would sort true masks by the number of matching elements.
++      return matchAndRewriteInternal<ttir::MaxOp>(srcOp, adaptor, rewriter);
+     }
+     return failure();
+   }
+@@ -9198,18 +9199,13 @@
+ // [3] KeyValue Sort:
+ //     - Two inputs where the second input is not recognized as iota or
+ //       more than two inputs.
+-//     - Only the first input is directly sorted.
+-//     - The resulting indices are used to reorder all other inputs via
+-//       ttir::EmbeddingOp
+-//     - This emulates tuple sorting (e.g., SortOp(keys, values, ...)) by
+-//       aligning all value tensors with the sorted indices of the key.
++//     - Compose stable permutations for lexicographic integer keys.
++//     - Reorder the remaining inputs with the final permutation.
+ //
+ // Key implementation steps:
+ // - Determine SortType (ValueOnly, ValueIndex, or KeyValue) based on input
+ //   count and type.
+-// - Emit ttir::SortOp using only the first input tensor.
+-// - If needed, emit one or more ttir::EmbeddingOps to reorder the rest of the
+-//   inputs.
++// - Sort the keys and gather any payloads.
+ // - Replace the original stablehlo::SortOp with the results of the new
+ //   operations.
+ // - For KeyValue Sort, sortDim is permuted to the last position so flat index
+@@ -9227,11 +9223,15 @@
+     Location loc = srcOp.getLoc();
+     // Get sorting metadata.
+     int64_t sortDim = srcOp.getDimension();
+-    bool isStable = srcOp.getIsStable();
+-    mlir::FailureOr<bool> isDescending = getSortDirection(srcOp);
+-    if (mlir::failed(isDescending)) {
+-      return rewriter.notifyMatchFailure(srcOp,
+-                                         "Cannot determine sort direction");
++    auto directions = lexicographicKeys(srcOp);
++    bool isStable = srcOp.getIsStable() || !directions.empty();
++    if (directions.empty()) {
++      auto direction = getSortDirection(srcOp);
++      if (failed(direction)) {
++        return rewriter.notifyMatchFailure(srcOp,
++                                           "Cannot determine sort direction");
++      }
++      directions.push_back(*direction);
+     }
+
+     // Step 1: Type conversion and output tensor preparation for 'values'.
+@@ -9318,16 +9318,18 @@
+     auto keyElemType = dyn_cast<IntegerType>(
+         cast<RankedTensorType>(srcOp.getInputs().front().getType())
+             .getElementType());
+-    // 64-bit integers are 32-bit on device, so their keys sort the same way,
+-    // e.g. the random uint64 keys of PyTorch's randperm.
++    // Stable sorts from the last key to the first preserve earlier passes
++    // on ties. Gather payloads just once with the resulting permutation.
+     if (keyElemType &&
+         (keyElemType.getWidth() == 32 || keyElemType.getWidth() == 64)) {
+       auto indicesType = cast<RankedTensorType>(outputTypes[1]);
+       Value keyRows;
+-      std::tie(keyRows, indices2D) = sortInt32KeyRows(
+-          rewriter, loc, toRows(adaptor.getInputs().front()),
+-          keyElemType.isUnsigned(), indicesType.getElementType(),
+-          *isDescending);
++      for (size_t i = directions.size(); i-- > 0;) {
++        std::tie(keyRows, indices2D) = sortInt32KeyRows(
++            rewriter, loc, toRows(adaptor.getInputs()[i]),
++            keyElemType.isUnsigned(), indicesType.getElementType(),
++            directions[i], indices2D);
++      }
+       sortedKeys = fromRows(keyRows, valueType);
+       if (sortType == SortType::kValueIndex) {
+         indices = fromRows(indices2D, indicesType);
+@@ -9347,7 +9349,8 @@
+       }
+       auto sortOp = rewriter.create<ttir::SortOp>(
+           loc, sortTypes, keys, rewriter.getSI32IntegerAttr(sortDim),
+-          rewriter.getBoolAttr(*isDescending), rewriter.getBoolAttr(isStable));
++          rewriter.getBoolAttr(directions.front()),
++          rewriter.getBoolAttr(isStable));
+       // Preserve the source key domain when boolean types are normalized.
+       if (keyElemType && keyElemType.getWidth() == 1) {
+         sortOp->setAttr("ttir.boolean_sort_keys", rewriter.getUnitAttr());
+@@ -9463,7 +9466,8 @@
+   std::pair<Value, Value> sortInt32KeyRows(ConversionPatternRewriter &rewriter,
+                                            Location loc, Value rows,
+                                            bool isUnsigned, Type indexElemType,
+-                                           bool isDescending) const {
++                                           bool isDescending,
++                                           Value order) const {
+     auto rowsType = cast<RankedTensorType>(rows.getType());
+     auto halfType =
+         RankedTensorType::get(rowsType.getShape(), rewriter.getF32Type());
+@@ -9499,10 +9503,69 @@
+     low = rewriter.create<ttir::TypecastOp>(loc, halfType, low);
+     high = rewriter.create<ttir::TypecastOp>(loc, halfType, high);
+
+-    Value lowOrder = stableSort(low);
+-    Value highOrder = stableSort(gather(high, lowOrder));
+-    Value indices = gather(lowOrder, highOrder);
+-    return {gather(rows, indices), indices};
++    for (Value half : {low, high}) {
++      Value perm = stableSort(order ? gather(half, order) : half);
++      order = order ? gather(order, perm) : perm;
++    }
++    return {gather(rows, order), order};
++  }
++
++  // TorchTPU compares coordinates with select(eq, next, less). JAX uses
++  // less || (eq && next). Only operands in the comparator are sort keys.
++  SmallVector<bool> lexicographicKeys(mlir::stablehlo::SortOp op) const {
++    namespace shlo = mlir::stablehlo;
++    using Dir = shlo::ComparisonDirection;
++    if (op.getInputs().size() < 2) {
++      return {};
++    }
++    Block &block = op.getComparator().front();
++    Value result = block.getTerminator()->getOperand(0);
++    SmallVector<bool> directions;
++    for (auto [i, input] : llvm::enumerate(op.getInputs())) {
++      auto compare = [&](Value v) -> std::optional<Dir> {
++        auto cmp = v.getDefiningOp<shlo::CompareOp>();
++        if (!cmp || cmp.getLhs() != block.getArgument(2 * i) ||
++            cmp.getRhs() != block.getArgument(2 * i + 1)) {
++          return std::nullopt;
++        }
++        return cmp.getComparisonDirection();
++      };
++      Value key = result, next;
++      if (auto select = result.getDefiningOp<shlo::SelectOp>()) {
++        if (compare(select.getPred()) != Dir::EQ) {
++          return {};
++        }
++        key = select.getOnFalse();
++        next = select.getOnTrue();
++      } else if (auto either = result.getDefiningOp<shlo::OrOp>()) {
++        auto both = either.getRhs().getDefiningOp<shlo::AndOp>();
++        if (!both || compare(both.getLhs()) != Dir::EQ) {
++          return {};
++        }
++        key = either.getLhs();
++        next = both.getRhs();
++      }
++      auto dir = compare(key);
++      if (dir != Dir::LT && dir != Dir::GT) {
++        return {};
++      }
++      // A final ascending iota just asks for stable ties, including when
++      // sorting the boolean mask that compacts coalesced coordinates.
++      auto iota = input.getDefiningOp<shlo::IotaOp>();
++      if (i && !next && dir == Dir::LT && iota &&
++          iota.getIotaDimension() == op.getDimension()) {
++        return directions;
++      }
++      if (input.getType() != op.getInputs().front().getType()) {
++        return {};
++      }
++      directions.push_back(dir == Dir::GT);
++      if (!next) {
++        return i ? directions : SmallVector<bool>{};
++      }
++      result = next;
++    }
++    return {};
+   }
+
+   mlir::FailureOr<bool> getSortDirection(mlir::stablehlo::SortOp &srcOp) const {
