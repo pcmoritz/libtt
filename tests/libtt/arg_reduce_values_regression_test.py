@@ -64,6 +64,16 @@ def test_values_and_indices(is_max, finite_init, nan_aware):
     np.testing.assert_array_equal(indices, expected_indices)
 
 
+@pytest.mark.parametrize("dtype", [np.float32, jnp.bfloat16, np.float16])
+@pytest.mark.parametrize("is_max", [True, False])
+def test_nan_values_and_indices(dtype, is_max):
+    x = np.array([[np.nan, 5], [5, -np.nan], [-np.nan, np.nan], [5, 5]], dtype)
+    init = jnp.finfo(dtype).min if is_max else jnp.finfo(dtype).max
+    values, indices = jax.jit(lambda x: _arg_reduce(x, is_max, init, nan_aware=True))(x)
+    np.testing.assert_array_equal(np.asarray(values, np.float32), [np.nan, np.nan, np.nan, 5])
+    np.testing.assert_array_equal(indices, [0, 1, 0, 0])
+
+
 @pytest.mark.parametrize("is_max", [True, False])
 def test_ties_to_the_larger_index(is_max):
     x = np.array([[2.0, 2.0]], np.float32)
