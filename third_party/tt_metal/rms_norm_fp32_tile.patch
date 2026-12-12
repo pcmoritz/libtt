@@ -1,0 +1,109 @@
+diff --git ttnn/cpp/ttnn/operations/normalization/layernorm/device/layernorm_op_multi_core.cpp ttnn/cpp/ttnn/operations/normalization/layernorm/device/layernorm_op_multi_core.cpp
+--- ttnn/cpp/ttnn/operations/normalization/layernorm/device/layernorm_op_multi_core.cpp
++++ ttnn/cpp/ttnn/operations/normalization/layernorm/device/layernorm_op_multi_core.cpp
+@@ -1068,4 +1068,14 @@
+         compute.compiler_options.defines.emplace("FUSE_BETA", "1");
+     }
++    const bool fp32_rms_tile =
++        rms_norm && compensated_finalizer_arch && fp32_dest_acc_en && Wt == 1 && !large_tensor_needed &&
++        !input_is_row_major && !use_row_major_kernel && !fuse_pre_add && !beta && !operation_attributes.fused_activation &&
++        in_data_format == tt::DataFormat::Float32 && out_data_format == in_data_format &&
++        (!gamma || gamma_data_format == in_data_format);
++    if (fp32_rms_tile) {
++        compute.compiler_options.defines.emplace("RMSNORM_FP32_TILE", "1");
++        // The reader's epsilon tile is BF16. Pass the original FP32 bits to the SFPU.
++        compute.runtime_arg_schema.runtime_arg_names.push_back("epsilon");
++    }
+     if (rms_norm) {
+         compute.compiler_options.defines.emplace("RMSNORM", "1");
+@@ -1204,4 +1214,10 @@
+             unpack_to_dest.push_back(ACCUMULATE);
+         }
++        if (fp32_rms_tile) {
++            unpack_to_dest.push_back(IN);
++            if (gamma) {
++                unpack_to_dest.push_back(GAMMA);
++            }
++        }
+         if (welford_fp32_alias) {
+             unpack_to_dest.push_back(X_WELFORD);
+@@ -1328,3 +1344,7 @@
+         m2::AddRuntimeArgsForNode(compute_run_args.runtime_arg_values, core, {{"NCHt", num_tile_rows_per_core}});
+-
++        if (fp32_rms_tile) {
++            m2::AddRuntimeArgsForNode(
++                compute_run_args.runtime_arg_values, core, {{"epsilon", std::bit_cast<uint32_t>(eps)}});
++        }
++
+         curr_row += num_tile_rows_per_core;
+diff --git ttnn/cpp/ttnn/operations/normalization/layernorm/device/kernels/compute/layernorm.cpp ttnn/cpp/ttnn/operations/normalization/layernorm/device/kernels/compute/layernorm.cpp
+--- ttnn/cpp/ttnn/operations/normalization/layernorm/device/kernels/compute/layernorm.cpp
++++ ttnn/cpp/ttnn/operations/normalization/layernorm/device/kernels/compute/layernorm.cpp
+@@ -11,4 +11,11 @@
+ #include "api/compute/bcast.h"
+ #include "api/compute/eltwise_binary.h"
++#ifdef RMSNORM_FP32_TILE
++#include "api/compute/eltwise_binary_sfpu.h"
++#include "api/compute/eltwise_unary/binop_with_scalar.h"
++#include "api/compute/eltwise_unary/rsqrt.h"
++#include "api/compute/mask.h"
++#include "api/compute/sfpu_binary_bcast.h"
++#endif
+ #include "api/compute/layernorm.h"
+ #ifdef TILIZE_IN
+@@ -170,4 +177,7 @@
+ #elif defined(FUSE_PRE_ADD)
+     compute_kernel_hw_startup(dfb_in_id, dfb_inb_id, dfb_x_id);
++#elif defined(RMSNORM_FP32_TILE)
++    compute_kernel_hw_startup(dfb_in_id, dfb_scaler_id, dfb_out_id);
++    dfb_scaler.wait_front(norm::layernorm::reduce_scaler_tile_count(W, tile_width));
+ #elif defined(RMSNORM)
+     compute_kernel_hw_startup(dfb_xmm_id, dfb_xmm_id, dfb_xmm2_id);
+@@ -196,3 +206,47 @@
+     for (uint32_t ncht = 0; ncht < NCHt; ncht++) {
++#ifdef RMSNORM_FP32_TILE
++        // Skip the matrix unit's reduced-precision Src registers. A tile row
++        // fits in DEST with x in slot 0, scratch in 1 and optional gamma in 2.
++        dfb_in.wait_front(block_size);
++#ifdef FUSE_GAMMA
++        dfb_gamma.wait_front(block_size);
++#endif
++        tile_regs_acquire();
++        copy_init(dfb_in_id);
++        copy_tile(dfb_in_id, 0, 0);
++#ifdef FUSE_GAMMA
++        copy_tile(dfb_gamma_id, 0, 2);
++#endif
++        if constexpr (W < tile_width) {
++            // The reader's partial scaler has ones in valid columns.
++            unary_bcast_init<BroadcastType::ROW>(dfb_scaler_id);
++            unary_bcast<BroadcastType::ROW>(dfb_scaler_id, 1, 1);
++            mask_tile_init();
++            mask_tile(0, 1);
++        }
++        mul_binary_tile_init();
++        mul_binary_tile(0, 0, 1);
++        sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
++        sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(1);
++        binop_with_scalar_tile_init();
++        mul_unary_tile(1, generic::bit_cast<uint32_t>(1.0f / W), VectorMode::C);
++        add_unary_tile(1, get_arg(args::epsilon), VectorMode::C);
++        rsqrt_tile_init();
++        rsqrt_tile(1, VectorMode::C);
++        sfpu_mul_bcast_col_init();
++        sfpu_mul_bcast_col(0, 1);
++#ifdef FUSE_GAMMA
++        sfpu_mul_bcast_row_init();
++        sfpu_mul_bcast_row(0, 2);
++#endif
++        tile_regs_commit();
++        dfb_out.reserve_back(block_size);
++        tile_regs_wait();
++        pack_tile(0, dfb_out_id);
++        tile_regs_release();
++        dfb_out.push_back(block_size);
++        dfb_in.pop_front(block_size);
++        continue;
++#endif
+ #ifdef TILIZE_IN
+         tilize_all_blocks_to_dfb<block_size>(dfb_in_rm, dfb_in, Wt);

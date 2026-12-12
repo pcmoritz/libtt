@@ -184,7 +184,7 @@ diff --git a/lib/Dialect/TTIR/Transforms/TTIRFusing.cpp b/lib/Dialect/TTIR/Trans
        mlir::Value swappedX = dropSubtractZero(gammaRaw);
        if (squareInput != swappedX) {
          return mlir::failure();
-@@ -3317,10 +3401,28 @@ public:
+@@ -3317,10 +3401,25 @@ public:
        return mlir::failure();
      }
  
@@ -192,11 +192,8 @@ diff --git a/lib/Dialect/TTIR/Transforms/TTIRFusing.cpp b/lib/Dialect/TTIR/Trans
      llvm::SmallVector<int64_t> normalizedShape{normalizedDimSize};
 -
      auto inputType = mlir::cast<RankedTensorType>(x.getType());
-+    // Metal RMSNorm rejects FP16 and loses FP32 precision on rows narrower
-+    // than a tile. Keep the original arithmetic and its explicit casts.
-+    auto elementType = inputType.getElementType();
-+    if (elementType.isF16() ||
-+        (elementType.isF32() && normalizedDimSize < ttnn::TILE_WIDTH)) {
++    // Metal RMSNorm rejects FP16. Keep the explicit promotion to FP32.
++    if (inputType.getElementType().isF16()) {
 +      return mlir::failure();
 +    }
 +    if (!gammaRaw) {
@@ -215,7 +212,7 @@ diff --git a/lib/Dialect/TTIR/Transforms/TTIRFusing.cpp b/lib/Dialect/TTIR/Trans
      auto gammaType = mlir::cast<RankedTensorType>(gamma.getType());
      // Gamma must be [D] or [1, ..., 1, D]. Validate before creating any ops.
      auto gammaShape = gammaType.getShape();
-@@ -4139,6 +4241,148 @@ public:
+@@ -4139,6 +4238,148 @@ public:
    }
  };
  
@@ -364,7 +361,7 @@ diff --git a/lib/Dialect/TTIR/Transforms/TTIRFusing.cpp b/lib/Dialect/TTIR/Trans
  class TTIRFusingPass : public impl::TTIRFusingBase<TTIRFusingPass> {
  public:
    using impl::TTIRFusingBase<TTIRFusingPass>::TTIRFusingBase;
-@@ -4188,7 +4432,8 @@ public:
+@@ -4188,7 +4429,8 @@ public:
        }
        patterns.add<RepVGGConvSumFusionPattern>(&getContext());
        patterns.add<ConcatenateHeadsUpdatePattern>(&getContext());
@@ -374,7 +371,7 @@ diff --git a/lib/Dialect/TTIR/Transforms/TTIRFusing.cpp b/lib/Dialect/TTIR/Trans
        patterns.add<SpatialMeanOptimizationPattern>(&getContext());
        patterns.add<SharedLHSMatmulFusion<MatmulOp>>(&getContext());
        patterns.add<SharedLHSMatmulFusion<LinearOp>>(&getContext());
-@@ -4203,6 +4448,7 @@ public:
+@@ -4203,6 +4445,7 @@ public:
        patterns.add<GeluFusionPattern>(&getContext());
        patterns.add<Relu6FusionPattern>(&getContext());
        patterns.add<SiluFusionPattern>(&getContext());
@@ -382,7 +379,7 @@ diff --git a/lib/Dialect/TTIR/Transforms/TTIRFusing.cpp b/lib/Dialect/TTIR/Trans
        patterns.add<HardsigmoidFusionPattern>(&getContext());
        patterns.add<MishFusingPattern>(&getContext());
        patterns.add<ReshapeBroadcastReshapeToRepeatPattern>(&getContext());
-@@ -4221,6 +4467,13 @@ public:
+@@ -4221,6 +4464,13 @@ public:
        config.setUseTopDownTraversal(true);
        (void)applyPatternsGreedily(getOperation(), std::move(patterns), config);
      }
