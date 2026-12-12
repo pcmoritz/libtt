@@ -1,10 +1,11 @@
 diff --git a/include/ttmlir/Dialect/StableHLO/Transforms/Passes.td b/include/ttmlir/Dialect/StableHLO/Transforms/Passes.td
 --- a/include/ttmlir/Dialect/StableHLO/Transforms/Passes.td
 +++ b/include/ttmlir/Dialect/StableHLO/Transforms/Passes.td
-@@ -43,6 +43,33 @@ def StableHLOUInt64DataTypeConversionPass : Pass<"stablehlo-uint64-data-type-con
-                           "::mlir::tt::ttir::TTIRDialect"];
+@@ -36,6 +36,34 @@ def StableHLOComplexDataTypeConversionPass : Pass<"stablehlo-complex-data-type-c
+                            "::mlir::sdy::SdyDialect"];
  }
  
++
 +def StableHLOFloat8DataTypeConversionPass : Pass<"stablehlo-float8-data-type-conversion", "::mlir::ModuleOp"> {
 +  let summary = "Keep float8 tensors where TTNN takes them, with exact conversions.";
 +  let description = [{
@@ -609,10 +610,10 @@ diff --git a/lib/Dialect/TTIR/IR/TTIROps.cpp b/lib/Dialect/TTIR/IR/TTIROps.cpp
 diff --git a/lib/Dialect/TTIR/Pipelines/TTIRPipelines.cpp b/lib/Dialect/TTIR/Pipelines/TTIRPipelines.cpp
 --- a/lib/Dialect/TTIR/Pipelines/TTIRPipelines.cpp
 +++ b/lib/Dialect/TTIR/Pipelines/TTIRPipelines.cpp
-@@ -78,6 +78,10 @@ void createStableHLOToTTIRPipeline(
+@@ -77,6 +77,10 @@ void createStableHLOToTTIRPipeline(
+   pm.addPass(::mlir::stablehlo::createStablehloComplexMathExpanderPass());
    pm.addPass(
        mlir::tt::stablehlo::createStableHLOComplexDataTypeConversionPass());
-   pm.addPass(mlir::tt::stablehlo::createStableHLOUInt64DataTypeConversionPass());
 +  // Float8 too: the composites legalized into TTIR next must already be
 +  // calls of their decompositions where they compute on float8 values.
 +  pm.addPass(

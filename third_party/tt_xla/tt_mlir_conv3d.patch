@@ -1,0 +1,164 @@
+diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
+--- a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
++++ b/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
+@@ -3257,4 +3257,36 @@
+         ttmlir::utils::appendLocationSuffix(op.getLoc(), "_weight"),
+         RankedTensorType::get(weightOutputShape, weightType.getElementType(),
+                               weightType.getEncoding()),
+         permutedWeight, kernelPermutation);
++
++    // Expand grouped OIDHW weights on device to avoid Metal's host conversion.
++    // Pad each group with G zero blocks so block i lands at i * (G + 1),
++    // the diagonal of a G x G matrix. Drop the trailing padding.
++    int64_t groups = adaptor.getFeatureGroupCount();
++    if (groups > 1) {
++      Location loc = op.getLoc();
++      int64_t outputs = weightOutputShape[0] / groups;
++      int64_t inner = ttmlir::utils::volume(
++          ArrayRef<int64_t>(weightOutputShape).drop_front());
++      int64_t block = outputs * inner;
++      auto reshape = [&](Value v, ArrayRef<int64_t> shape) -> Value {
++        return ttir::utils::createReshapeOp(rewriter, loc, v, shape);
++      };
++      Value rows = reshape(permutedWeight, {groups, 1, block});
++      Value padded = rewriter.create<ttir::PadOp>(
++          loc, weightType.clone({groups, groups + 1, block}), rows,
++          rewriter.getDenseI32ArrayAttr(
++              {0, 0, 0, static_cast<int32_t>(groups), 0, 0}),
++          rewriter.getF32FloatAttr(0.0));
++      Value matrix = rewriter.create<mlir::stablehlo::SliceOp>(
++          loc, reshape(padded, {groups * (groups + 1), block}),
++          ArrayRef<int64_t>{0, 0}, ArrayRef<int64_t>{groups * groups, block},
++          ArrayRef<int64_t>{1, 1});
++      Value dense = rewriter.create<ttir::PermuteOp>(
++          loc, weightType.clone({groups, outputs, groups, inner}),
++          reshape(matrix, {groups, groups, outputs, inner}),
++          ArrayRef<int64_t>{0, 2, 1, 3});
++      weightOutputShape[1] *= groups;
++      permutedWeight = reshape(dense, weightOutputShape);
++      groupsAttr = rewriter.getI32IntegerAttr(1);
++    }
+diff --git a/lib/Dialect/TTNN/Transforms/OptimizerPasses/TTNNPrepareConv3dWeights.cpp b/lib/Dialect/TTNN/Transforms/OptimizerPasses/TTNNPrepareConv3dWeights.cpp
+--- a/lib/Dialect/TTNN/Transforms/OptimizerPasses/TTNNPrepareConv3dWeights.cpp
++++ b/lib/Dialect/TTNN/Transforms/OptimizerPasses/TTNNPrepareConv3dWeights.cpp
+@@ -88,16 +88,12 @@
+-    // tt-metal's prepare_conv3d_weights runtime kernel expects its input
+-    // weight to be ROW_MAJOR in SystemMemory. The optimizer's layout
+-    // propagation may have re-typed the raw 5D weight (e.g. to TILE in
+-    // DRAM); since the prepare op didn't exist at workaround time, the
+-    // input-operand workaround couldn't fire. Insert the to_layout here.
++    // Preparation accepts device weights. Only change the layout, keeping
++    // the weights in their original memory.
+     mlir::TypedValue<RankedTensorType> rawWeight = convOp.getWeight();
+     auto rawWeightLayout =
+         mlir::cast<TTNNLayoutAttr>(rawWeight.getType().getEncoding());
+-    if (rawWeightLayout.getLayout() != Layout::RowMajor ||
+-        rawWeightLayout.getBufferType() != BufferType::SystemMemory) {
++    if (rawWeightLayout.getLayout() != Layout::RowMajor) {
+       rawWeight = utils::createToTensorSpecOp(
+                       convOp, rawWeight, rewriter, Layout::RowMajor,
+-                      BufferType::SystemMemory,
+-                      /*targetTensorMemoryLayout=*/nullptr,
++                      rawWeightLayout.getBufferType(),
++                      rawWeightLayout.getMemLayout(),
+                       rawWeightLayout.getDataType(),
+                       "_prepare_conv3d_weight_to_row_major")
+diff --git a/lib/Dialect/TTNN/IR/TTNNWorkaroundsPass.cpp b/lib/Dialect/TTNN/IR/TTNNWorkaroundsPass.cpp
+--- a/lib/Dialect/TTNN/IR/TTNNWorkaroundsPass.cpp
++++ b/lib/Dialect/TTNN/IR/TTNNWorkaroundsPass.cpp
+@@ -492,12 +492,9 @@
+ TTNNOperandsWorkarounds TTNNOperandsWorkaroundsFactory::
+     createPrepareConv3dWeightsOpOperandsWorkarounds() {
+-  TTNNOperandWorkarounds hostRowMajorWorkaround;
+-  hostRowMajorWorkaround.tensorBufferTypeWorkaround = BufferType::SystemMemory;
+-  hostRowMajorWorkaround.tensorMemoryLayoutWorkaround =
+-      TensorMemoryLayoutAttr();
+-  hostRowMajorWorkaround.tensorLayoutWorkaround = Layout::RowMajor;
+-
+-  return TTNNOperandsWorkarounds::createEmptyTTNNOperandsWorkarounds()
+-      .addInputOperandWorkaround(hostRowMajorWorkaround)
++  TTNNOperandWorkarounds rowMajor;
++  rowMajor.tensorLayoutWorkaround = Layout::RowMajor;
++
++  return TTNNOperandsWorkarounds::createEmptyTTNNOperandsWorkarounds()
++      .addInputOperandWorkaround(rowMajor)
+       .addOutputOperandWorkaround(TTNNOperandWorkarounds());
+ }
+@@ -2251,8 +2248,3 @@
+-// TT-Metal's Conv3d has operand format constraints:
+-// - input must be row-major bf16
+-// - weight must be bf16 (layout is enforced by TTNNPrepareConv3dWeights,
+-//   which inserts a prepare op + to_layout(Tile) before Conv3dOp)
+-// - bias must be tile bf16 when present
+-// - output is forced to bf16
+-// Tracked in: https://github.com/tenstorrent/tt-metal/issues/35436
++// Metal Conv3d supports matching bf16 or f32 activations, filters and bias.
++// Compute f16 in f32 and convert back only after the convolution.
+ TTNNOperandsWorkarounds
+@@ -2260,26 +2252,19 @@
+     ttnn::Conv3dOp op) {
+-  TTNNOperandWorkarounds inputWorkaround;
+-  inputWorkaround.tensorLayoutWorkaround = Layout::RowMajor;
+-  inputWorkaround.tensorDataTypeWorkaround = ttcore::DataType::BFloat16;
+-
+-  TTNNOperandWorkarounds weightWorkaround;
+-  weightWorkaround.tensorDataTypeWorkaround = ttcore::DataType::BFloat16;
+-
+-  TTNNOperandWorkarounds tiledBf16Workaround;
+-  tiledBf16Workaround.tensorLayoutWorkaround = Layout::Tile;
+-  tiledBf16Workaround.tensorDataTypeWorkaround = ttcore::DataType::BFloat16;
+-
+-  TTNNOperandWorkarounds outputWorkaround;
+-  outputWorkaround.tensorDataTypeWorkaround = ttcore::DataType::BFloat16;
+-
++  auto type = op.getResult().getType().getElementType();
++  auto dtype = type.isF32() || type.isF16() ? ttcore::DataType::Float32
++                                           : ttcore::DataType::BFloat16;
++  TTNNOperandWorkarounds input(dtype);
++  input.tensorLayoutWorkaround = Layout::RowMajor;
++  // TTNNPrepareConv3dWeights handles the weight layout.
++  TTNNOperandWorkarounds weight(dtype);
+   auto workaround =
+       wa::TTNNOperandsWorkarounds::createEmptyTTNNOperandsWorkarounds()
+-          .addInputOperandWorkaround(inputWorkaround)
+-          .addInputOperandWorkaround(weightWorkaround)
+-          .addOutputOperandWorkaround(outputWorkaround);
+-
++          .addInputOperandWorkaround(input)
++          .addInputOperandWorkaround(weight)
++          .addOutputOperandWorkaround(TTNNOperandWorkarounds(dtype));
+   if (op.getBias()) {
+-    workaround = workaround.addInputOperandWorkaround(tiledBf16Workaround);
+-  }
+-
++    TTNNOperandWorkarounds bias(dtype);
++    bias.tensorLayoutWorkaround = Layout::Tile;
++    workaround = workaround.addInputOperandWorkaround(bias);
++  }
+   return workaround;
+diff --git a/runtime/lib/ttnn/operations/layout/to_layout.cpp b/runtime/lib/ttnn/operations/layout/to_layout.cpp
+--- a/runtime/lib/ttnn/operations/layout/to_layout.cpp
++++ b/runtime/lib/ttnn/operations/layout/to_layout.cpp
+@@ -12,1 +12,2 @@
+ #include "ttnn/operations/experimental/quasar/to_layout/to_layout_op.hpp"
++#include "ttnn/operations/experimental/reshape/view.hpp"
+@@ -37,3 +38,19 @@
++  // Conv3d pads row-major output channels to a tile width. Tilize the
++  // physical rows, then restore the logical width without copying.
++  if (layout == ::ttnn::Layout::TILE &&
++      inputTensor.layout() == ::ttnn::Layout::ROW_MAJOR &&
++      inputTensor.logical_shape().size() == 5 &&
++      inputTensor.padded_shape()[-1] != inputTensor.logical_shape()[-1] &&
++      !utils::isQuasar()) {
++    auto rows =
++        ::ttnn::experimental::view(inputTensor, inputTensor.padded_shape());
++    auto tiles = ::ttnn::to_layout(rows, layout, dtype, memoryConfig);
++    auto out = ::ttnn::experimental::view(
++        tiles, inputTensor.logical_shape(), tiles.padded_shape());
++    tensorPool.insertTTNNTensorAndValidate(op->out(), out);
++    return;
++  }
++
+   // On Quasar, ttnn::to_layout reaches ttnn::tilize, whose program factory
+   // builds a DataMovementKernel and TT_FATALs. See utils::isQuasar(). The
+   // Quasar to_layout takes the same arguments.

@@ -70,7 +70,7 @@ diff --git a/pjrt_implementation/inc/utils/utils.h b/pjrt_implementation/inc/uti
 diff --git a/pjrt_implementation/src/api/buffer_instance.cc b/pjrt_implementation/src/api/buffer_instance.cc
 --- a/pjrt_implementation/src/api/buffer_instance.cc
 +++ b/pjrt_implementation/src/api/buffer_instance.cc
-@@ -600,7 +600,8 @@ tt_pjrt_status BufferInstance::copyToHost(void *host_buffer,
+@@ -592,7 +592,8 @@ tt_pjrt_status BufferInstance::copyToHost(void *host_buffer,
  
      } catch (const std::exception &error) {
        LOG_F(ERROR, "Copy to host buffer failed with error: %s", error.what());
@@ -80,7 +80,7 @@ diff --git a/pjrt_implementation/src/api/buffer_instance.cc b/pjrt_implementatio
      }
      const std::lock_guard<std::mutex> lock(s_copies_to_host_mutex);
      if (--s_copies_to_host_in_flight == 0)
-@@ -781,11 +782,23 @@ PJRT_Error *onBufferToHostBuffer(PJRT_Buffer_ToHostBuffer_Args *args) {
+@@ -773,11 +774,23 @@ PJRT_Error *onBufferToHostBuffer(PJRT_Buffer_ToHostBuffer_Args *args) {
      return nullptr;
    }
  
@@ -109,7 +109,7 @@ diff --git a/pjrt_implementation/src/api/buffer_instance.cc b/pjrt_implementatio
  }
  
  PJRT_Error *onBufferDelete(PJRT_Buffer_Delete_Args *args) {
-@@ -824,7 +837,8 @@ PJRT_Error *onBufferCopyToDevice(PJRT_Buffer_CopyToDevice_Args *args) {
+@@ -816,7 +829,8 @@ PJRT_Error *onBufferCopyToDevice(PJRT_Buffer_CopyToDevice_Args *args) {
          dst_device, dst_memory,
          reinterpret_cast<BufferInstance **>(&args->dst_buffer));
    } catch (const std::exception &error) {
@@ -119,7 +119,7 @@ diff --git a/pjrt_implementation/src/api/buffer_instance.cc b/pjrt_implementatio
                  .release();
    }
    if (auto error = ErrorInstance::makeError(status)) {
-@@ -855,7 +869,8 @@ PJRT_Error *onBufferCopyToMemory(PJRT_Buffer_CopyToMemory_Args *args) {
+@@ -847,7 +861,8 @@ PJRT_Error *onBufferCopyToMemory(PJRT_Buffer_CopyToMemory_Args *args) {
          dst_device, dst_memory,
          reinterpret_cast<BufferInstance **>(&args->dst_buffer));
    } catch (const std::exception &error) {

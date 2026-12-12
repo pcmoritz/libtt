@@ -82,15 +82,6 @@ TEST(RngBitsReference, KnownAnswers) {
     EXPECT_EQ(philox(0, 0, {0, 0, 0, 0}), 0x6627E8D5u);
 }
 
-std::vector<uint32_t> pack_state(const std::vector<uint64_t>& words) {
-    std::vector<uint32_t> pairs;
-    for (uint64_t word : words) {
-        pairs.push_back(static_cast<uint32_t>(word));
-        pairs.push_back(static_cast<uint32_t>(word >> 32));
-    }
-    return pairs;
-}
-
 struct Case {
     std::vector<uint32_t> shape;
     RngAlgorithm algorithm;
@@ -101,6 +92,9 @@ std::string case_name(const ::testing::TestParamInfo<Case>& info) {
     std::string name = info.param.algorithm == RngAlgorithm::Philox ? "Philox" : "Threefry";
     for (uint32_t d : info.param.shape) {
         name += "_" + std::to_string(d);
+    }
+    if (info.param.state[0] >> 32 != 0) {
+        name += "_HighState";
     }
     return name;
 }
@@ -118,9 +112,9 @@ protected:
 
     ttnn::Tensor state_tensor(const std::vector<uint64_t>& words) {
         const TensorSpec spec(
-            ttnn::Shape({static_cast<uint32_t>(words.size()), 2}),
-            TensorLayout(DataType::UINT32, PageConfig(Layout::TILE), MemoryConfig{}));
-        return ttnn::Tensor::from_vector(pack_state(words), spec).to_device(mesh_device_.get());
+            ttnn::Shape({static_cast<uint32_t>(words.size())}),
+            TensorLayout(DataType::UINT64, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+        return ttnn::Tensor::from_vector(words, spec).to_device(mesh_device_.get());
     }
 
     std::shared_ptr<MeshDevice> mesh_device_;
@@ -154,7 +148,8 @@ TEST_P(RngBitsTest, MatchesReference) {
 
     auto new_state = c.state;
     new_state[1] += 1;
-    EXPECT_EQ(outputs[1].cpu().to_vector<uint32_t>(), pack_state(new_state));
+    EXPECT_EQ(outputs[1].dtype(), DataType::UINT64);
+    EXPECT_EQ(outputs[1].cpu().to_vector<uint64_t>(), new_state);
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -163,6 +158,9 @@ INSTANTIATE_TEST_SUITE_P(
     ::testing::Values(
         Case{{5, 7}, RngAlgorithm::Threefry},
         Case{{5, 7}, RngAlgorithm::Philox},
+        // High words in both state values, and a counter whose low word carries into the high one.
+        Case{{5, 7}, RngAlgorithm::Threefry, {0x1234567890ABCDEFull, 0x00000002FFFFFFFFull}},
+        Case{{5, 7}, RngAlgorithm::Philox, {0x1234567890ABCDEFull, 0x00000002FFFFFFFFull}},
         Case{{1}, RngAlgorithm::Threefry},
         Case{{1}, RngAlgorithm::Philox},
         Case{{33}, RngAlgorithm::Threefry},

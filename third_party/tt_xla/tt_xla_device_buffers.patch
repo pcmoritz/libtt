@@ -1,7 +1,7 @@
 diff --git a/pjrt_implementation/inc/api/buffer_instance.h b/pjrt_implementation/inc/api/buffer_instance.h
 --- a/pjrt_implementation/inc/api/buffer_instance.h
 +++ b/pjrt_implementation/inc/api/buffer_instance.h
-@@ -185,6 +185,9 @@ public:
+@@ -194,6 +194,9 @@ public:
    }
  
  private:
@@ -28,7 +28,7 @@ diff --git a/pjrt_implementation/inc/api/loaded_executable_instance.h b/pjrt_imp
 diff --git a/pjrt_implementation/src/api/buffer_instance.cc b/pjrt_implementation/src/api/buffer_instance.cc
 --- a/pjrt_implementation/src/api/buffer_instance.cc
 +++ b/pjrt_implementation/src/api/buffer_instance.cc
-@@ -155,6 +155,11 @@ void BufferInstance::deleteData() {
+@@ -147,6 +147,11 @@ void BufferInstance::deleteData() {
    }
  
    m_data_deleted = true;
@@ -40,7 +40,7 @@ diff --git a/pjrt_implementation/src/api/buffer_instance.cc b/pjrt_implementatio
    if (m_done_with_host_buffer_event) {
      // TODO(mrakita): Revert.
      // https://github.com/openxla/xla/issues/25172
-@@ -309,6 +314,26 @@ void BufferInstance::copyFromHost(
+@@ -306,6 +311,26 @@ void BufferInstance::copyFromHost(
      m_done_with_host_buffer_event = done_with_host_buffer_event.get();
      m_done_with_host_buffer_event->setIndestructible();
      PjrtTensor::from_host_tensor_shell({this}, std::move(host_tensor_shell));
@@ -67,7 +67,7 @@ diff --git a/pjrt_implementation/src/api/buffer_instance.cc b/pjrt_implementatio
    } else {
      if (cannot_borrow_host_buffer) {
        runtime_tensor = tt::runtime::createOwnedHostTensor(
-@@ -355,6 +380,37 @@ void BufferInstance::copyFromHost(
+@@ -352,6 +377,37 @@ void BufferInstance::copyFromHost(
    *out_done_with_host_buffer_event = done_with_host_buffer_event.release();
  }
  
