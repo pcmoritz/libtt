@@ -1,0 +1,70 @@
+diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
+--- a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
++++ b/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
+@@ -11910,3 +11910,60 @@
+ namespace {
++// A width-changing StableHLO bitcast splits a word into a trailing dimension
++// of little-endian lanes, or packs those lanes back into a word. TTIR's
++// elementwise bitcast only handles equal widths.
++class UnsignedWordBitcastPattern
++    : public OpConversionPattern<mlir::stablehlo::BitcastConvertOp> {
++  using OpConversionPattern::OpConversionPattern;
++
++  LogicalResult
++  matchAndRewrite(mlir::stablehlo::BitcastConvertOp op, OpAdaptor adaptor,
++                  ConversionPatternRewriter &rewriter) const override {
++    auto input = cast<RankedTensorType>(op.getOperand().getType());
++    auto output = cast<RankedTensorType>(op.getType());
++    bool split = input.getElementType().isUnsignedInteger(32);
++    auto word = split ? input : output;
++    auto lanes = split ? output : input;
++    Type element = lanes.getElementType();
++    if (!word.getElementType().isUnsignedInteger(32) ||
++        !(element.isUnsignedInteger(8) || element.isUnsignedInteger(16))) {
++      return failure();
++    }
++
++    Location loc = op.getLoc();
++    auto expanded = lanes.clone(word.getElementType());
++    unsigned width = element.getIntOrFloatBitWidth();
++    SmallVector<uint32_t> offsets;
++    for (unsigned bit = 0; bit < 32; bit += width) {
++      offsets.push_back(bit);
++    }
++    auto shiftType = RankedTensorType::get({32 / width}, word.getElementType());
++    Value shifts = rewriter.create<ttir::ConstantOp>(
++        loc, shiftType, DenseElementsAttr::get(shiftType, ArrayRef(offsets)));
++
++    if (split) {
++      SmallVector<int64_t> shape(word.getShape());
++      shape.push_back(1);
++      Value words = ttir::utils::createReshapeOp(
++          rewriter, loc, adaptor.getOperand(), shape);
++      Value shifted = rewriter.create<ttir::LogicalRightShiftOp>(
++          loc, expanded, words, shifts);
++      Value mask = rewriter.create<ttir::FullOp>(
++          loc, expanded, rewriter.getI32IntegerAttr((1 << width) - 1));
++      Value parts = rewriter.create<ttir::BitwiseAndOp>(
++          loc, expanded, shifted, mask);
++      rewriter.replaceOpWithNewOp<ttir::TypecastOp>(op, lanes, parts);
++    } else {
++      Value parts = rewriter.create<ttir::TypecastOp>(
++          loc, expanded, adaptor.getOperand());
++      Value shifted = rewriter.create<ttir::LogicalLeftShiftOp>(
++          loc, expanded, parts, shifts);
++      rewriter.replaceOpWithNewOp<ttir::ReduceBitwiseOrOp>(
++          op, word, shifted, /*keep_dim=*/false,
++          rewriter.getI32ArrayAttr({static_cast<int32_t>(word.getRank())}));
++    }
++    return success();
++  }
++};
++
+ class StableHLOToTTIRConvertOpConversionPattern
+     : public OpConversionPattern<mlir::stablehlo::ConvertOp> {
+@@ -12192,3 +12249,5 @@
+       mlir::stablehlo::AbsOp, mlir::tt::ttir::AbsOp>>(typeConverter, ctx);
++  patterns.add<UnsignedWordBitcastPattern>(typeConverter, ctx,
++                                          PatternBenefit(2));
+   patterns.add<StableHLOToTTIROpDefaultConversionPattern<
+       mlir::stablehlo::BitcastConvertOp, mlir::tt::ttir::BitcastConvertOp>>(

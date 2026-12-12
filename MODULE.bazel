@@ -752,6 +752,7 @@ git_repository(
         "//third_party/tt_xla:tt_mlir_physical_layouts.patch",
         "//third_party/tt_xla:tt_mlir_cross_entropy_fw_f32.patch",
         "//third_party/tt_xla:tt_mlir_d2m_elementwise.patch",
+        "//third_party/tt_xla:tt_mlir_word_bitcasts.patch",
         "//third_party/tt_xla:tt_mlir_wide_int.patch",
         "//third_party/tt_xla:tt_mlir_conv3d.patch",
     ],
