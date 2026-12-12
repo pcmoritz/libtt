@@ -1,0 +1,320 @@
+diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
+--- a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
++++ b/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
+@@ -27,6 +27,7 @@
+ #include "mlir/IR/BuiltinAttributes.h"
+ #include "mlir/IR/BuiltinTypes.h"
+ #include "mlir/IR/DialectResourceBlobManager.h"
++#include "mlir/IR/IRMapping.h"
+ #include "mlir/IR/PatternMatch.h"
+ #include "mlir/IR/Region.h"
+ #include "mlir/IR/Value.h"
+@@ -194,5 +195,158 @@
+ }
+-
++
++// Reduce one dimension at a time, innermost first. A 3x3x3 window takes
++// nine strided slices per input, independent of the number of windows.
++struct PoolWindow {
++  SmallVector<int64_t> sizes, strides, dilations, padding;
++
++  explicit PoolWindow(ArrayRef<int64_t> sizes, DenseI64ArrayAttr strides = {},
++                      DenseIntElementsAttr padding = {},
++                      DenseI64ArrayAttr dilations = {})
++      : sizes(sizes), strides(getI64ArrayOrDefault(strides, sizes.size(), 1)),
++        dilations(getI64ArrayOrDefault(dilations, sizes.size(), 1)),
++        padding(getPaddingOrDefault(padding, sizes.size())) {}
++
++  bool supported(RankedTensorType type, ArrayRef<int64_t> target) const {
++    // Bound code growth and leave larger windows to the existing lowering.
++    return type.hasStaticShape() && type.getNumElements() > 0 &&
++           llvm::all_of(target, [](int64_t d) { return d > 0; }) &&
++           llvm::all_of(padding, [](int64_t p) { return p >= 0; }) &&
++           std::accumulate(sizes.begin(), sizes.end(), int64_t{0}) <= 64;
++  }
++
++  template <typename Combine>
++  SmallVector<Value> reduce(PatternRewriter &rewriter, Location loc,
++                            ValueRange inputs, ValueRange inits,
++                            ArrayRef<int64_t> target, Combine combine) const {
++    auto type = cast<RankedTensorType>(inputs.front().getType());
++    int64_t rank = type.getRank();
++    if (!supported(type, target)) {
++      return {};
++    }
++
++    SmallVector<Value> values(inputs);
++    SmallVector<int64_t> shape(type.getShape());
++    if (llvm::any_of(padding, [](int64_t p) { return p != 0; })) {
++      SmallVector<int64_t> low(rank), high(rank), interior(rank);
++      for (int64_t d = 0; d < rank; ++d) {
++        low[d] = padding[2 * d];
++        high[d] = padding[2 * d + 1];
++        shape[d] += low[d] + high[d];
++      }
++      for (auto [value, init] : llvm::zip_equal(values, inits)) {
++        value = mlir::stablehlo::PadOp::create(rewriter, loc, value, init, low,
++                                               high, interior);
++      }
++    }
++
++    for (int64_t d = rank - 1; d >= 0; --d) {
++      if (sizes[d] == 1 && strides[d] == 1) {
++        continue;
++      }
++      SmallVector<int64_t> start(rank), limit(shape), step(rank, 1);
++      step[d] = strides[d];
++      shape[d] = target[d];
++      SmallVector<Value> reduced;
++      for (int64_t offset = 0; offset < sizes[d]; ++offset) {
++        start[d] = offset * dilations[d];
++        limit[d] = start[d] + (shape[d] - 1) * step[d] + 1;
++        SmallVector<Value> parts;
++        for (Value value : values) {
++          parts.push_back(rewriter.create<mlir::stablehlo::SliceOp>(
++              loc, value, start, limit, step));
++        }
++        reduced = offset ? combine(reduced, parts) : std::move(parts);
++      }
++      values = std::move(reduced);
++    }
++    return values;
++  }
++};
++
++// TorchTPU returns the maximum and optionally its index. Lift its scalar
++// reducer to tensors so ties and NaNs select the same index. Adaptive pooling
++// uses reduce over gathered windows instead of reduce_window.
++template <typename Op>
++static LogicalResult lowerMaxPoolSlices(Op op, typename Op::Adaptor adaptor,
++                                        ConversionPatternRewriter &rewriter) {
++  Block &body = op.getBody().front();
++  auto outputs = body.getTerminator()->getOperands();
++  if (outputs.empty() || outputs.size() > 2 ||
++      llvm::any_of(outputs, [&](Value v) { return v.getParentBlock() != &body; }) ||
++      !outputs[0].getDefiningOp<mlir::stablehlo::MaxOp>() ||
++      (outputs.size() == 2 &&
++       !outputs[1].getDefiningOp<mlir::stablehlo::SelectOp>())) {
++    return failure();
++  }
++  // Only lift elementwise operations whose operands are local to the body.
++  for (Operation &inner : body.without_terminator()) {
++    if (!isa<mlir::stablehlo::CompareOp, mlir::stablehlo::SelectOp,
++             mlir::stablehlo::AndOp, mlir::stablehlo::OrOp,
++             mlir::stablehlo::NotOp, mlir::stablehlo::MaxOp>(inner) ||
++        llvm::any_of(inner.getOperands(), [&](Value v) {
++          return v.getParentBlock() != &body;
++        })) {
++      return failure();
++    }
++  }
++
++  auto combine = [&](ValueRange lhs, ValueRange rhs) {
++    IRMapping mapping;
++    mapping.map(body.getArguments().take_front(lhs.size()), lhs);
++    mapping.map(body.getArguments().drop_front(lhs.size()), rhs);
++    auto shape = cast<RankedTensorType>(lhs.front().getType()).getShape();
++    for (Operation &inner : body.without_terminator()) {
++      Value value = rewriter.clone(inner, mapping)->getResult(0);
++      value.setType(cast<RankedTensorType>(value.getType()).clone(shape));
++    }
++    return llvm::map_to_vector(outputs,
++                               [&](Value v) { return mapping.lookup(v); });
++  };
++
++  Location loc = op.getLoc();
++  auto inputs = adaptor.getInputs();
++  auto inits = adaptor.getInitValues();
++  auto target = cast<RankedTensorType>(op.getResult(0).getType()).getShape();
++  SmallVector<Value> values;
++  if constexpr (std::is_same_v<Op, mlir::stablehlo::ReduceWindowOp>) {
++    if (auto attr = adaptor.getBaseDilationsAttr();
++        attr && llvm::any_of(attr.asArrayRef(),
++                             [](int64_t d) { return d != 1; })) {
++      return failure();
++    }
++    PoolWindow window(adaptor.getWindowDimensions(),
++                      adaptor.getWindowStridesAttr(), adaptor.getPaddingAttr(),
++                      adaptor.getWindowDilationsAttr());
++    values = window.reduce(rewriter, loc, inputs, inits, target, combine);
++  } else {
++    auto input = cast<RankedTensorType>(inputs.front().getType());
++    SmallVector<int64_t> shape(input.getShape()), sizes(input.getRank(), 1);
++    for (int64_t d : op.getDimensions()) {
++      sizes[d] = shape[d];
++      shape[d] = 1;
++    }
++    values =
++        PoolWindow(sizes).reduce(rewriter, loc, inputs, inits, shape, combine);
++    for (auto [value, type] : llvm::zip(values, op.getResultTypes())) {
++      value = rewriter.create<mlir::stablehlo::ReshapeOp>(loc, type, value);
++    }
++  }
++  if (values.empty()) {
++    return failure();
++  }
++
++  // Even an unpadded window must combine with its initial values. The
++  // lowest finite float wins over -inf.
++  SmallVector<Value> initial;
++  for (Value init : inits) {
++    auto type = cast<RankedTensorType>(init.getType()).clone(target);
++    initial.push_back(rewriter.create<mlir::stablehlo::BroadcastInDimOp>(
++        loc, type, init, rewriter.getDenseI64ArrayAttr({})));
++  }
++  rewriter.replaceOp(op, combine(initial, values));
++  return success();
++}
++
+ // Helper function to find the TTIR constant defining op by traversing through
+ // operations that preserve constant semantics (ReshapeOp, BroadcastOp, and
+ // TypecastOp).
+@@ -321,6 +475,9 @@
+         }
+         replaceUsedValues<ttir::MinOp>(srcOp, *input, rewriter);
+         return matchAndRewriteInternalArgMin(srcOp, *input, rewriter);
++      }
++      if (succeeded(lowerMaxPoolSlices(srcOp, adaptor, rewriter))) {
++        return success();
+       }
+       return matchAndRewriteSeparable(srcOp, adaptor, rewriter);
+     }
+@@ -3639,6 +3796,11 @@
+     // Validate init values.
+     std::optional<llvm::SmallVector<TypicalInitReductionValue>> initValues =
+         extractInitValues(srcOp);
++    // The native path requires an identity init and independent reducers.
++    if ((!initValues || srcOp.getInputs().size() == 2) &&
++        succeeded(lowerMaxPoolSlices(srcOp, adaptor, rewriter))) {
++      return success();
++    }
+     if (!initValues) {
+       return rewriter.notifyMatchFailure(
+           srcOp, "Failed to extract constant init values.");
+@@ -3755,5 +3917,19 @@
+         replaceWithCumulativeReduction(srcOp, adaptor, extremum->first,
+                                        extremum->second, rewriter);
+         return success();
++      }
++
++      // Keep exact, unpadded native pooling. TTNN max pooling otherwise
++      // rounds through bfloat16 or pads with zero for large padding.
++      if (isa<mlir::stablehlo::MaxOp>(reductionOps[0])) {
++        Type elem = firstInputType.getElementType();
++        bool exact = elem.isBF16() ||
++                     (elem.isInteger() && elem.getIntOrFloatBitWidth() <= 8);
++        bool padded = llvm::any_of(padding.asArrayRef(),
++                                   [](int64_t p) { return p != 0; });
++        if ((!exact || padded || (*initValues)[0] != NEG_INF) &&
++            succeeded(lowerMaxPoolSlices(srcOp, adaptor, rewriter))) {
++          return success();
++        }
+       }
+     }
+@@ -5571,6 +5747,26 @@
+         getPool2DLayout(operandType.getShape(), windowDims.asArrayRef(),
+                         windowStrides.asArrayRef(), unitDilations,
+                         padding.asArrayRef());
++    // Native pooling returns indices into an explicitly padded tensor for
++    // large pads, and cannot represent three active dimensions. Carry flat
++    // input indices through the same slices as the maxima in these cases.
++    bool largePad = false;
++    for (size_t d = 0; d < windowDims.size(); ++d) {
++      largePad |= padding[2 * d] > windowDims[d] / 2 ||
++                  padding[2 * d + 1] > windowDims[d] / 2;
++    }
++    if ((!layout || largePad) &&
++        direction == mlir::stablehlo::ComparisonDirection::GE &&
++        isa<FloatType>(operandType.getElementType()) &&
++        operandType.getRank() <= 5) {
++      auto reduction = getReduceTypeFromRegion(srcOp.getScatter());
++      if (reduction && *reduction == ttcore::ReduceType::Sum) {
++        PoolWindow window(windowDims.asArrayRef(), windowStrides, padding_);
++        if (succeeded(scatterPoolSlices(srcOp, window, fullTensor, rewriter))) {
++          return success();
++        }
++      }
++    }
+     if (!layout) {
+       return rewriter.notifyMatchFailure(
+           srcOp, "Expected a static rank 2-5 pooling layout with at most two "
+@@ -5713,4 +5909,68 @@
+ private:
++  LogicalResult scatterPoolSlices(mlir::stablehlo::SelectAndScatterOp op,
++                                  const PoolWindow &window, Value full,
++                                  ConversionPatternRewriter &rewriter) const {
++    Location loc = op.getLoc();
++    auto input = cast<RankedTensorType>(op.getOperand().getType());
++    auto output = cast<RankedTensorType>(op.getSource().getType());
++    // Every output must have a real input to scatter to.
++    if (!window.supported(input, output.getShape()) ||
++        input.getNumElements() >= std::numeric_limits<int32_t>::max()) {
++      return failure();
++    }
++    for (auto [i, pad] : llvm::enumerate(window.padding)) {
++      if (pad >= window.sizes[i / 2]) {
++        return failure();
++      }
++    }
++
++    auto i32 = rewriter.getI32Type();
++    int64_t n = input.getNumElements();
++    auto flat = RankedTensorType::get({n}, i32);
++    Value indices = rewriter.create<ttir::ArangeOp>(loc, flat, 0, n, 1, 0);
++    indices = generateReshape(indices, input.clone(i32), rewriter, "_indices");
++
++    auto scalar = [&](TypedAttr value) -> Value {
++      auto type = RankedTensorType::get({}, value.getType());
++      return rewriter.create<ttir::ConstantOp>(
++          loc, type, DenseElementsAttr::get(type, value));
++    };
++    auto negInf = scalar(rewriter.getFloatAttr(
++        input.getElementType(), -std::numeric_limits<float>::infinity()));
++    // A real -inf ties the padding. Prefer the lowest real input index.
++    auto sentinel = scalar(
++        rewriter.getI32IntegerAttr(std::numeric_limits<int32_t>::max()));
++    auto select = [&](ValueRange a, ValueRange b) {
++      auto type = cast<RankedTensorType>(a[0].getType());
++      auto pred = type.clone(rewriter.getI1Type());
++      auto idx = type.clone(i32);
++      Value gt = rewriter.create<ttir::GreaterThanOp>(loc, pred, a[0], b[0]);
++      Value eq = rewriter.create<ttir::EqualOp>(loc, pred, a[0], b[0]);
++      Value first = rewriter.create<ttir::MinimumOp>(loc, idx, a[1], b[1]);
++      Value winner = rewriter.create<ttir::WhereOp>(loc, idx, gt, a[1], b[1]);
++      Value index = rewriter.create<ttir::WhereOp>(loc, idx, eq, first, winner);
++      Value value = rewriter.create<ttir::WhereOp>(loc, type, gt, a[0], b[0]);
++      return SmallVector<Value>{value, index};
++    };
++    auto pooled = window.reduce(rewriter, loc, {op.getOperand(), indices},
++                                {negInf, sentinel}, output.getShape(), select);
++
++    auto rows = [&](Value v) -> Value {
++      auto type = cast<RankedTensorType>(v.getType());
++      return generateReshape(v, type.clone({1, type.getNumElements(), 1, 1}),
++                             rewriter, "_flatten");
++    };
++    Value dest = rows(full);
++    Value scattered = rewriter.create<ttir::ScatterOp>(
++        loc, dest.getType(), dest, rows(pooled[1]), rows(op.getSource()),
++        rewriter.getI32IntegerAttr(1),
++        ttcore::ReduceTypeAttr::get(rewriter.getContext(),
++                                    ttcore::ReduceType::Sum));
++    rewriter.replaceOp(
++        op, generateReshape(scattered, input, rewriter, "_restore"));
++    return success();
++  }
++
+   RankedTensorType getNHWFlattenedType(RankedTensorType unflattenedType) const {
+     llvm::ArrayRef<int64_t> shape = unflattenedType.getShape();
+     assert(shape.size() == 4 && "Expected 4D NHWC tensor");
+diff --git a/lib/Dialect/TTNN/Transforms/Workarounds/Decomposition/PadHighDimRewritePattern.cpp b/lib/Dialect/TTNN/Transforms/Workarounds/Decomposition/PadHighDimRewritePattern.cpp
+--- a/lib/Dialect/TTNN/Transforms/Workarounds/Decomposition/PadHighDimRewritePattern.cpp
++++ b/lib/Dialect/TTNN/Transforms/Workarounds/Decomposition/PadHighDimRewritePattern.cpp
+@@ -81,5 +81,6 @@
+   auto padReduced = ttir_to_ttnn::utils::generatePad(
+       reshapeDown.getResult(), reducedPadding, rewriter,
+       ttmlir::utils::appendLocationSuffix(srcOp.getLoc(), "_pad"));
++  padReduced.setValueAttr(srcOp.getValueAttr());
+-
++
+   // Reshape back to original rank, restoring non-padded dim sizes.
