@@ -78,6 +78,16 @@ TEST_F(WideIntTest, RejectsInvalidViewsAndOpcodes) {
     EXPECT_EQ(copy({3, {0}}).cpu().to_vector<int64_t>(), (std::vector<int64_t>{4, 4, 4}));
 }
 
+TEST(WideIntLayout, EmptyRowMajorTensors) {
+    for (auto dtype : {DataType::INT64, DataType::UINT64}) {
+        for (const auto& shape : {ttnn::Shape({0, 5}), ttnn::Shape({5, 0})}) {
+            const TensorSpec spec(shape, TensorLayout(dtype, PageConfig(Layout::ROW_MAJOR), {}));
+            ASSERT_EQ(spec.compute_page_size_bytes(), sizeof(uint64_t));
+            EXPECT_EQ(spec.compute_packed_buffer_size_bytes(), 0u);
+        }
+    }
+}
+
 TEST_F(WideIntTest, Int64RoundTripsRowMajorAndTiled) {
     for (Layout layout : {Layout::ROW_MAJOR, Layout::TILE}) {
         const auto values = random_int64(3 * 37, 1);
