@@ -17,19 +17,20 @@ def compile_and_run(fn, tmp_path, opt_level, *args):
 
 
 def grouped_norm(x32, w):
-    # The hyper-connection norm as sglang-jax writes it: the flat [T, 4 * 2560]
+    # The hyper-connection norm as sglang-jax writes it: the flat [T, 4 * width]
     # streams normalized per stream, scaled per element.
-    grouped = x32.reshape(1, 4, 2560)
+    grouped = x32.reshape(1, 4, -1)
     variance = jnp.mean(jnp.square(grouped), axis=-1, keepdims=True)
     normed = (grouped * jax.lax.rsqrt(variance + 1e-6)).reshape(x32.shape)
     return normed * (1.0 + w)
 
 
 @pytest.mark.parametrize("opt_level", ["O0", "O1"])
-def test_norm_of_upcast_matches_fp32_input(tmp_path, opt_level):
+@pytest.mark.parametrize("width", [97, 17, 1024, 2560, 4097])
+def test_norm_of_upcast_matches_fp32_input(tmp_path, opt_level, width):
     rng = np.random.default_rng(0)
-    x = (rng.normal(size=(1, 10240)) * 3).astype(jnp.bfloat16)
-    w = (0.1 * rng.normal(size=(10240,))).astype(np.float32)
+    x = (rng.normal(size=(1, 4 * width)) * 3).astype(jnp.bfloat16)
+    w = (0.1 * rng.normal(size=(4 * width,))).astype(np.float32)
     folded, ir = compile_and_run(lambda x, w: grouped_norm(x.astype(jnp.float32), w), tmp_path / "bf16", opt_level, x, w)
     assert "ttnn.rms_norm" in ir
     assert "ttnn.typecast" not in ir
