@@ -129,10 +129,26 @@ public:
           loc, type.clone(paddedShape), input,
           rewriter.getDenseI32ArrayAttr(padding), rewriter.getF32FloatAttr(0.0));
     }
-    Value weight = toF32(adaptor.getWeight()); // [channels, 1, taps]
     auto inputType = mlir::cast<RankedTensorType>(input.getType());
     const int64_t channels = inputType.getDimSize(channelDim);
     const int64_t outLength = resultType.getDimSize(lengthDim);
+
+    // The taps as rows, [taps, channels]: a tap is then a row of the weight.
+    // Taken from the [channels, 1, taps] weight, a tap is a column, which a
+    // slice gathers element by element from every tile row and a reshape to
+    // the channels' dimension reorders element by element again: ~1.4 ms per
+    // Qwen4 decode step for one 8192-channel, 4-tap convolution, against one
+    // transpose here. The weight is a runtime input, so this runs every call.
+    Value weight = adaptor.getWeight();
+    auto weightType = mlir::cast<RankedTensorType>(weight.getType());
+    weight = rewriter.create<ttir::ReshapeOp>(
+        loc, weightType.clone({channels, shape->taps}), weight,
+        rewriter.getI32ArrayAttr({static_cast<int32_t>(channels),
+                                  static_cast<int32_t>(shape->taps)}));
+    weight = rewriter.create<ttir::PermuteOp>(
+        loc, weightType.clone({shape->taps, channels}), weight,
+        SmallVector<int64_t>{1, 0});
+    weight = toF32(weight);
 
     // A tap broadcasts over everything but the channels.
     SmallVector<int64_t> tapShape(3, 1);
@@ -147,9 +163,9 @@ public:
       ends[lengthDim] = static_cast<int32_t>(k * shape->dilation + outLength);
       Value window = slice(input, begins, ends);
 
-      Value tap = slice(weight, {0, 0, static_cast<int32_t>(k)},
-                        {static_cast<int32_t>(channels), 1,
-                         static_cast<int32_t>(k + 1)});
+      Value tap = slice(weight, {static_cast<int32_t>(k), 0},
+                        {static_cast<int32_t>(k + 1),
+                         static_cast<int32_t>(channels)});
       tap = rewriter.create<ttir::ReshapeOp>(
           loc, tapType, tap,
           rewriter.getI32ArrayAttr(llvm::to_vector_of<int32_t>(tapShape)));
