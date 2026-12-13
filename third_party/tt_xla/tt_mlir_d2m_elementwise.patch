@@ -798,3 +798,284 @@ diff --git a/lib/Target/TTKernel/TTKernelToCpp.cpp b/lib/Target/TTKernel/TTKerne
  
      const auto &headerMap = getCalleeToHeadersMap();
  
+diff --git a/include/ttmlir/Dialect/D2M/Transforms/InsertDstRegisterAccess/Shared.h b/include/ttmlir/Dialect/D2M/Transforms/InsertDstRegisterAccess/Shared.h
+--- a/include/ttmlir/Dialect/D2M/Transforms/InsertDstRegisterAccess/Shared.h
++++ b/include/ttmlir/Dialect/D2M/Transforms/InsertDstRegisterAccess/Shared.h
+@@ -156,6 +156,12 @@
+   void deallocateIntermediate(unsigned id);
+   void deallocateAllButFirstInput();
+ 
++  // A multi-operand op whose operands are not all loaded by it (some are
++  // results of earlier ops in DST): keep `keep` as the current slice and free
++  // every other slot in `operandSlots` (entries < 0 are ignored). Inputs of
++  // other ops stay allocated.
++  void foldOperandsInto(int64_t keep, ArrayRef<int64_t> operandSlots);
++
+ private:
+   unsigned dstSliceCapacity = 0;
+   std::optional<unsigned> currSliceIndex;
+diff --git a/lib/Dialect/D2M/Transforms/InsertDstRegisterAccess/Scheduled.cpp b/lib/Dialect/D2M/Transforms/InsertDstRegisterAccess/Scheduled.cpp
+--- a/lib/Dialect/D2M/Transforms/InsertDstRegisterAccess/Scheduled.cpp
++++ b/lib/Dialect/D2M/Transforms/InsertDstRegisterAccess/Scheduled.cpp
+@@ -71,6 +71,12 @@
+     const unsigned inputSliceStride =
+         static_cast<unsigned>(computeOp.getDstInputSliceStride());
+ 
++    // The DST slot of each DST operand, in operand order: a slot loaded here,
++    // or the slot an earlier compute op of this region left its result in
++    // (e.g. a tile_bcast, which reads its input from the CB). -1: unknown.
++    SmallVector<int64_t, 4> dstOperandSlots;
++    bool anyIntermediateOperand = false;
++
+     for (int64_t operandIdx : computeOp.getOperandsLoadFromDstRegister()) {
+       if (computeOp.isScalarOperand(operandIdx)) {
+         continue;
+@@ -81,16 +87,26 @@
+       Value operand = computeOp->getOperand(operandIdx);
+       if (auto affineLoad = operand.getDefiningOp<affine::AffineLoadOp>();
+           affineLoad && notDstMemspace(affineLoad)) {
++        const unsigned slot =
++            dstAllocator.allocateInputStrided(inputSliceStride);
++        dstOperandSlots.push_back(slot);
+         collectDstLoadWithAccumAnalysis(
+             affineLoad, operandIdx, carriedOutputRegions, accumOperandIndices,
+-            copyInfos, dstAllocator.allocateInputStrided(inputSliceStride),
+-            outermostInnerComputeLoop, noAccumGuardForLoads);
++            copyInfos, slot, outermostInnerComputeLoop, noAccumGuardForLoads);
+       } else if (auto memrefLoad = operand.getDefiningOp<memref::LoadOp>();
+                  memrefLoad && notDstMemspace(memrefLoad)) {
++        const unsigned slot =
++            dstAllocator.allocateInputStrided(inputSliceStride);
++        dstOperandSlots.push_back(slot);
+         collectDstLoadWithAccumAnalysis(
+             memrefLoad, operandIdx, carriedOutputRegions, accumOperandIndices,
+-            copyInfos, dstAllocator.allocateInputStrided(inputSliceStride),
+-            outermostInnerComputeLoop, noAccumGuardForLoads);
++            copyInfos, slot, outermostInnerComputeLoop, noAccumGuardForLoads);
++      } else if (auto it = dstIntermediates.find(operand.getDefiningOp());
++                 it != dstIntermediates.end()) {
++        dstOperandSlots.push_back(it->second.dstSlice);
++        anyIntermediateOperand = true;
++      } else {
++        dstOperandSlots.push_back(-1);
+       }
+     }
+ 
+@@ -148,8 +164,15 @@
+         } else if (numLoads >= 2) {
+           TT_assertv(!dstAllocator.didStoreToDst(),
+                      "Multiple stores from last op to dst not supported");
+-          dstSliceIndex = dstAllocator.getFirstInputSliceIndex();
+-          dstAllocator.deallocateAllButFirstInput();
++          if (anyIntermediateOperand && dstOperandSlots.front() >= 0) {
++            // An operand is an earlier op's result: the inputs loaded here are
++            // not all of the operands, so fold into operand 0's slot.
++            dstSliceIndex = dstOperandSlots.front();
++            dstAllocator.foldOperandsInto(dstSliceIndex, dstOperandSlots);
++          } else {
++            dstSliceIndex = dstAllocator.getFirstInputSliceIndex();
++            dstAllocator.deallocateAllButFirstInput();
++          }
+           dstAllocator.setStoreToDst();
+         } else {
+           TT_assertv(!dstAllocator.didStoreToDst(),
+@@ -180,8 +203,13 @@
+         if (overwriteInput) {
+           allocatedIndex = dstAllocator.getCurrSliceIndex();
+         } else if (numLoads >= 2) {
+-          allocatedIndex = dstAllocator.getFirstInputSliceIndex();
+-          dstAllocator.deallocateAllButFirstInput();
++          if (anyIntermediateOperand && dstOperandSlots.front() >= 0) {
++            allocatedIndex = dstOperandSlots.front();
++            dstAllocator.foldOperandsInto(allocatedIndex, dstOperandSlots);
++          } else {
++            allocatedIndex = dstAllocator.getFirstInputSliceIndex();
++            dstAllocator.deallocateAllButFirstInput();
++          }
+         } else {
+           allocatedIndex = dstAllocator.allocateOutput();
+         }
+diff --git a/lib/Dialect/D2M/Transforms/InsertDstRegisterAccess/Shared.cpp b/lib/Dialect/D2M/Transforms/InsertDstRegisterAccess/Shared.cpp
+--- a/lib/Dialect/D2M/Transforms/InsertDstRegisterAccess/Shared.cpp
++++ b/lib/Dialect/D2M/Transforms/InsertDstRegisterAccess/Shared.cpp
+@@ -23,6 +23,7 @@
+ #include "llvm/ADT/STLExtras.h"
+ #include "llvm/Support/Debug.h"
+ #include "llvm/Support/DebugLog.h"
++#include "llvm/Support/ErrorHandling.h"
+ 
+ #include <algorithm>
+ #include <type_traits>
+@@ -272,6 +273,27 @@
+   currSliceIndex = firstInput;
+ }
+ 
++void DstSliceAllocator::foldOperandsInto(int64_t keep,
++                                         ArrayRef<int64_t> operandSlots) {
++  TT_assertv(keep >= 0, "No dst slice to fold into");
++  for (int64_t slot : operandSlots) {
++    if (slot < 0 || slot == keep) {
++      continue;
++    }
++    const unsigned id = static_cast<unsigned>(slot);
++    TT_assertv(!llvm::is_contained(scratchSlots, id),
++               "Cannot fold away a DST scratch slice");
++    llvm::erase(inputStack, id);
++    if (!llvm::is_contained(sliceStack, id)) {
++      sliceStack.push_back(id);
++    }
++    debugDumpDstSliceAllocator("== FOLD: FREE OPERAND ==", sliceStack,
++                               inputStack, scratchSlots, id);
++  }
++  llvm::erase(inputStack, static_cast<unsigned>(keep));
++  currSliceIndex = static_cast<unsigned>(keep);
++}
++
+ void DstSliceAllocator::initSliceStack() {
+   TT_assert((dstSliceCapacity > 0u && dstSliceCapacity <= 16u));
+ 
+@@ -761,8 +783,15 @@
+   }
+ 
+   auto [elementType, maxDstSlice] = inferDstInfoFromAllAccesses(copyInfos);
+-  TT_assertv(maxDstSlice < static_cast<int64_t>(dstCapacity),
+-             "Insufficient DST capacity for all operands.");
++  // libtt: a release build compiles TT_assertv out, and a slice past the
++  // capacity then lands in the DST half the packer is reading: wrong tiles
++  // instead of an error.
++  if (maxDstSlice >= static_cast<int64_t>(dstCapacity)) {
++    llvm::report_fatal_error(llvm::Twine("D2M: DST slice ") +
++                             llvm::Twine(maxDstSlice) +
++                             " is past the DST capacity of " +
++                             llvm::Twine(dstCapacity) + " tiles");
++  }
+   SmallVector<int64_t> dstShape({static_cast<int64_t>(dstCapacity)});
+   MemRefType dstType =
+       MemRefType::get(dstShape, elementType,
+diff --git a/lib/Dialect/D2M/Utils/DstRegisterAnalysis.cpp b/lib/Dialect/D2M/Utils/DstRegisterAnalysis.cpp
+--- a/lib/Dialect/D2M/Utils/DstRegisterAnalysis.cpp
++++ b/lib/Dialect/D2M/Utils/DstRegisterAnalysis.cpp
+@@ -12,6 +12,7 @@
+ #include "ttmlir/Utils.h"
+ 
+ #include "mlir/Dialect/Linalg/IR/Linalg.h"
++#include "llvm/ADT/SmallPtrSet.h"
+ #include "llvm/Support/ErrorHandling.h"
+ 
+ #include <limits>
+@@ -71,6 +72,34 @@
+   return execClass;
+ }
+ 
++// libtt: the DST slices an SFPU linalg op holds per tile: one for each tile
++// it loads into DST (block arguments and other non-compute values) and one for
++// each result an op does not write over its operand (getDstRegInPlace). An f32
++// binary op with a broadcast operand holds three (the broadcast tile, the other
++// input and the result), more than the input + output that "half of DST"
++// assumes: with f32's 4 logical tiles, chunks of 2 put the third slice into
++// the half the packer was still reading, and every 4th tile of a 4-tile shard
++// came out wrong.
++static int64_t countSfpuDstSlicesPerTile(linalg::GenericOp op) {
++  llvm::SmallPtrSet<Value, 4> loaded;
++  int64_t results = 0;
++  op.getRegion().walk([&](OperandLoadStoreRegisterOpInterface computeOp) {
++    for (int64_t operandIdx : computeOp.getOperandsLoadFromDstRegister()) {
++      if (computeOp.isScalarOperand(operandIdx)) {
++        continue;
++      }
++      Value operand = computeOp->getOperand(operandIdx);
++      if (!operand.getDefiningOp<OperandLoadStoreRegisterOpInterface>()) {
++        loaded.insert(operand);
++      }
++    }
++    if (!computeOp.getDstRegInPlace()) {
++      results += computeOp->getNumResults();
++    }
++  });
++  return static_cast<int64_t>(loaded.size()) + results;
++}
++
+ static std::optional<int64_t>
+ getMaxDstTilesForLinalgOp(linalg::GenericOp op,
+                           unsigned maxDstPhysicalSizeTiles) {
+@@ -101,10 +130,17 @@
+   // SFPU ops only get half of DST, and whatever is left is split evenly because
+   // every output must be resident simultaneously.
+   int64_t coResidentTiles = op.getOutputs().size();
+-  int64_t tilesOnHW =
+-      (classifyLinalgExecutionClass(op) == DstExecutionClass::FPU)
+-          ? static_cast<int64_t>(dstLogicalSizeTiles)
+-          : static_cast<int64_t>(dstLogicalSizeTiles) / 2;
++  if (classifyLinalgExecutionClass(op) == DstExecutionClass::SFPU) {
++    // libtt: size SFPU chunks by the slices the op holds per tile, at least
++    // the input + output per output the halving below stands for.
++    const int64_t slicesPerTile =
++        std::max(2 * coResidentTiles, countSfpuDstSlicesPerTile(op));
++    if (static_cast<int64_t>(dstLogicalSizeTiles) < slicesPerTile) {
++      return std::nullopt;
++    }
++    return static_cast<int64_t>(dstLogicalSizeTiles) / slicesPerTile;
++  }
++  int64_t tilesOnHW = static_cast<int64_t>(dstLogicalSizeTiles);
+   if (tilesOnHW < coResidentTiles) {
+     return std::nullopt;
+   }
+diff --git a/lib/Dialect/TTIR/Transforms/MultiDeviceTensorAnnotation.cpp b/lib/Dialect/TTIR/Transforms/MultiDeviceTensorAnnotation.cpp
+--- a/lib/Dialect/TTIR/Transforms/MultiDeviceTensorAnnotation.cpp
++++ b/lib/Dialect/TTIR/Transforms/MultiDeviceTensorAnnotation.cpp
+@@ -30,6 +30,12 @@
+     assert(valueTensorMeshAttr == tensorMeshAttr && "MeshAttr mismatch");
+     return;
+   }
++  // A value that already has a layout (a TTNN module lowered before D2M runs
++  // this pass on it) keeps it: retyping a block argument would leave the
++  // function's signature out of step.
++  if (type.getEncoding()) {
++    return;
++  }
+   mlir::Type elementType = type.getElementType();
+   llvm::ArrayRef<int64_t> shape = type.getShape();
+   value.setType(
+diff --git a/lib/Dialect/TTNN/Pipelines/TTNNPipelines.cpp b/lib/Dialect/TTNN/Pipelines/TTNNPipelines.cpp
+--- a/lib/Dialect/TTNN/Pipelines/TTNNPipelines.cpp
++++ b/lib/Dialect/TTNN/Pipelines/TTNNPipelines.cpp
+@@ -525,7 +525,11 @@
+                "Optimizer "
+                "enabled. Automatically enabling Optimizer as a dependency.\n";
+       }
+-      options.optimizerPassEnabled = true;
++      // LIBTT_D2M_NO_OPTIMIZER=1 keeps the optimizer off (an experiment: D2M
++      // subgraphs compile without it).
++      if (!std::getenv("LIBTT_D2M_NO_OPTIMIZER")) {
++        options.optimizerPassEnabled = true;
++      }
+       devicePm.addPass(tt::ttnn::createTTNNCreateD2MSubgraphs());
+     }
+ 
+diff --git a/lib/Dialect/TTIR/Transforms/PredicateTypeAlignment.cpp b/lib/Dialect/TTIR/Transforms/PredicateTypeAlignment.cpp
+--- a/lib/Dialect/TTIR/Transforms/PredicateTypeAlignment.cpp
++++ b/lib/Dialect/TTIR/Transforms/PredicateTypeAlignment.cpp
+@@ -126,6 +126,23 @@
+                       agreesWith(rhsElemType, firstNonI1) &&
+                       agreesWith(resultElemType, firstNonI1);
+ 
++    // libtt: operands of one type and a result of another (f32 >= f32 -> bf16,
++    // si32 != si32 -> bf16, f32 + f32 -> bf16): compute in the operands' type
++    // and cast the result, as TTNN does. Casting the operands to the result
++    // type compared f32 values at bf16 precision and si32 values above 256
++    // inexactly (token ids and positions).
++    if (!typesAgree && lhsElemType == rhsElemType &&
++        !lhsElemType.isInteger(1) && !resultElemType.isInteger(1)) {
++      mlir::OperationState state(op->getLoc(), op->getName().getStringRef());
++      state.addOperands({op->getOperand(0), op->getOperand(1)});
++      state.addAttributes(op->getAttrs());
++      state.addTypes(buildTensorWithElementType(resultType, lhsElemType));
++      mlir::Operation *newOp = rewriter.create(state);
++      rewriter.replaceOpWithNewOp<TypecastOp>(op, resultType,
++                                              newOp->getResult(0));
++      return mlir::success();
++    }
++
+     Type targetElemType;
+     if (typesAgree) {
+       targetElemType = firstNonI1;

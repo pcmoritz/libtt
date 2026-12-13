@@ -199,3 +199,119 @@ def test_shapes(shape, trace, tmp_path):
     assert generics >= 1
     x, y, z = as_f64(args)
     check(got, [np.tanh(x) * y + z], BF16_TOL)
+
+
+# A binary op whose two operands both come from earlier ops of the generic (a
+# column and a row broadcast, which read their tiles straight from the CBs)
+# left the DST allocator with no loaded input to fold into: an outer sum of
+# int32 positions crashed the compiler (Qwen4-35B-A3B's prefill masks). A
+# broadcast as operand 0 with a loaded operand 1 folded into operand 1's slot.
+def test_operands_from_earlier_ops(tmp_path):
+    rng = np.random.default_rng(3)
+    a, b, c = (jnp.asarray(rng.integers(-1000, 1000, (64, 256)), jnp.int32) for _ in range(3))
+    got, generics = run_d2m(
+        lambda a, b, c: (jnp.minimum(jnp.maximum(a[:, :1] + b[:1, :] - c, 0), 700), b[:1, :] - a),
+        [a, b, c],
+        tmp_path,
+    )
+    assert generics >= 1
+    a, b, c = (np.asarray(t, np.int64) for t in (a, b, c))
+    np.testing.assert_array_equal(got[0], np.minimum(np.maximum(a[:, :1] + b[:1, :] - c, 0), 700))
+    np.testing.assert_array_equal(got[1], b[:1, :] - a)
+    x, y, z = inputs((64, 256))
+    got, generics = run_d2m(lambda x, y, z: (x[:, :1] * y[:1, :] + z, y[:1, :] - x * z), [x, y, z], tmp_path / "bf16")
+    assert generics >= 1
+    x, y, z = as_f64([x, y, z])
+    check(got, (x[:, :1] * y[:1, :] + z, y[:1, :] - x * z), BF16_TOL)
+
+
+# An f32 binary op with a broadcast operand runs on the SFPU with three DST
+# slices per tile (the broadcast tile, the other input, the result). D2M sized
+# its chunks for two (half of f32's 4 logical tiles): chunks of 2 tiles put the
+# result past the DST half, and shards of 4 or more tiles per core came out
+# wrong: every 4th row of x * rsqrt(v + eps) for 32 rows (Qwen4-35B-A3B's
+# grouped norm with two or more requests), and columns 96.. of (1 + w) * 2.
+@pytest.mark.parametrize("rows", [4, 32, 64])
+def test_float32_broadcast_chunks(rows, tmp_path):
+    rng = np.random.default_rng(rows)
+    x = jnp.asarray(rng.uniform(-2, 2, (rows, 4, 2048)), F32).astype(BF16)
+    v = jnp.asarray(rng.uniform(0.5, 2, (rows, 4, 1)), F32).astype(BF16)
+    w = jnp.asarray(rng.uniform(-2, 2, (2048,)), F32).astype(BF16)
+    xd, vd, wd = as_f64([x, v, w])
+    f32 = lambda a: a.astype(F32)  # noqa: E731
+    cases = {
+        "norm": (
+            lambda x, v: (f32(x) * jax.lax.rsqrt(f32(v) + 1e-6)).astype(BF16),
+            [x, v],
+            xd / np.sqrt(vd + 1e-6),
+        ),
+        "weight": (lambda w: ((1 + f32(w)) * 2).astype(BF16), [w], (1 + wd) * 2),
+        "both": (
+            lambda x, v, w: (f32(x) * jax.lax.rsqrt(f32(v) + 1e-6) * (1 + f32(w))).astype(BF16),
+            [x, v, w],
+            xd / np.sqrt(vd + 1e-6) * (1 + wd),
+        ),
+    }
+    for name, (f, args, want) in cases.items():
+        got, generics = run_d2m(f, args, tmp_path / name)
+        assert generics >= 1, name
+        check(got, [want], BF16_TOL)
+
+
+# D2M's PredicateTypeAlignment cast a binary op's operands to its result type
+# when they differed: f32 >= f32 -> bf16 compared at bf16 precision (values
+# 0.2% apart came out equal) and si32 != si32 -> bf16 compared token ids and
+# positions above 256 inexactly. They now compute in the operands' type.
+def test_comparison_operand_types(tmp_path):
+    rng = np.random.default_rng(5)
+    x = rng.uniform(0.5, 2, (4, 16, 1)).astype(np.float32)
+    s = np.full((1, 1, 1), 1.5, np.float32)
+    y = (x * s * (1 + rng.choice([-1, 1], (4, 16, 16)) * 2e-3)).astype(np.float32)
+    a = rng.integers(100000, 200000, (4, 8)).astype(np.int32)
+    b = (a + rng.integers(-2, 3, (4, 8))).astype(np.int32)
+    one = np.ones((1, 1), np.int32)
+    cases = {
+        "ge": (lambda x, s, y: (y >= x * s).astype(BF16), [x, s, y], y >= x * s),
+        "gt": (lambda x, s, y: (y > x * s).astype(BF16), [x, s, y], y > x * s),
+        "ne": (lambda a, c, b: (a * c != b).astype(BF16), [a, one, b], a != b),
+        "gt_int": (lambda a, c, b: (a * c > b).astype(BF16), [a, one, b], a > b),
+    }
+    for name, (f, args, want) in cases.items():
+        got, generics = run_d2m(f, [jnp.asarray(v) for v in args], tmp_path / name)
+        assert generics >= 1, name
+        np.testing.assert_array_equal(got[0], want.astype(np.float64), err_msg=name)
+
+
+# D2M runs the TTIR multi-device annotation over the lowered TTNN program; it
+# retyped presharded arguments that already had a TTNN layout, and the
+# program's function signature no longer matched (every multi-chip program
+# with D2M on failed to compile, D2M subgraphs or not).
+def test_multi_chip_program(tmp_path):
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    devices = jax.devices("tt")
+    if len(devices) < 2:
+        pytest.skip("needs at least two devices")
+    mesh = Mesh(np.array(devices[: 2 * (len(devices) // 2)]), ("x",))
+    x, y, z = inputs((64 * mesh.size, 256))
+
+    def f(x, y, z):
+        return jax.shard_map(
+            lambda x, y, z: jax.lax.psum(x * y + z, "x") * 2 - z, mesh=mesh, in_specs=P("x"), out_specs=P("x")
+        )(x, y, z)
+
+    run = jax.jit(
+        f,
+        compiler_options={
+            "enable_create_d2m_subgraphs": "true",
+            "export_path": str(tmp_path),
+            "export_model_name": "d2m",
+            "export_tensors": "false",
+        },
+    )
+    put = lambda a: jax.device_put(a, NamedSharding(mesh, P("x")))  # noqa: E731
+    got = np.asarray(run(put(x), put(y), put(z)), np.float64)
+    xd, yd, zd = as_f64([x, y, z])
+    s = (xd * yd + zd).reshape(mesh.size, 64, 256).sum(axis=0)
+    want = np.concatenate([s * 2 - zd[i * 64 : (i + 1) * 64] for i in range(mesh.size)])
+    check([got], [want], 4 * BF16_TOL)
