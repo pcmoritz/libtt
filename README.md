@@ -90,7 +90,10 @@ bazel test //tests:jax_test_suite \
   --test_arg=-v
 ```
 
-Baseline (November 2026, v0.2.1): **1663 failed, 26110 passed, 6737 skipped.**
+On December 13, 2026, the JAX 0.11.2 suite ran against the optimized build
+of [`64a38f85`][test-baseline] on one Blackhole p150a in about 2 hours
+7 minutes. **25,963 tests passed, 1,811 failed and 6,737 skipped.** The
+command above deselected 7 tests.
 
 ## torch_tpu tests
 
@@ -108,7 +111,7 @@ from PyPI:
 bazel test //tests:torch_tpu_test_suite \
   --test_output=streamed \
   --nocache_test_results \
-  --test_timeout=7200
+  --test_timeout=18000
 ```
 
 Each test file runs in its own pytest process, with its log and JUnit XML in
@@ -126,10 +129,15 @@ Bazel gives tests a fresh home directory, so tt-metal rebuilds its kernel cache
 in every run. Add `--test_env=TT_METAL_CACHE=$HOME/.cache` to reuse
 `~/.cache/tt-metal-cache` instead.
 
-Baseline (November 2026, v0.2.1, one Blackhole p150a): **115 of 200 files
-passed; 7324 passed, 1677 failed, 14 errors, 242 skipped, 13099 subtests
-passed**, in about an hour and a half. Most failures are multi-device,
-TPU-only or dynamic-shape tests.
+On December 13, 2026, **125 of 202 files passed** on one Blackhole p150a
+with the optimized build of [`64a38f85`][test-baseline]. The suite took
+about 2 hours 2 minutes. Pytest reported **9,551 passed, 1,615 failed,
+11 errors, 244 skipped and 2 expected failures**, plus **13,126 passing
+subtests**. The host ran out of memory during
+`large_invert_non_strided_slice_test.py`, so its single test is missing
+from the pytest counts.
+
+[test-baseline]: https://github.com/pcmoritz/libtt/commit/64a38f85d0693595c2f3e811ed98f37f682f64bf
 
 ## libtt tests
 
