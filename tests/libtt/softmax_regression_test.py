@@ -36,6 +36,7 @@ def reference(x, axis):
         ((16, 70), -1),
         ((33, 70), -1),  # rows that do not fill their last tile
         ((3, 8), -1),  # a padded row in one tile, such as a router's top 8 renormalized
+        ((160, 4, 288), -1),  # nine tiles per row leave the next row halfway through the six-tile output buffer
         ((2, 289), -1),  # padded rows streamed through the input buffer in several blocks
         ((2, 1023), -1),
         ((2, 1024), -1),  # the longest fused row
@@ -52,8 +53,8 @@ def test_softmax_is_one_accurate_stable_program(dtype, offset, shape, axis, tmp_
     got = np.asarray(run(jax.device_put(x, jax.devices("tt")[0]))).astype(np.float64)
     want = reference(np.asarray(x), axis)
     if dtype == np.float32:
-        # The approximate exp alone leaves 3% here, the 19-bit subtraction 25% at offset 1000.
-        np.testing.assert_allclose(got, want, rtol=1e-2, atol=1e-4)
+        # Even with an accurate exp, 19-bit normalization loses about 1e-3.
+        np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-7)
     else:
         np.testing.assert_allclose(got, want, rtol=6e-2, atol=4e-3)
 

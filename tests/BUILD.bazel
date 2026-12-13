@@ -165,6 +165,8 @@ TORCH_TPU_SMOKE_TEST_ARGS = [
     "tests/ops_unit_test.py::OpsUnitTest::test_min_max_nan_propagation",
     "tests/ops_unit_test.py::OpsUnitTest::test_min_max_nan_selected_index",
     "tests/ops_test.py::TestOps::test_aminmax",
+    "tests/ops_test.py::TestOps::test_softmax",
+    "tests/ops_test.py::TestOps::test_safe_softmax",
     # Large int64 values in arithmetic, random ranges, overflow checks and scatter.
     "tests/ops_test.py::TestOps::test_abs",
     "tests/ops_unit_test.py::OpsUnitTest::test_arange_large_int",
