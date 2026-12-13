@@ -312,6 +312,76 @@ def test_typecast_chains(rows, tmp_path):
         check(got, [want], BF16_TOL)
 
 
+# Decode rows: one tile row of [T, 4, 2048] or [T, 8192] spreads over a
+# virtual grid of cores (it took the 8 cores of one grid row). Qwen4's
+# hyper-connection kernels, broadcasts along either axis included.
+@pytest.mark.parametrize("t", [1, 4])
+def test_decode_rows(t, tmp_path):
+    rng = np.random.default_rng(t)
+    r, up, normed = (jnp.asarray(rng.uniform(-2, 2, (t, 4, 2048)), BF16) for _ in range(3))
+    out = jnp.asarray(rng.uniform(-2, 2, (t, 2048)), BF16)
+    w = jnp.asarray(rng.uniform(-2, 2, (t, 4)), BF16)
+    flat = jnp.asarray(rng.uniform(-2, 2, (t, 8192)), F32)
+    scale = jnp.asarray(rng.uniform(-2, 2, (8192,)), BF16)
+
+    def f(r, up, normed, out, w, flat, scale):
+        gate = jax.nn.sigmoid(up.astype(F32)).astype(BF16) * normed
+        inject = 2 * jax.nn.sigmoid(w.astype(F32) / 4).astype(BF16)
+        combined = r + out[:, None, :] * inject[:, :, None]
+        scaled = (flat * (1.0 + scale.astype(F32))).astype(BF16)
+        return gate, combined, scaled
+
+    got, generics = run_d2m(f, [r, up, normed, out, w, flat, scale], tmp_path)
+    assert generics >= 2
+    r, up, normed, out, w, flat, scale = as_f64([r, up, normed, out, w, flat, scale])
+    sig = lambda x: 1 / (1 + np.exp(-x))
+    check(
+        got,
+        (sig(up) * normed, r + out[:, None, :] * (2 * sig(w / 4))[:, :, None], flat * (1 + scale)),
+        BF16_TOL,
+    )
+
+
+# Select chains: where between float values fuses with the compares that
+# feed it (PyTorch's FP4 rounding of Qwen4's K/V: one compare and where per
+# step of the E2M1 grid, then a sum).
+def test_where_chains(tmp_path):
+    x = jnp.asarray(np.random.default_rng(5).uniform(-7, 7, (1, 16, 16)), F32)
+
+    def f(x):
+        m = jnp.abs(x) * 0.5
+        q = sum(jnp.where(m > t, 0.5, 0.0) for t in (0.25, 1.25, 2.5)) + sum(
+            jnp.where(m >= t, 0.5, 0.0) for t in (0.75, 1.75, 3.5)
+        )
+        # A broadcast predicate (it stays on TTNN).
+        return q * jnp.sign(x), jnp.where(x > 0, x * 2, x - 1), jnp.where(x[:, :, :1] > 0, 1.0, x * 3)
+
+    got, generics = run_d2m(f, [x], tmp_path)
+    assert generics >= 1
+    (x,) = as_f64([x])
+    m = np.abs(x) * 0.5
+    q = sum(np.where(m > t, 0.5, 0.0) for t in (0.25, 1.25, 2.5)) + sum(np.where(m >= t, 0.5, 0.0) for t in (0.75, 1.75, 3.5))
+    np.testing.assert_array_equal(got[0], q * np.sign(x))
+    check(got[1:], (np.where(x > 0, x * 2, x - 1), np.where(x[:, :, :1] > 0, 1.0, x * 3)), F32_TOL)
+
+
+# The uniform floats a sampler draws: random bits & 0x7FFFFF | 0x3F800000.
+# uint32 circular buffers had a Float16 format: the kernel returned zeros with a
+# 32-bit DST and the input bits with a 16-bit one, and Qwen4's sampled decode
+# picked invalid tokens.
+def test_uint32_bit_patterns(tmp_path):
+    # Every 16-bit word in both halves, Float16 and BFloat16 NaNs, infinities
+    # and denormals included.
+    words = np.arange(2**16, dtype=np.uint32).reshape(32, 2048)
+    bits = np.concatenate([(words[:16] << 16) | words[16:], (words[16:] << 16) | words[:16]])
+
+    got, generics = run_d2m(
+        lambda b: (b & jnp.uint32(0x7FFFFF)) | jnp.uint32(0x3F800000), [jnp.asarray(bits)], tmp_path
+    )
+    assert generics >= 1
+    np.testing.assert_array_equal(got[0], ((bits & 0x7FFFFF) | 0x3F800000).astype(np.float64))
+
+
 # D2M runs the TTIR multi-device annotation over the lowered TTNN program; it
 # retyped presharded arguments that already had a TTNN layout, and the
 # program's function signature no longer matched (every multi-chip program

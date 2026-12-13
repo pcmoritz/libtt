@@ -784,7 +784,7 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialec
  
  namespace mlir::tt::ttnn {
  #define GEN_PASS_DEF_TTNNCREATED2MSUBGRAPHS
-@@ -40,25 +42,92 @@
+@@ -40,31 +42,113 @@
  
    llvm::ArrayRef<FusionGroup> getFusionGroups() const { return fusionGroups; }
  
@@ -886,6 +886,51 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialec
      }
  
      if (mlir::isa<ClampTensorOp>(op)) {
+       return true;
+     }
+ 
++    // libtt: where (D2M's tile_where) choosing between float values, so
++    // select chains fuse with the compares that feed them: PyTorch's FP4
++    // rounding of Qwen4's K/V ran as seven compare kernels and seven TTNN
++    // wheres per tensor. Rank-1 integer index arithmetic stays on TTNN
++    // (TTIRToD2M crashed on [1] si32 compare -> where chains).
++    // The predicate has the result's shape: a broadcast one ([16, 1] or a
++    // scalar against [16, 128]) came out wrong (only values broadcast).
++    if (auto where = mlir::dyn_cast<WhereOp>(op)) {
++      auto type = mlir::cast<RankedTensorType>(where.getResult().getType());
++      auto predicate = mlir::cast<RankedTensorType>(where.getFirst().getType());
++      return type.getRank() >= 2 &&
++             mlir::isa<FloatType>(type.getElementType()) &&
++             predicate.getShape() == type.getShape();
++    }
++
+     return false;
+   }
+ 
+@@ -73,14 +157,20 @@
+     if (!isAllowedToBeFused(op)) {
+       return false;
+     }
++    // libtt: a result that an unfusible op reads is written out anyway, so it
++    // ends a group even when fusible ops read it too (they take it as an
++    // input). Such an op was in no group: Qwen4's normed hyper-connection
++    // input feeds a matmul's reshape and the gate kernel.
++    bool fusibleUser = false;
+     for (Value result : op->getResults()) {
+       for (Operation *user : result.getUsers()) {
+-        if (isAllowedToBeFused(user)) {
+-          return false;
++        if (!isAllowedToBeFused(user)) {
++          return true;
+         }
++        fusibleUser = true;
+       }
+     }
+-    return true;
++    return !fusibleUser;
+   }
+ 
+   void analyze(Operation *rootOp) {
 diff --git a/lib/Target/TTKernel/TTKernelToCpp.cpp b/lib/Target/TTKernel/TTKernelToCpp.cpp
 --- a/lib/Target/TTKernel/TTKernelToCpp.cpp
 +++ b/lib/Target/TTKernel/TTKernelToCpp.cpp
@@ -1421,3 +1466,83 @@ diff --git a/lib/Conversion/D2MToTTKernel/D2MToTTKernelPass.cpp b/lib/Conversion
      mlir::ConversionTarget target(getContext());
      target.addLegalDialect<BuiltinDialect>();
      target.addLegalDialect<arith::ArithDialect>();
+diff --git a/include/ttmlir/Dialect/TTCore/IR/TTCoreOpsTypes.h b/include/ttmlir/Dialect/TTCore/IR/TTCoreOpsTypes.h
+--- a/include/ttmlir/Dialect/TTCore/IR/TTCoreOpsTypes.h
++++ b/include/ttmlir/Dialect/TTCore/IR/TTCoreOpsTypes.h
+@@ -190,6 +190,12 @@
+     case DataType::Float32:
+     case DataType::BFloat16:
+     case DataType::Int32:
++    // libtt: D2M circular buffers of these tiles (a release build fell through
++    // the assert below and gave uint32 CBs a Float16 format).
++    case DataType::UInt32:
++    case DataType::UInt16:
++    case DataType::UInt8:
++    case DataType::Float16:
+     case DataType::Float8E4M3FN:
+     case DataType::Float8E5M2:
+       return tileType.getDataType();
+diff --git a/lib/Dialect/D2M/Utils/GridSelectionUtils.cpp b/lib/Dialect/D2M/Utils/GridSelectionUtils.cpp
+--- a/lib/Dialect/D2M/Utils/GridSelectionUtils.cpp
++++ b/lib/Dialect/D2M/Utils/GridSelectionUtils.cpp
+@@ -236,7 +236,12 @@
+   ttcore::MetalLayoutAttr layout =
+       mlir::cast<ttcore::MetalLayoutAttr>(tensorType.getEncoding());
+ 
+-  if (layout.getMemoryLayout() == ttcore::TensorMemoryLayout::Interleaved) {
++  // libtt: an interleaved tensor's grid only splits the work (every core reads
++  // its tiles from DRAM), so one tile row [1, N] can spread over a virtual
++  // grid too instead of the few cores of one grid row (a decode activation,
++  // [1, 64] tiles: 8 cores, 8 tiles each).
++  if (layout.getMemoryLayout() == ttcore::TensorMemoryLayout::Interleaved &&
++      physicalShape.size() != 2) {
+     return false;
+   }
+ 
+@@ -261,7 +266,17 @@
+                                               ArrayRef<int64_t> targetGrid) {
+   if (shouldImplementAsVirtualGrid(tensorType, physicalShape, targetGrid)) {
+     auto virtualGrid = computeOptimalVirtualGrid(physicalShape, targetGrid);
+-    if (!virtualGrid.empty()) {
++    // libtt: an interleaved tensor only on a few tiles per core: its CBs
++    // then hold the whole shard (a vocabulary row on 80 cores, 97 tiles each,
++    // overflowed L1; one grid row streams it).
++    constexpr int64_t kMaxInterleavedTilesPerCore = 16;
++    bool interleaved =
++        mlir::cast<ttcore::MetalLayoutAttr>(tensorType.getEncoding())
++            .getMemoryLayout() == ttcore::TensorMemoryLayout::Interleaved;
++    if (!virtualGrid.empty() &&
++        (!interleaved || ttmlir::utils::volume<int64_t>(physicalShape) <=
++                             kMaxInterleavedTilesPerCore *
++                                 ttmlir::utils::volume<int64_t>(virtualGrid))) {
+       return virtualGrid;
+     }
+   }
+diff --git a/lib/Dialect/D2M/Transforms/GridSelection.cpp b/lib/Dialect/D2M/Transforms/GridSelection.cpp
+--- a/lib/Dialect/D2M/Transforms/GridSelection.cpp
++++ b/lib/Dialect/D2M/Transforms/GridSelection.cpp
+@@ -805,6 +805,24 @@
+     genericOp.emitOpError() << "grid selection failed to recreate generic op";
+     return failure();
+   }
++  // libtt: a virtual grid over DRAM-interleaved operands only (no operand
++  // carries a virtual grid mapping of its own): the generic's grid gets the
++  // virtual-to-physical maps.
++  if (newGenericOp->getGrid().getVirtToPhysicalMap().isEmpty()) {
++    llvm::SmallVector<int64_t> shape(newGenericOp->getGrid().getShape());
++    if (ttmlir::d2m::utils::grids::requiresVirtualGrid(
++            shape, effectiveTargetGridRange.shape)) {
++      auto [inverse, forward] =
++          deriveVirtualGridAttrs(shape, effectiveTargetGridRange, builder);
++      if (forward && inverse) {
++        if (auto maps = utils::getGridMapsFromVirtualGridMapping(
++                forward.getAffineMap(), inverse.getAffineMap(), shape)) {
++          newGenericOp->setGridAttr(builder.getAttr<ttcore::GridAttr>(
++              shape, maps->first, maps->second));
++        }
++      }
++    }
++  }
+ 
+   normalizeSpatialOpContainingGeneric(*newGenericOp);
+   return success();
