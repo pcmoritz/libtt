@@ -1,15 +1,17 @@
 diff --git ttnn/cpp/ttnn/operations/normalization/softmax/device/kernels/attention/compute/softmax.cpp ttnn/cpp/ttnn/operations/normalization/softmax/device/kernels/attention/compute/softmax.cpp
 --- ttnn/cpp/ttnn/operations/normalization/softmax/device/kernels/attention/compute/softmax.cpp
 +++ ttnn/cpp/ttnn/operations/normalization/softmax/device/kernels/attention/compute/softmax.cpp
-@@ -7,6 +7,7 @@
+@@ -7,6 +7,9 @@
  #include "api/compute/eltwise_binary.h"
  #include "api/compute/tile_move_copy.h"
  #include "api/compute/bcast.h"
 +#include "api/compute/eltwise_binary_sfpu.h"
++#include "ttnn/cpp/ttnn/kernel_lib/eltwise/binary/sfpu/basic.hpp"
++#include "ttnn/cpp/ttnn/kernel_lib/eltwise/broadcast/bcast.hpp"
  #include "api/compute/softmax.h"
  #include "api/compute/reduce.h"
  #include "api/dataflow/dataflow_buffer.h"
-@@ -75,6 +76,116 @@ void calc_numeric_stable(
+@@ -75,6 +78,116 @@ void calc_numeric_stable(
      dfb_out_obj.wait_front(static_cast<uint16_t>(Wt));
  }
  
@@ -126,7 +128,7 @@ diff --git ttnn/cpp/ttnn/operations/normalization/softmax/device/kernels/attenti
  // CB consumers cannot wrap mid-fifo: pops in one cycle must land exactly on fifo_limit.
  // After a partial row (Wt not a multiple of the CB capacity), rd/wr sit at that offset.
  // Push/pop `pad` tiles to complete the cycle and return pointers to the CB base.
-@@ -293,7 +404,11 @@ void kernel_main() {
+@@ -293,7 +406,11 @@ void kernel_main() {
  #ifndef NUMERIC_STABLE
          exp_tile_init<EXP_APPROX>();
  #endif
@@ -139,7 +141,7 @@ diff --git ttnn/cpp/ttnn/operations/normalization/softmax/device/kernels/attenti
          {
              if (Wt > 1) {
                  ckl::eltwise_chain(
-@@ -337,7 +452,10 @@ void kernel_main() {
+@@ -337,7 +454,10 @@ void kernel_main() {
          {
  // add numeric_stable
  // fuse exp with sub tiles
@@ -151,6 +153,38 @@ diff --git ttnn/cpp/ttnn/operations/normalization/softmax/device/kernels/attenti
              calc_numeric_stable<dfb_in0, dfb_max_scaler, dfb_max, dfb_exps>(
                  dfb_in0_obj, dfb_max_scaler_obj, dfb_max_obj, dfb_exps_obj, Wt, ndst);
  #else
+@@ -402,5 +522,10 @@ void kernel_main() {
+             dfb_sum_scaler,
+             dfb_recipsumexps,
++#ifdef EXACT_FP32_STABLE
++            ckl::ReduceInputPolicy::WaitUpfrontNoPop, ckl::ReduceDataFormatReconfigMode::INPUT_AND_OUTPUT,
++            ReduceFp32Mode::Accurate>(
++#else
+             compute_kernel_lib::ReduceInputPolicy::WaitUpfrontNoPop>(
++#endif
+             dfb_exps_obj,
+             dfb_sum_scaler_obj,
+@@ -424,7 +549,20 @@ void kernel_main() {
+         pack_init(dfb_out0);  // Quasar: retarget the packer to the output (see calc_numeric_stable)
+ #endif
++#ifdef EXACT_FP32_STABLE
++        // Keep both factors out of the 19-bit source registers during normalization.
++        constexpr auto exps = ckl::input(
++            dfb_exps, ckl::WaitPolicy::Upfront, ckl::PopPolicy::AtEnd, ckl::InputTileMapping::Block);
++        constexpr auto inv_sum = ckl::input(dfb_recipsumexps, ckl::WaitPolicy::Upfront, ckl::PopPolicy::AtEnd);
++        ckl::eltwise_chain(
++            ckl::IterationShape::tiles(Wt).block_size(ndst),
++            ckl::CopyTile<exps>{dfb_exps_obj},
++            ckl::UnaryBcast<ckl::BroadcastDim::Col, inv_sum, ckl::Dst::D1>{dfb_recipsumexps_obj},
++            ckl::MulBinary<>{},
++            ckl::PackTile<ckl::output(dfb_out0, ckl::ReservePolicy::PerBlockSize, ckl::PushPolicy::PerBlockSize)>{dfb_out0_obj});
++#else
+         ckl::mul<
+             ckl::input(dfb_exps, ckl::WaitPolicy::Upfront, ckl::PopPolicy::AtEnd, ckl::InputTileMapping::Block),
+             ckl::input(dfb_recipsumexps, ckl::BroadcastDim::Col, ckl::WaitPolicy::Upfront, ckl::PopPolicy::AtEnd),
+             ckl::output(dfb_out0, ckl::ReservePolicy::PerBlockSize, ckl::PushPolicy::PerBlockSize)>(
+             ckl::IterationShape::tiles(Wt).block_size(ndst), dfb_exps_obj, dfb_recipsumexps_obj, dfb_out0_obj);
++#endif
 diff --git ttnn/cpp/ttnn/operations/normalization/softmax/device/softmax_program_factory_attention_optimized.cpp ttnn/cpp/ttnn/operations/normalization/softmax/device/softmax_program_factory_attention_optimized.cpp
 --- ttnn/cpp/ttnn/operations/normalization/softmax/device/softmax_program_factory_attention_optimized.cpp
 +++ ttnn/cpp/ttnn/operations/normalization/softmax/device/softmax_program_factory_attention_optimized.cpp
@@ -205,7 +239,16 @@ diff --git ttnn/cpp/ttnn/operations/normalization/softmax/device/softmax_program
          add_unpack(MAX_SCALER, max_scaler_cb_data_format);
          add_unpack(SUM_SCALER, sum_scaler_cb_data_format);
          add_unpack(MASK_PADDED, tt::DataFormat::Float16_b);
-@@ -511,10 +529,10 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
+@@ -519,6 +537,6 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
+         add_unpack(SUM_SCALER, sum_scaler_cb_data_format);
+         add_unpack(MASK_PADDED, tt::DataFormat::Float16_b);
+-        add_unpack(EXPS, im_cb_data_format);
+-        add_unpack(RECIP_SUM_EXPS, acc_cb_data_format);
++        add_unpack(EXPS, im_cb_data_format, exact_mode);
++        add_unpack(RECIP_SUM_EXPS, acc_cb_data_format, exact_mode);
+         if (has_mask) {
+             add_unpack(FUSED_SCALE, tt::DataFormat::Float16_b);
+@@ -527,10 +545,10 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
              add_unpack(SCALE_MASK, im_cb_data_format);
          }
          if (attributes.numeric_stable) {
@@ -218,3 +261,26 @@ diff --git ttnn/cpp/ttnn/operations/normalization/softmax/device/softmax_program
          }
          if (use_large_kernel) {
              add_unpack(PREV_REDUCE, acc_cb_data_format);
+diff --git ttnn/cpp/ttnn/operations/normalization/softmax/softmax.cpp ttnn/cpp/ttnn/operations/normalization/softmax/softmax.cpp
+--- ttnn/cpp/ttnn/operations/normalization/softmax/softmax.cpp
++++ ttnn/cpp/ttnn/operations/normalization/softmax/softmax.cpp
+@@ -12,4 +12,5 @@
+ #include <tt_stl/assert.hpp>
+ #include "ttnn/operations/core/core.hpp"
+ #include "ttnn/operations/creation/creation.hpp"
++#include "ttnn/operations/data_movement/transpose/transpose.hpp"
+ #include "ttnn/operations/eltwise/unary/unary.hpp"
+@@ -50,3 +51,13 @@ Tensor softmax(
++    // The height kernel rounds FP32 logits and probabilities through 19-bit source registers.
++    // Transpose short columns to use the row kernel's full-precision shift and normalization.
++    if (input_tensor.dtype() == DataType::FLOAT32 && dim_calculated == rank - 2 && rank <= 4 &&
++        input_shape[-2] <= 1024 && input_tensor.layout() == Layout::TILE && !input_tensor.is_sharded() &&
++        !mem_config.is_sharded() && (!compute_kernel_config || get_fp32_dest_acc_en(compute_kernel_config))) {
++        const auto rows = ttnn::transpose(input_tensor, -2, -1);
++        const auto probs = ttnn::softmax(rows, -1, mem_config, compute_kernel_config, /*numeric_stable=*/true);
++        return ttnn::transpose(probs, -2, -1, mem_config);
++    }
++
+     // Operation
+     auto output_tensor = prim::softmax(
+         input_tensor, static_cast<int8_t>(dim_calculated), mem_config, compute_kernel_config, numeric_stable);

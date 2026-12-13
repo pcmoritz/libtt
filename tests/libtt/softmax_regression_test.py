@@ -52,8 +52,8 @@ def test_softmax_is_one_accurate_stable_program(dtype, offset, shape, axis, tmp_
     got = np.asarray(run(jax.device_put(x, jax.devices("tt")[0]))).astype(np.float64)
     want = reference(np.asarray(x), axis)
     if dtype == np.float32:
-        # The approximate exp alone leaves 3% here, the 19-bit subtraction 25% at offset 1000.
-        np.testing.assert_allclose(got, want, rtol=1e-2, atol=1e-4)
+        # Even with an accurate exp, 19-bit normalization loses about 1e-3.
+        np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-7)
     else:
         np.testing.assert_allclose(got, want, rtol=6e-2, atol=4e-3)
 
