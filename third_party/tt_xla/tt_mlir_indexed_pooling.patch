@@ -1,0 +1,26 @@
+diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
+--- a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
++++ b/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
+@@ -12442,6 +12442,11 @@
++namespace mlir::tt {
++void populateIndexedPoolingPatterns(MLIRContext *ctx, RewritePatternSet &patterns);
++} // namespace mlir::tt
++
+ static void addReduceWindowOpConversionPattern(MLIRContext *ctx,
+                                                RewritePatternSet &patterns,
+                                                TypeConverter &typeConverter) {
+   patterns.add<StableHLOToTTIRReduceWindowOpConversionPattern>(typeConverter,
+                                                                ctx);
++  mlir::tt::populateIndexedPoolingPatterns(ctx, patterns);
+ }
+diff --git a/lib/Dialect/TTNN/Transforms/Workarounds/Decomposition/PadHighDimRewritePattern.cpp b/lib/Dialect/TTNN/Transforms/Workarounds/Decomposition/PadHighDimRewritePattern.cpp
+--- a/lib/Dialect/TTNN/Transforms/Workarounds/Decomposition/PadHighDimRewritePattern.cpp
++++ b/lib/Dialect/TTNN/Transforms/Workarounds/Decomposition/PadHighDimRewritePattern.cpp
+@@ -81,6 +81,7 @@
+   auto padReduced = ttir_to_ttnn::utils::generatePad(
+       reshapeDown.getResult(), reducedPadding, rewriter,
+       ttmlir::utils::appendLocationSuffix(srcOp.getLoc(), "_pad"));
++  padReduced.setValueAttr(srcOp.getValueAttr());
+
+   // Reshape back to original rank, restoring non-padded dim sizes.
+   ArrayRef<int64_t> paddedReducedShape =
