@@ -36,6 +36,7 @@ def reference(x, axis):
         ((16, 70), -1),
         ((33, 70), -1),  # rows that do not fill their last tile
         ((3, 8), -1),  # a padded row in one tile, such as a router's top 8 renormalized
+        ((160, 4, 288), -1),  # nine tiles per row leave the next row halfway through the six-tile output buffer
         ((2, 289), -1),  # padded rows streamed through the input buffer in several blocks
         ((2, 1023), -1),
         ((2, 1024), -1),  # the longest fused row
