@@ -3,7 +3,7 @@ diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Co
 +++ b/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
 @@ -12442,6 +12442,11 @@
 +namespace mlir::tt {
-+void populateIndexedPoolingPatterns(MLIRContext *ctx, RewritePatternSet &patterns);
++void populateIndexedPoolingPatterns(RewritePatternSet &patterns);
 +} // namespace mlir::tt
 +
  static void addReduceWindowOpConversionPattern(MLIRContext *ctx,
@@ -11,7 +11,7 @@ diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Co
                                                 TypeConverter &typeConverter) {
    patterns.add<StableHLOToTTIRReduceWindowOpConversionPattern>(typeConverter,
                                                                 ctx);
-+  mlir::tt::populateIndexedPoolingPatterns(ctx, patterns);
++  mlir::tt::populateIndexedPoolingPatterns(patterns);
  }
 diff --git a/lib/Dialect/TTNN/Transforms/Workarounds/Decomposition/PadHighDimRewritePattern.cpp b/lib/Dialect/TTNN/Transforms/Workarounds/Decomposition/PadHighDimRewritePattern.cpp
 --- a/lib/Dialect/TTNN/Transforms/Workarounds/Decomposition/PadHighDimRewritePattern.cpp
