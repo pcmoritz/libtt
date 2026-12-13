@@ -1,0 +1,38 @@
+diff --git ttnn/cpp/ttnn/operations/data_movement/reshape_view/codegen/reshape_codegen_tile_rows_plan.cpp ttnn/cpp/ttnn/operations/data_movement/reshape_view/codegen/reshape_codegen_tile_rows_plan.cpp
+--- ttnn/cpp/ttnn/operations/data_movement/reshape_view/codegen/reshape_codegen_tile_rows_plan.cpp
++++ ttnn/cpp/ttnn/operations/data_movement/reshape_view/codegen/reshape_codegen_tile_rows_plan.cpp
+@@ -26,6 +26,11 @@ constexpr std::array<uint32_t, 6> kMaxInSteps = {kTileRowsMaxIn, 16, 8, 4, 2, 1}
+ // sources, so stop at 8.
+ constexpr std::array<uint32_t, 3> kMaxOutSteps = {32, 16, 8};
+ constexpr uint32_t kMinBatches = 32;
++// libtt: below 8, smaller batches while they re-read no source, up to kSpreadBatches batches. A decode
++// activation's reshape [1, 4, 2048] <-> [1, 8192] reads distinct sources for every output tile: 32 batches of 8
++// (or 8 batches of 8 the other way) left most cores idle, 9.4 us for 256 FP32 tiles.
++constexpr std::array<uint32_t, 3> kMaxOutSpreadSteps = {4, 2, 1};
++constexpr uint32_t kSpreadBatches = 64;
+ constexpr uint64_t kMaxTableBytes = 32 * 1024 * 1024;
+ // Every output tile has at least one run in each 16-row half.
+ constexpr uint64_t kMinRunsPerTile = 2;
+@@ -232,6 +237,22 @@ std::optional<TileRowsChoice> choose(
+             break;
+         }
+     }
++    for (const uint32_t max_out : kMaxOutSpreadSteps) {
++        if (choice.layout.num_batches >= kSpreadBatches || max_out >= choice.max_out) {
++            continue;
++        }
++        auto batches = make_batches(p, max_out, max_in);
++        uint64_t batch_reads = 0;
++        for (const auto& b : batches) {
++            batch_reads += b.ins.size();
++        }
++        if (batch_reads > choice.batch_reads) {
++            break;
++        }
++        schedule->batches = std::move(batches);
++        choice.layout = layout_of(p, schedule->batches, dram_alignment);
++        choice.max_out = max_out;
++    }
+     // Per-batch source slots, which dominate when the source cap forces small batches, only show once planned.
+     const uint64_t table_bytes = static_cast<uint64_t>(choice.layout.num_batches) * choice.layout.page_bytes();
+     if (table_bytes > kMaxTableBytes) {
