@@ -123,7 +123,7 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNTraceHoistTransform.cpp b/lib/Diale
  #include <algorithm>
  #include <atomic>
  
-@@ -48,24 +49,53 @@
+@@ -48,24 +49,66 @@
  
    void runOnOperation() final {
      mlir::ModuleOp moduleOp = this->getOperation();
@@ -175,11 +175,24 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNTraceHoistTransform.cpp b/lib/Diale
 +                    ttnn::SliceDynamicOp>(op) ||
 +        op->getNumRegions() != 0 ||
 +        op->getName().getDialectNamespace() == "debug" ||
-+        op->hasTrait<ttcore::Trait::TTCoreCreationOpTrait>()) {
++        writesFromHost(op)) {
 +      return false;
 +    }
 +    return llvm::all_of(op->getOperandTypes(), isOnDeviceType) &&
 +           llvm::all_of(op->getResultTypes(), isOnDeviceType);
++  }
++
++  // Creation ops such as ttnn.full write their values from the host, so they
++  // run outside traces. A device ttnn.empty only allocates: the trace
++  // allocates it like any other op's result. As a trace input it would come
++  // in a new buffer every call, which the runtime then copies into a slot
++  // (D2M programs write their results into one).
++  static bool writesFromHost(Operation *op) {
++    if (auto empty = ::mlir::dyn_cast<ttnn::EmptyOp>(op)) {
++      return !utils::isTensorOnDevice(
++          ::mlir::cast<RankedTensorType>(empty.getResult().getType()));
++    }
++    return op->hasTrait<ttcore::Trait::TTCoreCreationOpTrait>();
 +  }
 +
 +  static bool isOnDeviceType(Type type) {
@@ -188,7 +201,7 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNTraceHoistTransform.cpp b/lib/Diale
    }
  
    std::uint64_t getUniqueTraceFuncIndex() {
-@@ -912,22 +942,33 @@
+@@ -912,22 +955,33 @@
        }
        tensorInputs[argIndex] = input;
      }
@@ -227,7 +240,7 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNTraceHoistTransform.cpp b/lib/Diale
          tensorInputs[argIndex] = input;
        }
      }
-@@ -935,7 +976,9 @@
+@@ -935,7 +989,9 @@
      auto traceOp = builder.create<ttnn::CaptureOrExecuteTraceOp>(
          funcOp.getLoc(), info.outputSlotTypes, device,
          allocateSlotsTraceSymbolAttr, captureTraceSymbolAttr,
@@ -238,7 +251,7 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNTraceHoistTransform.cpp b/lib/Diale
  
      // Replace uses of original outputs with the output of the trace op function
      for (size_t i = 0; i < info.boundaryOutputs.size(); i++) {
-@@ -1034,94 +1077,182 @@
+@@ -1034,94 +1090,182 @@
      }
    }
  
@@ -297,7 +310,7 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNTraceHoistTransform.cpp b/lib/Diale
 +  // operands; their results are then ordinary trace inputs.
 +  static bool isIndependentOp(Operation *op) {
 +    return ::mlir::isa<ttnn::GetDeviceOp, ttcore::LoadCachedOp>(op) ||
-+           op->hasTrait<mlir::tt::ttcore::Trait::TTCoreCreationOpTrait>();
++           writesFromHost(op);
 +  }
  
 -    // Collect all hoistable ops, but skip the first non-hoistable ops and the
