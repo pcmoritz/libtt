@@ -6,6 +6,13 @@ import numpy as np
 import pytest
 
 
+def test_sort_reduced_boolean_keys():
+    # Columns with one or two true elements must tie after any().
+    mask = np.array([[True, False, True, False], [True, True, True, False]])
+    order = jax.jit(lambda x: jnp.argsort(jnp.any(x, axis=0), stable=True))(mask)
+    np.testing.assert_array_equal(order, [3, 0, 1, 2])
+
+
 @pytest.mark.parametrize("level", ["O0", "O1"])
 @pytest.mark.parametrize("tail", [False, True])
 @pytest.mark.parametrize("n,k", [(31, 8), (4096, 2048), (4096, 2049),

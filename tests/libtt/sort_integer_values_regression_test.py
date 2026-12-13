@@ -7,6 +7,21 @@ import numpy as np
 import pytest
 
 
+def test_sort_integer_keys_with_ties_and_payload():
+    rows = np.array([1, 1, 3, 1, 1], np.int32)
+    cols = np.array([2, 1, 0, 2, 1], np.int32)
+    values = np.array([9, 8, 7, 6, 5], np.int32)
+
+    @jax.jit
+    def sort(r, c, v):
+        return lax.sort((r, c, v), num_keys=2, is_stable=True)
+
+    order = np.lexsort((cols, rows))
+    inputs = (rows, cols, values)
+    for actual, original in zip(sort(*inputs), inputs):
+        np.testing.assert_array_equal(actual, original[order])
+
+
 @pytest.mark.parametrize("dtype", [jnp.int16, jnp.uint16, jnp.int32, jnp.uint32])
 @pytest.mark.parametrize(
     "shape,dimension",
