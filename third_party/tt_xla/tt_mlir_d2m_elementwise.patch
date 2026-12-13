@@ -1466,6 +1466,50 @@ diff --git a/lib/Conversion/D2MToTTKernel/D2MToTTKernelPass.cpp b/lib/Conversion
      mlir::ConversionTarget target(getContext());
      target.addLegalDialect<BuiltinDialect>();
      target.addLegalDialect<arith::ArithDialect>();
+@@ -217,6 +237,43 @@
+       return;
+     }
+ 
++    // libtt: one hardware startup per compute kernel. Each pattern emits one
++    // for the CBs its op touches, all hoisted to the top, and every one
++    // reprograms the unpack, math and pack configuration and resets the DST
++    // synchronization (tt-metal: it "must run exactly ONCE, at the top of the
++    // kernel"); Qwen4 decode's fused kernels ran up to seven. Copies, packs,
++    // FPU binaries and broadcasts reconfigure the formats they use, so only
++    // kernels with ops that read the configuration a startup left behind -
++    // reductions, tilize, untilize, matmul, fills and random tiles - keep
++    // them all.
++    {
++      SmallVector<ttkernel::ComputeKernelHWStartupOp> startups;
++      bool readsStartupConfig = false;
++      funcOp.walk([&](Operation *op) {
++        if (auto startup =
++                mlir::dyn_cast<ttkernel::ComputeKernelHWStartupOp>(op)) {
++          startups.push_back(startup);
++        }
++        readsStartupConfig |= mlir::isa<
++            ttkernel::ReduceInitOp, ttkernel::SFPUReduceInitOp,
++            ttkernel::MaxReduceWithIndicesInitOp, ttkernel::TilizeInitOp,
++            ttkernel::TilizeBlockOp, ttkernel::ExperimentalTilizeBlockOp,
++            ttkernel::UntilizeInitOp, ttkernel::UntilizeBlockOp,
++            ttkernel::ExperimentalUntilizeBlockOp,
++            ttkernel::PackUntilizeInitOp,
++            ttkernel::ExperimentalPackUntilizeBlockOp,
++            ttkernel::MatmulInitOp, ttkernel::MatmulBlockInitOp,
++            ttkernel::ExperimentalMatmulBlockOp, ttkernel::FillTileInitOp,
++            ttkernel::RandTileInitOp, ttkernel::ExperimentalFillArangeTileOp>(
++            op);
++      });
++      if (!readsStartupConfig) {
++        for (size_t i = 1; i < startups.size(); ++i) {
++          startups[i].erase();
++        }
++      }
++    }
++
+     // The d2m.thread attr is kept until the end of this pass, when body
+     // rewrites have consumed nocIndex.
+     funcOp->removeAttr(d2m::ThreadAttr::name);
 diff --git a/include/ttmlir/Dialect/TTCore/IR/TTCoreOpsTypes.h b/include/ttmlir/Dialect/TTCore/IR/TTCoreOpsTypes.h
 --- a/include/ttmlir/Dialect/TTCore/IR/TTCoreOpsTypes.h
 +++ b/include/ttmlir/Dialect/TTCore/IR/TTCoreOpsTypes.h
