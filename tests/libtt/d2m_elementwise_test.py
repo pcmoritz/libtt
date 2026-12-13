@@ -282,6 +282,36 @@ def test_comparison_operand_types(tmp_path):
         np.testing.assert_array_equal(got[0], want.astype(np.float64), err_msg=name)
 
 
+# PyTorch computes BF16 activations in FP32 (bf16 -> f32 -> sigmoid -> bf16).
+# The BF16 <-> FP32 typecasts now fuse with the ops around them: the fused
+# kernel computes in a 32-bit DST and spills f32 and bf16 intermediates to
+# scratch buffers of their own types.
+@pytest.mark.parametrize("rows", [1, 2, 32])
+def test_typecast_chains(rows, tmp_path):
+    rng = np.random.default_rng(rows)
+    x = jnp.asarray(rng.uniform(-4, 4, (rows, 4, 2048)), F32).astype(BF16)
+    y = jnp.asarray(rng.uniform(-2, 2, (rows, 4, 2048)), F32).astype(BF16)
+    d = jnp.asarray(rng.uniform(-8, 8, (rows, 256)), F32).astype(BF16)
+    w = jnp.asarray(rng.uniform(-2, 2, (rows, 4, 1)), F32).astype(BF16)
+    xd, yd, dd, wd = as_f64([x, y, d, w])
+    f32 = lambda a: a.astype(F32)  # noqa: E731
+    sig = lambda v: 1 / (1 + np.exp(-v))  # noqa: E731
+    cases = {
+        "sigmoid_mul": (lambda x, y: jax.nn.sigmoid(f32(x)).astype(BF16) * y, [x, y], sig(xd) * yd),
+        "silu_div": (lambda d: jax.nn.silu(f32(d / 4)).astype(BF16), [d], dd / 4 * sig(dd / 4)),
+        "gate_inject": (
+            lambda x, y, w: x + y * (2 * jax.nn.sigmoid(f32(w / 4)).astype(BF16)),
+            [x, y, w],
+            xd + yd * 2 * sig(wd / 4),
+        ),
+    }
+    for name, (f, args, want) in cases.items():
+        got, generics = run_d2m(f, args, tmp_path / name)
+        # TTNN folds silu_div into one divide with a silu activation.
+        assert generics >= (name != "silu_div"), name
+        check(got, [want], BF16_TOL)
+
+
 # D2M runs the TTIR multi-device annotation over the lowered TTNN program; it
 # retyped presharded arguments that already had a TTNN layout, and the
 # program's function signature no longer matched (every multi-chip program
