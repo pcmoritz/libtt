@@ -126,6 +126,27 @@ def test_elementwise(f):
     assert_same(run(f, BIG, SMALL), reference(f, BIG, SMALL))
 
 
+@pytest.mark.parametrize("dtype", [np.int32, np.uint32])
+def test_int32_division(dtype):
+    # Include zero divisors, INT_MIN / -1 and both sides of the float32 precision limit.
+    values = np.array(
+        [0, 1, -1, 3, -3, 2**24, 2**24 + 1, 1836311903, 2**31 - 1, -(2**31)],
+        np.int64,
+    ).astype(dtype)
+    x, y = values[:, None], values[None, :]
+    cpu = jax.devices("cpu")[0]
+    expected = jax.lax.div(jax.device_put(x, cpu), jax.device_put(y, cpu))
+    assert_same(run(jax.lax.div, x, y), np.asarray(expected))
+
+
+def test_narrowed_int64_division():
+    def divide(x, y):
+        return jax.lax.div(x.astype(jnp.int64), y.astype(jnp.int64)).astype(jnp.int32)
+
+    x = np.array([1836311903, -(2**24 + 1)], np.int32)
+    assert_same(run(divide, x, np.ones_like(x)), x)
+
+
 @pytest.mark.parametrize("dtype", [np.int64, np.int32])
 def test_signed_modulo(dtype):
     # Include both divisor signs, division by zero, exact multiples and INT64_MIN % -1.
