@@ -1,0 +1,126 @@
+diff --git ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.inl ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.inl
+--- ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.inl
++++ ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.inl
+@@ -144,4 +144,19 @@
+ ALWI void sfpu_copy_and_fold(
+     uint32_t input_cb_id, uint32_t tile_idx, uint32_t dst_idx, uint32_t work_dst, bool is_first_tile) {
++#ifdef REDUCE_PROPAGATE_NAN
++    // SFPSWAP orders sign-magnitude bits. Fold even the first tile with itself
++    // so every NaN wins the subsequent within-tile reduction, regardless of sign.
++    if constexpr ((format == DataFormat::Float32 || format == DataFormat::Float16_b) &&
++                  (pool_type == PoolType::MAX || pool_type == PoolType::MIN)) {
++        const uint32_t tile = is_first_tile ? dst_idx : work_dst;
++        copy_tile(input_cb_id, tile_idx, tile);
++        if constexpr (pool_type == PoolType::MAX) {
++            binary_max_nan_tile(dst_idx, tile, dst_idx);
++        } else {
++            binary_min_nan_tile(dst_idx, tile, dst_idx);
++        }
++        return;
++    }
++#endif
+     if (is_first_tile) {
+         copy_tile(input_cb_id, tile_idx, dst_idx);
+diff --git ttnn/cpp/ttnn/kernel_lib/reduce_helpers_common.hpp ttnn/cpp/ttnn/kernel_lib/reduce_helpers_common.hpp
+--- ttnn/cpp/ttnn/kernel_lib/reduce_helpers_common.hpp
++++ ttnn/cpp/ttnn/kernel_lib/reduce_helpers_common.hpp
+@@ -33,5 +33,5 @@
+  *
+  * Float16_b MIN does the same, with no fp32_mode opt-in: bf16 is not truncated into SrcA. bf16
+- * SUM/MAX stay on the FPU.
++ * SUM stays on the FPU. MAX uses the SFPU when NaN propagation is requested.
+  *
+  * Float32 additionally opts into the SFPU path when the caller passes ReduceFp32Mode::Accurate;
+@@ -75,7 +75,9 @@
+         // pool_type is already narrowed to MAX/SUM/MIN above and all three have an SFPU fold.
+         if constexpr (data_format == DataFormat::Float16_b) {
++#ifndef REDUCE_PROPAGATE_NAN
+             if constexpr (pool_type != ckernel::PoolType::MIN) {
+                 return false;
+             }
++#endif
+         } else if constexpr (fp32_mode != ReduceFp32Mode::Accurate || data_format != DataFormat::Float32) {
+             // Float32 opts in via Accurate mode. Everything else non-integer stays on the FPU.
+diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/common.hpp ttnn/cpp/ttnn/operations/reduction/generic/device/common.hpp
+--- ttnn/cpp/ttnn/operations/reduction/generic/device/common.hpp
++++ ttnn/cpp/ttnn/operations/reduction/generic/device/common.hpp
+@@ -14,4 +14,5 @@
+
+ #include <tt-metalium/data_formats/bfloat16.hpp>
++#include <tt-metalium/discovery/hal.hpp>
+ #include <tt-metalium/workload/specification/kernel_spec.hpp>
+
+@@ -93,4 +94,10 @@
+ }
+
++inline bool propagate_reduce_nan(tt::tt_metal::ReduceOpMath op) {
++    using tt::tt_metal::ReduceOpMath;
++    return (op == ReduceOpMath::MAX || op == ReduceOpMath::MIN) &&
++           tt::tt_metal::hal::get_arch() == tt::ARCH::BLACKHOLE;
++}
++
+ // True when the reduce uses the SFPU path instead of the FPU GMPOOL/matmul path.
+ // INT32/UINT32 always use SFPU (FPU has no integer support). BFLOAT16 MIN always does too (FPU has no
+@@ -110,5 +117,5 @@
+     }
+     if (dtype == tt::tt_metal::DataType::BFLOAT16) {
+-        return math_op == ReduceOpMath::MIN;
++        return math_op == ReduceOpMath::MIN || propagate_reduce_nan(math_op);
+     }
+     return use_sfpu_reduce && dtype == tt::tt_metal::DataType::FLOAT32 &&
+diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op.cpp ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op.cpp
+--- ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op.cpp
++++ ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op.cpp
+@@ -72,4 +72,7 @@
+     }
+     defines["REDUCE_DIM"] = reduce_dim_str;
++    if (ttnn::prim::propagate_reduce_nan(reduce_op)) {
++        defines["REDUCE_PROPAGATE_NAN"] = "1";
++    }
+     return defines;
+ }
+@@ -258,11 +261,10 @@
+     const bool use_sfpu_fp32_min = fp32_sfpu_capable && reduce_math == tt::tt_metal::ReduceOpMath::MIN && !negate;
+
+-    // MIN selects rather than accumulates, and bf16 reaches SrcA untruncated, so this path does not
+-    // take the fp32 accuracy or fp32_dest_acc_en gates.
+-    const bool use_sfpu_bf16_min = input_tensor.dtype() == tt::tt_metal::DataType::BFLOAT16 &&
+-                                   reduce_math == tt::tt_metal::ReduceOpMath::MIN && !negate;
++    // BF16 min/max only select values, so they do not need FP32 accumulation.
++    const bool use_sfpu_bf16 = input_tensor.dtype() == DataType::BFLOAT16 && !negate &&
++                               ttnn::prim::use_sfpu_reduce_path(input_tensor.dtype(), reduce_math);
+
+     const bool use_sfpu_reduce =
+-        use_sfpu_fp32_sum || use_sfpu_fp32_mean || use_sfpu_fp32_max || use_sfpu_fp32_min || use_sfpu_bf16_min;
++        use_sfpu_fp32_sum || use_sfpu_fp32_mean || use_sfpu_fp32_max || use_sfpu_fp32_min || use_sfpu_bf16;
+
+     // Split contiguous width tiles into batches without moving data. Tile rows
+@@ -310,5 +312,5 @@
+     // the LLK MIN reduce directly (like Int32/UInt32 MIN) and must skip that lowering.
+     if (reduce_math == tt::tt_metal::ReduceOpMath::MIN && !ttnn::prim::is_int_reduce_dtype(input_tensor.dtype()) &&
+-        !use_sfpu_fp32_min && !use_sfpu_bf16_min) {
++        !use_sfpu_fp32_min && !use_sfpu_bf16) {
+         TT_FATAL(
+             !is_mx(input_tensor.dtype()),
+diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_device_operation.cpp ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_device_operation.cpp
+--- ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_device_operation.cpp
++++ ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_device_operation.cpp
+@@ -320,4 +320,11 @@
+     tt::tt_metal::Layout output_layout,
+     bool width_partials) {
++    // BF16 min/max select existing values. Use the identity pack, since rounding
++    // FP32 to BF16 turns NaNs into infinities.
++    auto config = compute_kernel_config;
++    if (input_tensor.dtype() == DataType::BFLOAT16 &&
++        output_dtype.value_or(input_tensor.dtype()) == DataType::BFLOAT16 && propagate_reduce_nan(reduce_math)) {
++        config.fp32_dest_acc_en = false;
++    }
+     return ttnn::device_operation::launch<ReduceDeviceOperation>(
+         ReduceParams{
+@@ -327,5 +334,5 @@
+             output_mem_config,
+             output_dtype.value_or(input_tensor.dtype()),
+-            compute_kernel_config,
++            config,
+             sub_core_grids,
+             negate,

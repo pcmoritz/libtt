@@ -407,6 +407,7 @@ http_archive(
         "//third_party/tt_metal:allocator_out_of_memory_error.patch",
         "//third_party/tt_metal:allocator_peak_bytes.patch",
         "//third_party/tt_metal:binary_pow_nan.patch",
+        "//third_party/tt_metal:reduce_nan.patch",
         "//third_party/tt_metal:matmul_mcast_tail_fp8.patch",
         "//third_party/tt_metal:simulation_device_static_cast.patch",
         "//third_party/tt_metal:int64_tensor.patch",

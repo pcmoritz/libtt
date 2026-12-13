@@ -13,11 +13,11 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op.cpp ttnn/
 +// The W kernel assigns tile rows to cores. Split only into otherwise idle cores,
 +// balancing W / chunks tiles of partial work against chunks partial results.
 +static uint32_t get_width_chunks(
-+    uint32_t tile_rows, uint32_t width_tiles, uint32_t cores) {
-+    // Amortize the extra launches and tile-padded transposes. This conservative
-+    // aspect-ratio cutoff was measured for BF16/FP32 SUM/MAX on Blackhole P150.
-+    constexpr uint32_t min_width_tiles_per_row = 128;
-+    if (tile_rows == 0 || width_tiles / tile_rows < min_width_tiles_per_row) {
++    uint32_t tile_rows, uint32_t width_tiles, uint32_t cores, bool fold_tiles) {
++    // On Blackhole, two SFPU folds pay off from 64 width tiles when spare cores
++    // can share a long row. The transpose path needs a higher aspect ratio.
++    const uint32_t min_width_per_row = fold_tiles ? 8 : 128;
++    if (tile_rows == 0 || width_tiles < 64 || width_tiles / tile_rows < min_width_per_row) {
 +        return 1;
 +    }
 +
@@ -41,7 +41,7 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op.cpp ttnn/
  std::map<std::string, std::string> get_defines(
      tt::tt_metal::ReduceOpMath reduce_op, tt::tt_metal::ReduceOpDim reduce_dim) {
      std::map<std::string, std::string> defines;
-@@ -229,6 +259,46 @@ Tensor reduce(
+@@ -229,6 +259,62 @@ Tensor reduce(
      const bool use_sfpu_reduce =
          use_sfpu_fp32_sum || use_sfpu_fp32_mean || use_sfpu_fp32_max || use_sfpu_fp32_min || use_sfpu_bf16_min;
  
@@ -51,28 +51,44 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op.cpp ttnn/
 +    const auto& shape = input_tensor.logical_shape();
 +    const auto& padded_shape = input_tensor.padded_shape();
 +    const auto tile = input_tensor.tensor_spec().tile();
++    const bool fold_tiles = use_sfpu_reduce && arch == tt::ARCH::BLACKHOLE &&
++                            (reduce_math == tt::tt_metal::ReduceOpMath::MAX ||
++                             reduce_math == tt::tt_metal::ReduceOpMath::MIN);
 +    if (reduce_dim == tt::tt_metal::ReduceOpDim::W && !negate && scaler == 1.0f &&
-+        (reduce_math == tt::tt_metal::ReduceOpMath::SUM || reduce_math == tt::tt_metal::ReduceOpMath::MAX) &&
++        (reduce_math == tt::tt_metal::ReduceOpMath::SUM || reduce_math == tt::tt_metal::ReduceOpMath::MAX || fold_tiles) &&
 +        (input_tensor.dtype() == DataType::BFLOAT16 || input_tensor.dtype() == DataType::FLOAT32) &&
 +        !sub_core_grids && config.fp32_dest_acc_en && both_interleaved && input_tensor.layout() == Layout::TILE &&
 +        shape.rank() == 4 && input_tensor.logical_volume() > 0 && shape[3] == padded_shape[3]) {
 +        const uint32_t tile_rows = padded_shape[0] * padded_shape[1] * (padded_shape[2] / tile.get_height());
 +        const auto grid = input_tensor.device()->compute_with_storage_grid_size();
-+        const auto chunks = reduce_op_utils::get_width_chunks(tile_rows, shape[3] / tile.get_width(), grid.x * grid.y);
++        const auto chunks = reduce_op_utils::get_width_chunks(
++            tile_rows, shape[3] / tile.get_width(), grid.x * grid.y, fold_tiles);
 +        if (chunks > 1) {
 +            auto split = tt::tt_metal::view(
 +                input_tensor, Shape{tile_rows, chunks, std::min(shape[2], tile.get_height()), shape[3] / chunks},
 +                Shape{tile_rows, chunks, tile.get_height(), shape[3] / chunks});
++            auto reduce_w = [&](const Tensor& input, DataType dtype, bool width_partials) {
++                return ttnn::prim::reduce(
++                    input, reduce_math, tt::tt_metal::ReduceOpDim::W, 1.0f, output_mem_config,
++                    dtype, config, sub_core_grids, /*negate=*/false, /*post_mul_scaler=*/1.0f,
++                    /*scaler_mode=*/ttnn::prim::ScalerMode::None,
++                    /*row_major_w_dense_path=*/false, /*row_major_h_dense_path=*/false,
++                    use_sfpu_reduce, /*num_h_slices=*/1, Layout::TILE, width_partials);
++            };
 +            // Keep SUM partials in FP32; only the final reduction packs to the output dtype.
 +            const auto partial_dtype = reduce_math == tt::tt_metal::ReduceOpMath::SUM
 +                                           ? DataType::FLOAT32
 +                                           : input_tensor.dtype();
-+            auto partials = ttnn::prim::reduce(
-+                split, reduce_math, tt::tt_metal::ReduceOpDim::W, 1.0f, output_mem_config,
-+                partial_dtype, config, sub_core_grids, /*negate=*/false, /*post_mul_scaler=*/1.0f,
-+                /*scaler_mode=*/ttnn::prim::ScalerMode::None,
-+                /*row_major_w_dense_path=*/false, /*row_major_h_dense_path=*/false,
-+                /*use_sfpu_reduce=*/use_sfpu_reduce);
++            auto partials = reduce_w(split, partial_dtype, fold_tiles);
++            if (fold_tiles) {
++                // Each chunk emits a full tile of column-wise extrema. Adjacent chunks
++                // are already in width order, so the final W reduction only needs a view.
++                const auto width = chunks * tile.get_width();
++                auto rows = tt::tt_metal::view(
++                    partials, Shape{shape[0], shape[1], shape[2], width},
++                    Shape{padded_shape[0], padded_shape[1], padded_shape[2], width});
++                return reduce_w(rows, output_dtype.value_or(input_tensor.dtype()), false);
++            }
 +            // Make the chunk axis a height axis for the existing H reduction kernel.
 +            partials = ttnn::transpose(partials, 1, 2, output_mem_config, ttnn::prim::get_reduce_pad_value(reduce_math));
 +            auto result = detail::reduce(
@@ -88,3 +104,104 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op.cpp ttnn/
      // The FPU has no MIN primitive, so remaining MIN lowers to -MAX(-x) via the fused negate kernels:
      // bfloat8_b, and FLOAT32 without fp32_dest_acc_en or on Quasar. Other fp32 MIN and bf16 MIN drive
      // the LLK MIN reduce directly (like Int32/UInt32 MIN) and must skip that lowering.
+diff --git ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.inl ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.inl
+--- ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.inl
++++ ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.inl
+@@ -479,7 +479,12 @@
+     }
+     scaler_dfb.wait_front(1);  // Wait for scaler tile
++#ifdef REDUCE_WIDTH_PARTIALS
++    // The next W reduction consumes every column of the folded tile.
++    static_assert(is_sfpu && reduce_dim == ReduceDim::REDUCE_ROW);
++#else
+     if constexpr (is_sfpu) {
+         PACK((llk_pack_reduce_mask_config<reduce_dim, PackMode::Default>(output_dfb_id)));
+     }
++#endif
+
+     constexpr uint32_t onetile = 1;
+@@ -624,4 +629,5 @@
+                 }
+
++#ifndef REDUCE_WIDTH_PARTIALS
+                 // SFPU intra-tile finalize
+                 if constexpr (is_sfpu) {
+@@ -633,4 +639,5 @@
+                     }
+                 }
++#endif
+
+                 // Call post-reduce operation (e.g., recip_tile for softmax)
+diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_device_operation.cpp ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_device_operation.cpp
+--- ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_device_operation.cpp
++++ ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_device_operation.cpp
+@@ -254,5 +254,5 @@
+     // exclude it like the two scalars, which the kernels read as runtime args.
+     static_assert(
+-        reflect::size<operation_attributes_t>() == 15,
++        reflect::size<operation_attributes_t>() == 16,
+         "ReduceParams gained or lost a field: add it to compute_program_hash or document why it is "
+         "excluded, then update this count.");
+@@ -272,4 +272,5 @@
+         operation_attributes.num_h_slices,
+         operation_attributes.output_layout,
++        operation_attributes.width_partials,
+         tensor_args);
+ }
+@@ -281,5 +282,7 @@
+         // H-axis split emits one partial row per slice: output H = num_h_slices (1 = normal reduce).
+         case tt::tt_metal::ReduceOpDim::H: output_shape[2] = operation_attributes.num_h_slices; break;
+-        case tt::tt_metal::ReduceOpDim::W: output_shape[3] = 1; break;
++        case tt::tt_metal::ReduceOpDim::W:
++            output_shape[3] = operation_attributes.width_partials ? tensor_args.tensor_spec().tile().get_width() : 1;
++            break;
+         case tt::tt_metal::ReduceOpDim::HW:
+             output_shape[2] = 1;
+@@ -319,5 +322,6 @@
+     bool use_sfpu_reduce,
+     uint32_t num_h_slices,
+-    tt::tt_metal::Layout output_layout) {
++    tt::tt_metal::Layout output_layout,
++    bool width_partials) {
+     return ttnn::device_operation::launch<ReduceDeviceOperation>(
+         ReduceParams{
+@@ -336,5 +340,6 @@
+             use_sfpu_reduce,
+             num_h_slices,
+-            output_layout},
++            output_layout,
++            width_partials},
+         input_tensor);
+ }
+diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_device_operation_types.hpp ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_device_operation_types.hpp
+--- ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_device_operation_types.hpp
++++ ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_device_operation_types.hpp
+@@ -46,4 +46,6 @@
+     // ones, or TILE from RM-H when num_h_slices == 1.
+     tt::tt_metal::Layout output_layout{tt::tt_metal::Layout::TILE};
++    // W min/max first pass folds tiles but leaves each column intact.
++    bool width_partials{false};
+ };
+
+diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_device_operation.hpp ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_device_operation.hpp
+--- ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_device_operation.hpp
++++ ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_device_operation.hpp
+@@ -101,5 +101,6 @@
+     bool use_sfpu_reduce = false,
+     uint32_t num_h_slices = 1,
+-    tt::tt_metal::Layout output_layout = tt::tt_metal::Layout::TILE);
++    tt::tt_metal::Layout output_layout = tt::tt_metal::Layout::TILE,
++    bool width_partials = false);
+
+ }  // namespace ttnn::prim
+diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_multi_core_w_program_factory.cpp ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_multi_core_w_program_factory.cpp
+--- ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_multi_core_w_program_factory.cpp
++++ ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_multi_core_w_program_factory.cpp
+@@ -522,4 +522,7 @@
+
+     std::map<std::string, std::string> compute_defines_map = reduce_defines;
++    if (operation_attributes.width_partials) {
++        compute_defines_map["REDUCE_WIDTH_PARTIALS"] = "1";
++    }
+     if (use_fpu_negate) {
+         // reduce_w_neg.cpp is the FPU -MAX(-x) path; the acc / ineg scratch buffers it uses are

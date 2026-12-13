@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 
 
-def _arg_reduce(x, is_max, init_value, nan_aware=False, tie_break=jnp.minimum):
+def _arg_reduce(x, is_max, init_value, nan_aware=False, tie_break=jnp.minimum, axis=1):
     def body(a, b):
         (va, ia), (vb, ib) = a, b
         better = va >= vb if is_max else va <= vb
@@ -30,8 +30,11 @@ def _arg_reduce(x, is_max, init_value, nan_aware=False, tie_break=jnp.minimum):
         return value, index
 
     init = (jnp.array(init_value, x.dtype), jnp.array(0, jnp.int32))
-    iota = lax.broadcasted_iota(jnp.int32, x.shape, 1)
-    return lax.reduce((x, iota), init, body, (1,))
+    if axis is None:
+        iota = jnp.arange(x.size, dtype=jnp.int32).reshape(x.shape)
+        return lax.reduce((x, iota), init, body, tuple(range(x.ndim)))
+    iota = lax.broadcasted_iota(jnp.int32, x.shape, axis)
+    return lax.reduce((x, iota), init, body, (axis,))
 
 
 @pytest.mark.parametrize("is_max", [True, False])
@@ -62,6 +65,24 @@ def test_values_and_indices(is_max, finite_init, nan_aware):
         expected_indices = np.where(init_wins, 0, np.argmin(x, axis=1))
     np.testing.assert_array_equal(values, expected_values)
     np.testing.assert_array_equal(indices, expected_indices)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, jnp.bfloat16, np.float16])
+@pytest.mark.parametrize("is_max", [True, False])
+def test_nan_values_and_indices(dtype, is_max):
+    x = np.array([[np.nan, 5], [5, -np.nan], [-np.nan, np.nan], [5, 5]], dtype)
+    init = jnp.finfo(dtype).min if is_max else jnp.finfo(dtype).max
+    values, indices = jax.jit(lambda x: _arg_reduce(x, is_max, init, nan_aware=True))(x)
+    np.testing.assert_array_equal(np.asarray(values, np.float32), [np.nan, np.nan, np.nan, 5])
+    np.testing.assert_array_equal(indices, [0, 1, 0, 0])
+
+
+@pytest.mark.parametrize("dtype", [np.float32, jnp.bfloat16, np.float16])
+def test_multi_axis_argmax_nan(dtype):
+    x = np.array([[1, 2], [-np.nan, 3]], dtype)
+    values, indices = jax.jit(lambda x: _arg_reduce(x, True, -np.inf, nan_aware=True, axis=None))(x)
+    np.testing.assert_array_equal(np.asarray(values, np.float32), np.nan)
+    np.testing.assert_array_equal(indices, 2)
 
 
 @pytest.mark.parametrize("is_max", [True, False])
