@@ -1,147 +1,245 @@
 // SPDX-FileCopyrightText: © 2026 libtt authors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "mlir/IR/IRMapping.h"
+#include "ttmlir/Dialect/TTIR/IR/TTIROps.h"
+#include "ttmlir/Dialect/TTIR/Utils/Utils.h"
+
 #include "mlir/IR/PatternMatch.h"
 #include "stablehlo/dialect/StablehloOps.h"
 
-#include <algorithm>
-#include <cstdint>
+#include <limits>
+#include <optional>
 #include <type_traits>
 
 namespace mlir::tt {
 namespace {
 namespace hlo = mlir::stablehlo;
+using Direction = hlo::ComparisonDirection;
 
-// TorchTPU pools (value, flat spatial index) pairs. Regular windows use
-// reduce_window. Irregular adaptive windows gather candidates and reduce
-// one dimension. Apply the original combiner to slices so NaNs, ties and
-// the original indices are handled identically in both cases.
-bool isMaxPool(Block &body) {
-  auto ret = cast<hlo::ReturnOp>(body.getTerminator());
-  unsigned n = ret.getNumOperands();
-  auto max = ret.getOperand(0).getDefiningOp<hlo::MaxOp>();
-  if (!max || max.getLhs() != body.getArgument(0) ||
-      max.getRhs() != body.getArgument(n))
-    return false;
-  if (n == 1)
-    return body.getOperations().size() == 2;
-  auto index = ret.getOperand(1).getDefiningOp<hlo::SelectOp>();
-  if (n != 2 || !index || index.getOnTrue() != body.getArgument(1) ||
-      index.getOnFalse() != body.getArgument(3))
-    return false;
+// Encode the reducer's index choice, including ties and unordered comparisons.
+// Six possible value relations (LT, EQ, GT, left/right/both NaN) times three
+// index relations. And/or then operate on all 18 cases at once.
+std::optional<uint32_t> indexPredicate(Block &body, Value condition) {
+  DenseMap<Value, uint32_t> masks;
   for (Operation &node : body.without_terminator()) {
-    if (!isa<hlo::CompareOp, hlo::AndOp, hlo::OrOp, hlo::MaxOp, hlo::SelectOp>(
-            node) ||
-        llvm::any_of(node.getOperands(),
-                     [&](Value v) { return v.getParentBlock() != &body; }))
-      return false;
+    if (isa<hlo::MaxOp, hlo::SelectOp>(node))
+      continue;
+    if (node.getNumOperands() != 2 || node.getNumResults() != 1)
+      return std::nullopt;
+    Value a = node.getOperand(0), b = node.getOperand(1);
+    uint32_t &mask = masks[node.getResult(0)];
+    if (auto cmp = dyn_cast<hlo::CompareOp>(node)) {
+      auto x = dyn_cast<BlockArgument>(a), y = dyn_cast<BlockArgument>(b);
+      if (!x || !y || x.getOwner() != &body || y.getOwner() != &body ||
+          x.getArgNumber() % 2 != y.getArgNumber() % 2)
+        return std::nullopt;
+      for (int i = 0; i < 18; ++i) {
+        int v = i / 3;
+        constexpr double nan = std::numeric_limits<double>::quiet_NaN();
+        double args[] = {v == 3 || v == 5 ? nan : double(v - 1),
+                         double(i % 3 - 1), v >= 4 ? nan : 0., 0.};
+        double l = args[x.getArgNumber()], r = args[y.getArgNumber()];
+        bool take = false;
+        switch (cmp.getComparisonDirection()) {
+        case Direction::LT:
+          take = l < r;
+          break;
+        case Direction::LE:
+          take = l <= r;
+          break;
+        case Direction::GT:
+          take = l > r;
+          break;
+        case Direction::GE:
+          take = l >= r;
+          break;
+        case Direction::EQ:
+          take = l == r;
+          break;
+        case Direction::NE:
+          take = l != r;
+          break;
+        }
+        mask |= uint32_t(take) << i;
+      }
+    } else if (isa<hlo::AndOp, hlo::OrOp>(node) && masks.contains(a) &&
+               masks.contains(b)) {
+      mask = isa<hlo::AndOp>(node) ? masks[a] & masks[b] : masks[a] | masks[b];
+    } else {
+      return std::nullopt;
+    }
   }
-  return true;
+  if (!masks.contains(condition))
+    return std::nullopt;
+  return masks[condition];
 }
 
-// Lift the scalar reducer to the current slice shape.
-SmallVector<Value> combine(PatternRewriter &rewriter, Block &body,
-                           SmallVector<Value> lhs, ArrayRef<Value> rhs) {
-  IRMapping map;
-  auto shape = cast<RankedTensorType>(lhs.front().getType()).getShape();
-  llvm::append_range(lhs, rhs);
-  map.map(body.getArguments(), lhs);
-  for (Operation &node : body.without_terminator()) {
-    Value value = rewriter.clone(node, map)->getResult(0);
-    value.setType(cast<RankedTensorType>(value.getType()).clone(shape));
-  }
-  return llvm::map_to_vector(body.getTerminator()->getOperands(),
-                             [&](Value v) { return map.lookup(v); });
-}
+struct Window {
+  SmallVector<int32_t> sizes, strides, dilation, base, padding;
 
-// Double the span of each partial maximum in input order. The last two
-// spans can overlap because comparing a pair with itself is a no-op.
-void poolAxis(PatternRewriter &rewriter, Block &body,
-              SmallVector<Value> &inputs, int64_t d, int64_t width,
-              int64_t stride = 1, int64_t dilation = 1) {
-  if (width == 1 && stride == 1)
-    return;
-  Location loc = body.getParentOp()->getLoc();
-  int64_t span = 1;
-  do {
-    int64_t delta = std::min(span, width - span);
-    span += delta;
-    int64_t shift = delta * dilation;
-    auto shape = cast<RankedTensorType>(inputs.front().getType()).getShape();
-    auto slice = [&](int64_t offset) {
-      SmallVector<int64_t> start(shape.size()), limit(shape),
-          step(shape.size(), 1);
-      start[d] = offset;
-      limit[d] = shape[d] - shift + offset;
-      if (span == width)
-        step[d] = stride;
-      auto values = inputs;
-      for (Value &v : values)
-        v = hlo::SliceOp::create(rewriter, loc, v, start, limit, step);
-      return values;
-    };
-    inputs = shift ? combine(rewriter, body, slice(0), slice(shift)) : slice(0);
-  } while (span < width);
+  explicit Window(int64_t rank)
+      : sizes(rank, 1), strides(rank, 1), dilation(rank, 1), base(rank, 1),
+        padding(rank, 0) {}
+
+  template <typename Op> void read(Op op) {
+    auto stridesAttr = op.getWindowStridesAttr();
+    auto pad = op.getPaddingAttr();
+    auto dims = op.getWindowDimensionsAttr();
+    for (size_t d = 0; d < sizes.size(); ++d) {
+      if (dims)
+        sizes[d] = dims[d];
+      if (stridesAttr)
+        strides[d] = stridesAttr[d];
+      if (pad)
+        padding[d] = pad.template getValues<int64_t>()[2 * d];
+    }
+  }
+
+  ttir::WindowMaxOp create(PatternRewriter &rewriter, Location loc,
+                           TypeRange results, ValueRange inputs,
+                           uint32_t predicate = 0) const {
+    return rewriter.create<ttir::WindowMaxOp>(loc, results, inputs, sizes,
+                                              strides, dilation, base, padding,
+                                              predicate);
+  }
+};
+
+// Compare 32-bit words on device. Widening before the reduction is exact for
+// narrow integer and floating point input types.
+Value widen(PatternRewriter &rewriter, Location loc, Value v) {
+  auto type = cast<RankedTensorType>(v.getType());
+  Type elem = type.getElementType();
+  if (elem.getIntOrFloatBitWidth() >= 32)
+    return v;
+  Type wide = isa<FloatType>(elem) ? Type(rewriter.getF32Type())
+                                   : Type(rewriter.getI32Type());
+  return hlo::ConvertOp::create(rewriter, loc,
+                                type.cloneWith(std::nullopt, wide), v);
 }
 
 template <typename Op>
 LogicalResult lowerMaxPool(Op op, PatternRewriter &rewriter) {
-  Block &body = op.getBody().front();
   auto type = cast<RankedTensorType>(op.getInputs()[0].getType());
   auto result = cast<RankedTensorType>(op.getResult(0).getType());
   if (!type.hasStaticShape() || !type.getNumElements() ||
-      !result.hasStaticShape() || !result.getNumElements() || !isMaxPool(body))
+      !result.hasStaticShape() || !result.getNumElements())
     return failure();
+  Block &body = op.getBody().front();
+  auto ret = cast<hlo::ReturnOp>(body.getTerminator());
+  unsigned n = ret.getNumOperands();
+  auto max = ret.getOperand(0).getDefiningOp<hlo::MaxOp>();
+  if (!max || max.getLhs() != body.getArgument(0) ||
+      max.getRhs() != body.getArgument(n) || n > 2)
+    return failure();
+  uint32_t predicate = 0;
+  if (n == 2) {
+    auto index = ret.getOperand(1).getDefiningOp<hlo::SelectOp>();
+    if (!index || index.getOnTrue() != body.getArgument(1) ||
+        index.getOnFalse() != body.getArgument(3))
+      return failure();
+    auto mask = indexPredicate(body, index.getPred());
+    if (!mask)
+      return failure();
+    predicate = *mask;
+  }
+
+  Window window(type.getRank());
+  SmallVector<int64_t> shape(result.getShape());
+  if constexpr (std::is_same_v<Op, hlo::ReduceOp>) {
+    // Irregular adaptive pooling reduces gathered candidates on one axis.
+    if (n != 2 || op.getDimensions().size() != 1)
+      return failure();
+    int64_t d = op.getDimensions()[0];
+    window.sizes[d] = type.getDimSize(d);
+    shape.insert(shape.begin() + d, 1);
+  } else {
+    window.read(op);
+    if (auto attr = op.getWindowDilationsAttr())
+      window.dilation.assign(attr.asArrayRef().begin(),
+                             attr.asArrayRef().end());
+    if (auto attr = op.getBaseDilationsAttr())
+      window.base.assign(attr.asArrayRef().begin(), attr.asArrayRef().end());
+  }
 
   Location loc = op.getLoc();
   SmallVector<Value> inputs(op.getInputs());
+  llvm::append_range(inputs, op.getInitValues());
+  inputs[0] = widen(rewriter, loc, inputs[0]);
+  inputs[n] = widen(rewriter, loc, inputs[n]);
+  SmallVector<Type> types;
+  for (Value input : ArrayRef<Value>(inputs).take_front(n))
+    types.push_back(cast<RankedTensorType>(input.getType()).clone(shape));
+  auto pool = window.create(rewriter, loc, types, inputs, predicate);
+  SmallVector<Value> outputs(pool.getOutputs());
+  if (inputs[0].getType() != type)
+    outputs[0] =
+        hlo::ConvertOp::create(rewriter, loc, type.clone(shape), outputs[0]);
   if constexpr (std::is_same_v<Op, hlo::ReduceOp>) {
-    if (inputs.size() != 2 || op.getDimensions().size() != 1)
-      return failure();
-    int64_t d = op.getDimensions()[0];
-    poolAxis(rewriter, body, inputs, d, type.getDimSize(d));
-    for (auto [input, output] : llvm::zip(inputs, op.getResults()))
-      input = hlo::ReshapeOp::create(rewriter, loc, output.getType(), input);
-  } else {
-    int64_t rank = type.getRank();
-    auto pad = op.getPaddingAttr();
-    auto base = op.getBaseDilationsAttr();
-    if (pad || base) {
-      SmallVector<int64_t> low(rank), high(rank), interior(rank);
-      if (pad) {
-        auto p = pad.template getValues<int64_t>();
-        for (int64_t d = 0; d < rank; ++d) {
-          low[d] = p[2 * d];
-          high[d] = p[2 * d + 1];
-        }
-      }
-      if (base)
-        for (int64_t d = 0; d < rank; ++d)
-          interior[d] = base[d] - 1;
-      for (auto [input, init] : llvm::zip(inputs, op.getInitValues()))
-        input =
-            hlo::PadOp::create(rewriter, loc, input, init, low, high, interior);
-    }
-    auto strides = op.getWindowStridesAttr();
-    auto dilation = op.getWindowDilationsAttr();
-    for (int64_t d = rank - 1; d >= 0; --d)
-      poolAxis(rewriter, body, inputs, d, op.getWindowDimensions()[d],
-               strides ? strides[d] : 1, dilation ? dilation[d] : 1);
+    for (auto [v, output] : llvm::zip(outputs, op.getResults()))
+      v = hlo::ReshapeOp::create(rewriter, loc, output.getType(), v);
   }
+  rewriter.replaceOp(op, outputs);
+  return success();
+}
 
-  SmallVector<Value> init;
-  for (auto [input, scalar] : llvm::zip(inputs, op.getInitValues()))
-    init.push_back(hlo::BroadcastInDimOp::create(rewriter, loc, input.getType(),
-                                                 scalar, ArrayRef<int64_t>{}));
-  rewriter.replaceOp(op, combine(rewriter, body, inputs, init));
+LogicalResult lowerGradient(hlo::SelectAndScatterOp op,
+                            PatternRewriter &rewriter) {
+  Block &select = op.getSelect().front(), &scatter = op.getScatter().front();
+  auto cmp =
+      select.getTerminator()->getOperand(0).getDefiningOp<hlo::CompareOp>();
+  auto add = scatter.getTerminator()->getOperand(0).getDefiningOp<hlo::AddOp>();
+  if (!cmp || cmp.getComparisonDirection() != Direction::GE ||
+      cmp.getLhs() != select.getArgument(0) ||
+      cmp.getRhs() != select.getArgument(1) || !add ||
+      add.getLhs() != scatter.getArgument(0) ||
+      add.getRhs() != scatter.getArgument(1))
+    return failure();
+
+  auto type = cast<RankedTensorType>(op.getOperand().getType());
+  auto source = cast<RankedTensorType>(op.getSource().getType());
+  if (!type.hasStaticShape() || !type.getNumElements() ||
+      !source.hasStaticShape() || !source.getNumElements())
+    return failure();
+  Location loc = op.getLoc();
+  Window window(type.getRank());
+  window.read(op);
+  Value input = widen(rewriter, loc, op.getOperand());
+  auto indexType = source.cloneWith(std::nullopt, rewriter.getI32Type());
+  Value indices = window.create(rewriter, loc, indexType, input).getResult(0);
+
+  // Keep independent leading dimensions as batches. RowsScatter adds all
+  // contributions to each input in order, including overlapping windows.
+  int64_t batches = 1;
+  for (int64_t d = 0;
+       d < type.getRank() && window.sizes[d] == 1 && window.strides[d] == 1 &&
+       !window.padding[d] && type.getDimSize(d) == source.getDimSize(d);
+       ++d)
+    batches *= type.getDimSize(d);
+  int64_t n = type.getNumElements() / batches,
+          m = source.getNumElements() / batches;
+  Value initial =
+      hlo::BroadcastInDimOp::create(rewriter, loc, type.clone({batches, 1, n}),
+                                    op.getInitValue(), ArrayRef<int64_t>{});
+  Value positions =
+      ttir::utils::createReshapeOp(rewriter, loc, indices, {batches, 1, m});
+  Value updates =
+      ttir::utils::createReshapeOp(rewriter, loc, op.getSource(), {batches, m});
+  Value grad = rewriter.create<ttir::RowsScatterOp>(
+      loc, initial.getType(), initial, positions, updates,
+      rewriter.getDenseI64ArrayAttr({n}), rewriter.getDenseI64ArrayAttr({1}),
+      rewriter.getBoolAttr(true),
+      ttcore::ReduceTypeAttr::get(rewriter.getContext(),
+                                  ttcore::ReduceType::Sum));
+  rewriter.replaceOp(
+      op, ttir::utils::createReshapeOp(rewriter, loc, grad, type.getShape()));
   return success();
 }
 } // namespace
 
 void populateIndexedPoolingPatterns(RewritePatternSet &patterns) {
-  // Prefer native pooling, cumulative reductions and argmax when available.
+  // Keep native pooling, cumulative reductions and argmax where applicable.
   patterns.add(lowerMaxPool<hlo::ReduceWindowOp>, /*benefit=*/0);
   patterns.add(lowerMaxPool<hlo::ReduceOp>, /*benefit=*/0);
+  patterns.add(lowerGradient, /*benefit=*/2);
 }
 } // namespace mlir::tt
