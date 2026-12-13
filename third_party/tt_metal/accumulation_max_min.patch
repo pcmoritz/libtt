@@ -8,7 +8,7 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_bi
 +// Float max or min that propagates NaN from either operand, as IEEE maximum and
 +// minimum and JAX do. SFPSWAP orders sign-magnitude bit patterns. If the selected
 +// value is NaN it already propagates; otherwise the discarded value replaces it
-+// when that one is NaN.
++// when it is NaN. Give it the sign that wins subsequent SFPSWAPs.
 +template <bool IS_MAX_OP = true, int ITERATIONS = 8>
 +inline void calculate_binary_max_min_nan(const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
 +    // SFPSWAP leaves the maximum in b and the minimum in a.
@@ -20,7 +20,7 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_bi
 +
 +    TTI_SFPLOADI(p_sfpu::LREG3, sfpi::SFPLOADI_MOD0_FLOATB, 0x7f80);  // +inf
 +
-+#pragma GCC unroll 0
++#pragma GCC unroll 8
 +    for (int d = 0; d < ITERATIONS; d++) {
 +        TT_SFPLOAD(a, InstrModLoadStore::DEFAULT, ADDR_MOD_7, dst_index_in0 * dst_tile_size);
 +        TT_SFPLOAD(b, InstrModLoadStore::DEFAULT, ADDR_MOD_7, dst_index_in1 * dst_tile_size);
@@ -28,7 +28,7 @@ diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_bi
 +        // The discarded value is NaN if |discarded| > inf, i.e. inf - |discarded| < 0.
 +        TTI_SFPSETSGN(0, discarded, p_sfpu::LREG2, 1);  // SFPSETSGN_MOD1_ARG_IMM
 +        TTI_SFPIADD(0, p_sfpu::LREG3, p_sfpu::LREG2, sfpi::SFPIADD_MOD1_ARG_2SCOMP_LREG_DST | sfpi::SFPIADD_MOD1_CC_LT0);
-+        TTI_SFPMOV(0, discarded, selected, 0);
++        TTI_SFPSETSGN(IS_MAX_OP ? 0 : 1, discarded, selected, 1);
 +        TTI_SFPENCC(0, 0, 0, 0);
 +        TT_SFPSTORE(selected, InstrModLoadStore::DEFAULT, ADDR_MOD_6, dst_index_out * dst_tile_size);
 +    }

@@ -57,3 +57,16 @@ def test_reduction_ignores_padding(dtype, shape, op, axis):
         np.testing.assert_allclose(got, want, rtol=2**-7)
     else:
         np.testing.assert_array_equal(got, want)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, jnp.bfloat16, np.float16])
+@pytest.mark.parametrize("axis", [1, 2, (1, 2)])
+def test_min_max_nan(dtype, axis):
+    # Keep the two NaN signs in separate batches, even when reducing both axes.
+    x = np.zeros((2, 65, 65), dtype)
+    x[0, 0, :2] = [np.nan, -np.inf]
+    x[1, -1, -2:] = [np.inf, -np.nan]
+    low, high = jax.jit(lambda x: (jnp.min(x, axis), jnp.max(x, axis)))(x)
+    expected = np.asarray(x, np.float32)
+    np.testing.assert_array_equal(np.asarray(low, np.float32), expected.min(axis))
+    np.testing.assert_array_equal(np.asarray(high, np.float32), expected.max(axis))

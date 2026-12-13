@@ -1,7 +1,7 @@
 diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
 --- a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
 +++ b/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
-@@ -305,11 +305,20 @@
+@@ -305,11 +305,22 @@
  
      if (srcOp.getInputs().size() > 1) {
        if (isArgMax(srcOp, adaptor, rewriter)) {
@@ -12,7 +12,8 @@ diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Co
 +        if (failed(input)) {
 +          return failure();
 +        }
-+        return replaceArgReduce<ttir::MaxOp>(srcOp, *input, *input, rewriter);
++        replaceUsedValues<ttir::MaxOp>(srcOp, *input, rewriter);
++        return matchAndRewriteInternalArgMax(srcOp, *input, rewriter);
        }
        if (isArgMin(srcOp, adaptor, rewriter)) {
 -        return matchAndRewriteInternalArgMin(srcOp, adaptor, rewriter);
@@ -21,19 +22,15 @@ diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Co
 +        if (failed(input)) {
 +          return failure();
 +        }
++        replaceUsedValues<ttir::MinOp>(srcOp, *input, rewriter);
 +        return matchAndRewriteInternalArgMin(srcOp, *input, rewriter);
        }
        return matchAndRewriteSeparable(srcOp, adaptor, rewriter);
      }
-@@ -550,41 +559,76 @@
+@@ -550,6 +561,49 @@
      return success();
    }
  
--  LogicalResult
--  matchAndRewriteInternalArgMax(mlir::stablehlo::ReduceOp &srcOp,
--                                mlir::Value input,
--                                ConversionPatternRewriter &rewriter) const {
--    auto outputType = mlir::cast<RankedTensorType>(
 +  // The init value takes part in the reduction. Unless it is the identity
 +  // (e.g. torch_tpu's lowest finite float instead of -inf), combine it into
 +  // every input element: the maximum (minimum) then includes it, and where the
@@ -61,63 +58,26 @@ diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Co
 +        .getResult();
 +  }
 +
-+  // A separate float reduction can lose NaNs. Gather the winning value
-+  // from the input, even when argmin compares reversed keys.
++  // ttir.argmax and ttir.argmin return only the indices. When the reduced
++  // values are used too, e.g. by torch.max(x, dim), reduce them separately.
 +  template <typename ReductionOp>
-+  LogicalResult replaceArgReduce(mlir::stablehlo::ReduceOp srcOp, Value input,
-+                                 Value keys,
-+                                 ConversionPatternRewriter &rewriter) const {
-+    Location loc = srcOp.getLoc();
-+    auto indexType = cast<RankedTensorType>(
-         getTypeConverter()->convertType(srcOp.getResult(1).getType()));
-+    auto dims = srcOp.getDimensions();
-+    auto dimArg = rewriter.getI32ArrayAttr(SmallVector<int32_t>(dims));
-+    Value indices = rewriter.create<ttir::ArgMaxOp>(
-+        loc, indexType, keys, /*keep_dim=*/false, dimArg);
-
--    // Can't reuse the original dimensions attribute because it uses i64 type.
--    mlir::ArrayAttr dimArg = rewriter.getI32ArrayAttr(
--        llvm::SmallVector<int32_t>(srcOp.getDimensions()));
--
--    // stablehlo.reduce op generates two results; the first output is maximum
--    // value which is not consumed in subsequent graph and the second out is the
--    // index of maximum value which is consumed in subsequent graph. On other
--    // hand ttir.argmax generates one result only.
--    // So 'rewriter.replaceOpWithNewOp' will not work due to difference in
--    // number of outputs.
--    // We are creating the new ttir op explicitly here, then replace the
--    // original op uses with the new op, and finally, erase the original op
--    // explicitly.
--    ttir::ArgMaxOp newOp = rewriter.create<tt::ttir::ArgMaxOp>(
--        srcOp->getLoc(), outputType, input,
--        false /* keep_dim */, dimArg);
--
--    srcOp->getResults().back().replaceAllUsesWith(newOp->getResults().front());
-+    if (!srcOp.getResult(0).use_empty()) {
-+      auto inputType = cast<RankedTensorType>(input.getType());
-+      Value values;
-+      if (dims.size() == 1 && isa<FloatType>(inputType.getElementType())) {
-+        // Gather needs the reduced dimension present in its index tensor.
-+        SmallVector<int64_t> shape(inputType.getShape());
-+        shape[dims.front()] = 1;
-+        Value idx = ttir::utils::createReshapeOp(rewriter, loc, indices, shape);
-+        Value gathered = rewriter.create<ttir::GatherOp>(
-+            loc, inputType.clone(shape), input, idx,
-+            rewriter.getI32IntegerAttr(dims.front()));
-+        values = ttir::utils::createReshapeOp(rewriter, loc, gathered,
-+                                              indexType.getShape());
-+      } else {
-+        values = rewriter.create<ReductionOp>(
-+            loc, indexType.clone(inputType.getElementType()), input,
-+            /*keep_dim=*/false, dimArg);
-+      }
-+      srcOp.getResult(0).replaceAllUsesWith(values);
++  void replaceUsedValues(mlir::stablehlo::ReduceOp &srcOp, mlir::Value input,
++                         ConversionPatternRewriter &rewriter) const {
++    if (srcOp.getResult(0).use_empty()) {
++      return;
 +    }
-+    srcOp.getResult(1).replaceAllUsesWith(indices);
-     rewriter.eraseOp(srcOp);
--
-     return success();
-   }
++    auto outputType = mlir::cast<RankedTensorType>(
++        getTypeConverter()->convertType(srcOp.getResult(0).getType()));
++    mlir::ArrayAttr dimArg = rewriter.getI32ArrayAttr(
++        llvm::SmallVector<int32_t>(srcOp.getDimensions()));
++    srcOp.getResult(0).replaceAllUsesWith(rewriter.create<ReductionOp>(
++        srcOp.getLoc(), outputType, input, /*keep_dim=*/false, dimArg));
++  }
++
+   LogicalResult
+   matchAndRewriteInternalArgMax(mlir::stablehlo::ReduceOp &srcOp,
+                                 mlir::Value input,
+@@ -582,9 +636,8 @@
  
    LogicalResult
    matchAndRewriteInternalArgMin(mlir::stablehlo::ReduceOp &srcOp,
@@ -128,16 +88,7 @@ diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Co
      auto inputType = mlir::cast<RankedTensorType>(input.getType());
      mlir::Type elementType = inputType.getElementType();
      mlir::Value reversedInput;
-@@ -601,7 +645,7 @@
-             srcOp->getLoc(), inputType, input);
-       }
-     }
--    return matchAndRewriteInternalArgMax(srcOp, reversedInput, rewriter);
-+    return replaceArgReduce<ttir::MinOp>(srcOp, input, reversedInput, rewriter);
-   }
-
-   // This function verify all the required conditions to convert stablehlo
-@@ -667,7 +711,13 @@
+@@ -667,7 +720,13 @@
        return false;
      }
 
@@ -152,18 +103,18 @@ diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Co
        return false;
      }
 
-@@ -719,8 +769,8 @@
+@@ -719,8 +778,8 @@
        return false;
      }
  
 -    if (!results.front().getUsers().empty() ||
 -        results.back().getUsers().empty()) {
-+    // The values result may be used too; see replaceArgReduce.
++    // The values result may be used too; see replaceUsedValues.
 +    if (results.back().getUsers().empty()) {
        return false;
      }
      return true;
-@@ -732,27 +782,8 @@
+@@ -732,27 +791,8 @@
        return false;
      }
  
