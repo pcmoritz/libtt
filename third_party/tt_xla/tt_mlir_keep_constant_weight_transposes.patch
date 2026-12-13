@@ -1,7 +1,35 @@
 diff --git a/lib/Dialect/TTIR/Transforms/TTIRFusing.cpp b/lib/Dialect/TTIR/Transforms/TTIRFusing.cpp
 --- a/lib/Dialect/TTIR/Transforms/TTIRFusing.cpp
 +++ b/lib/Dialect/TTIR/Transforms/TTIRFusing.cpp
-@@ -3813,6 +3813,19 @@
+@@ -3789,6 +3789,27 @@
+ static std::optional<mlir::TypedValue<mlir::RankedTensorType>>
+ getPermuteOpOperand(mlir::TypedValue<mlir::RankedTensorType> value) {
++  // libtt: a reshape that swaps the last two dims, one of them 1, is that
++  // transpose too: torch's view of a [1, K] weight as [K, 1] for F.linear
++  // (Qwen4's shared-expert gate). As a reshape it moves the row into a column
++  // of tiles on every call (3.9 us per Qwen4 layer); as transpose_b the
++  // matmul reads the [1, K] weight as it is.
++  if (auto reshape = value.getDefiningOp<ReshapeOp>()) {
++    auto inputType = mlir::cast<RankedTensorType>(reshape.getInput().getType());
++    int64_t rank = value.getType().getRank();
++    if (rank >= 2 && inputType.getRank() == rank) {
++      ArrayRef<int64_t> in = inputType.getShape();
++      ArrayRef<int64_t> out = value.getType().getShape();
++      bool swapsLastTwo = in[rank - 2] == out[rank - 1] &&
++                          in[rank - 1] == out[rank - 2] &&
++                          (in[rank - 2] == 1 || in[rank - 1] == 1) &&
++                          in.drop_back(2) == out.drop_back(2);
++      if (swapsLastTwo) {
++        return reshape.getInput();
++      }
++    }
++    return std::nullopt;
++  }
+   auto producerPermuteOp = value.getDefiningOp<PermuteOp>();
+   if (!producerPermuteOp) {
+     return std::nullopt;
+   }
+@@ -3813,6 +3834,19 @@
    return producerPermuteOp.getInput();
  }
  
@@ -21,7 +49,7 @@ diff --git a/lib/Dialect/TTIR/Transforms/TTIRFusing.cpp b/lib/Dialect/TTIR/Trans
  // Fuse permute ops into matmul/linear transpose attributes.
  // Handles both input A and input B for MatmulOp and LinearOp.
  //
-@@ -3824,6 +3837,8 @@
+@@ -3824,6 +3858,8 @@
  //   linear(a, b, bias, !transpose_a, transpose_b)
  // linear(a, transpose(b), bias, transpose_a, transpose_b) ->
  //   linear(a, b, bias, transpose_a, !transpose_b)
@@ -30,7 +58,7 @@ diff --git a/lib/Dialect/TTIR/Transforms/TTIRFusing.cpp b/lib/Dialect/TTIR/Trans
  template <typename OpType>
  class PermuteMatmulFusionPattern : public mlir::OpRewritePattern<OpType> {
    using mlir::OpRewritePattern<OpType>::OpRewritePattern;
-@@ -3838,6 +3853,12 @@
+@@ -3838,6 +3874,12 @@
      }
      auto inputACanonical = getPermuteOpOperand(op.getA());
      auto inputBCanonical = getPermuteOpOperand(op.getB());
