@@ -208,7 +208,7 @@ diff --git a/lib/Dialect/TTIR/Transforms/TTIRFusing.cpp b/lib/Dialect/TTIR/Trans
      auto gammaType = mlir::cast<RankedTensorType>(gamma.getType());
      // Gamma must be [D] or [1, ..., 1, D]. Validate before creating any ops.
      auto gammaShape = gammaType.getShape();
-@@ -4139,6 +4234,148 @@ public:
+@@ -4139,6 +4234,195 @@ public:
    }
  };
  
@@ -227,22 +227,69 @@ diff --git a/lib/Dialect/TTIR/Transforms/TTIRFusing.cpp b/lib/Dialect/TTIR/Trans
 +  return tiles * llvm::divideCeil(rank >= 1 ? shape[rank - 1] : 1, 32);
 +}
 +
++static bool isConstantOperand(Value operand) {
++  Operation *source = utils::lookThroughLayoutOps(operand).getDefiningOp();
++  return (source && source->hasTrait<mlir::OpTrait::ConstantLike>()) ||
++         mlir::isa_and_present<FullOp, ZerosOp, OnesOp>(source) ||
++         ttcore::valueTracesToConstantArgs(operand);
++}
++
++// Whether `value` is computed from one function argument alone, by
++// single-use reshapes and elementwise ops whose other operands are constants:
++// a PyTorch program's weights are runtime arguments, so a norm weight's
++// (1 + w) in FP32 is one. HoistReshapeToFewerTilesPattern carries a reshape of
++// it up to the argument, one reshape of the weight per call.
++static bool tracesToOneArgument(Value value, int depth = 0) {
++  if (mlir::isa<BlockArgument>(value)) {
++    return mlir::isa<func::FuncOp>(
++        mlir::cast<BlockArgument>(value).getOwner()->getParentOp());
++  }
++  Operation *op = value.getDefiningOp();
++  if (depth > 8 || !op || !value.hasOneUse()) {
++    return false;
++  }
++  if (auto reshape = mlir::dyn_cast<ReshapeOp>(op)) {
++    return tracesToOneArgument(reshape.getInput(), depth + 1);
++  }
++  if (!mlir::isa<ElementwiseUnary, ElementwiseBinary>(op)) {
++    return false;
++  }
++  Value runtime;
++  for (Value operand : op->getOperands()) {
++    if (isConstantOperand(operand)) {
++      continue;
++    }
++    if (runtime) {
++      return false;
++    }
++    runtime = operand;
++  }
++  return runtime && tracesToOneArgument(runtime, depth + 1);
++}
++
 +// The index of the one operand of elementwise `op` (of result type `type`)
 +// that is a runtime value of the op's shape, when every other operand is free
 +// to reshape: a constant or parameter (its reshape runs in const-eval) that
-+// is a scalar or has the op's shape. nullopt otherwise.
++// is a scalar or has the op's shape, or a value of the op's shape computed
++// from one function argument (tracesToOneArgument). nullopt otherwise.
 +static std::optional<unsigned> findReshapedOperand(Operation *op,
 +                                                   RankedTensorType type) {
-+  std::optional<unsigned> data;
++  // An operand computed from one argument is free next to other data, and
++  // the data itself otherwise.
++  std::optional<unsigned> data, chain;
 +  for (auto [i, operand] : llvm::enumerate(op->getOperands())) {
 +    auto operandType = mlir::cast<RankedTensorType>(operand.getType());
-+    Operation *source = utils::lookThroughLayoutOps(operand).getDefiningOp();
-+    bool constant =
-+        (source && source->hasTrait<mlir::OpTrait::ConstantLike>()) ||
-+        mlir::isa_and_present<FullOp, ZerosOp, OnesOp>(source) ||
-+        ttcore::valueTracesToConstantArgs(operand);
-+    bool free = constant && (operandType.getNumElements() == 1 ||
-+                             operandType.getShape() == type.getShape());
++    bool free = isConstantOperand(operand) &&
++                (operandType.getNumElements() == 1 ||
++                 operandType.getShape() == type.getShape());
++    // A reshape from fewer tiles is the data, whatever it reads.
++    auto reshape = operand.getDefiningOp<ReshapeOp>();
++    if (!free && operandType.getShape() == type.getShape() &&
++        !(reshape && tileCount(reshape.getInput().getType()) < tileCount(type)) &&
++        tracesToOneArgument(operand)) {
++      chain = chain ? chain : std::optional<unsigned>(i);
++      continue;
++    }
 +    if (free) {
 +      continue;
 +    }
@@ -251,7 +298,7 @@ diff --git a/lib/Dialect/TTIR/Transforms/TTIRFusing.cpp b/lib/Dialect/TTIR/Trans
 +    }
 +    data = i;
 +  }
-+  return data;
++  return data ? data : chain;
 +}
 +
 +// `op` rebuilt with result shape `shape`: operand `data` becomes `value` and
