@@ -189,7 +189,14 @@ diff --git tt_metal/impl/tensor/mesh_tensor.cpp tt_metal/impl/tensor/mesh_tensor
 diff --git tt_metal/impl/tensor/spec/layout/page_config.cpp tt_metal/impl/tensor/spec/layout/page_config.cpp
 --- tt_metal/impl/tensor/spec/layout/page_config.cpp
 +++ tt_metal/impl/tensor/spec/layout/page_config.cpp
-@@ -25,6 +25,8 @@ size_t rm_element_size_bytes(DataType dtype) {
+@@ -9,5 +9,6 @@
+ #include <tt-metalium/vocabulary/shape2d.hpp>
+ #include <tt-metalium/data_formats/float8.hpp>
++#include <algorithm>
+ #include <numeric>
+ #include <type_traits>
+ #include <variant>
+@@ -25,6 +26,8 @@ size_t rm_element_size_bytes(DataType dtype) {
          case DataType::FLOAT32: return sizeof(float);
          case DataType::INT32: return sizeof(int32_t);
          case DataType::UINT32: return sizeof(uint32_t);
@@ -198,7 +205,14 @@ diff --git tt_metal/impl/tensor/spec/layout/page_config.cpp tt_metal/impl/tensor
          case DataType::UINT16: return sizeof(uint16_t);
          case DataType::FP8_E4M3: return sizeof(float8_e4m3);
          case DataType::FP8_E5M2: return sizeof(float8_e5m2);
-@@ -142,7 +144,8 @@ Shape2D get_page_shape_rm(
+@@ -119,5 +122,5 @@ Shape2D get_page_shape_rm(
+     const MemoryConfig& memory_config,
+     const std::optional<Shape2D>& physical_shard_size) {
+     if (physical_size.height() == 0 || physical_size.width() == 0) {
+-        return Shape2D(1, sizeof(uint32_t) / rm_element_size_bytes(dtype));
++        return Shape2D(1, std::max<size_t>(1, sizeof(uint32_t) / rm_element_size_bytes(dtype)));
+     }
+@@ -142,7 +145,8 @@ Shape2D get_page_shape_rm(
  size_t get_page_size_bytes_tile(const TilePageConfig& config, const Shape2D& page_shape, DataType dtype) {
      const auto tiles_count =
          page_shape.height() / config.tile.get_height() * page_shape.width() / config.tile.get_width();
