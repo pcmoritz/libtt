@@ -60,10 +60,18 @@ def test_reduction_ignores_padding(dtype, shape, op, axis):
 
 
 @pytest.mark.parametrize("dtype", [np.float32, jnp.bfloat16, np.float16])
-@pytest.mark.parametrize("axis", [1, 2, (1, 2)])
-def test_min_max_nan(dtype, axis):
+@pytest.mark.parametrize(
+    "shape,axis",
+    [
+        ((2, 65, 65), 1),
+        ((2, 65, 65), 2),
+        ((2, 65, 65), (1, 2)),
+        ((2, 61, 2048), 2),  # Split width across cores, with padding in each batch.
+    ],
+)
+def test_min_max_nan(dtype, shape, axis):
     # Keep the two NaN signs in separate batches, even when reducing both axes.
-    x = np.zeros((2, 65, 65), dtype)
+    x = np.random.default_rng(0).standard_normal(shape).astype(dtype)
     x[0, 0, :2] = [np.nan, -np.inf]
     x[1, -1, -2:] = [np.inf, -np.nan]
     low, high = jax.jit(lambda x: (jnp.min(x, axis), jnp.max(x, axis)))(x)

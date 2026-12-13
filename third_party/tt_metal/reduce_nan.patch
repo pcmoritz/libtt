@@ -106,8 +106,8 @@ diff --git ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_device_op
 --- ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_device_operation.cpp
 +++ ttnn/cpp/ttnn/operations/reduction/generic/device/reduce_op_device_operation.cpp
 @@ -320,4 +320,11 @@
-     uint32_t num_h_slices,
-     tt::tt_metal::Layout output_layout) {
+     tt::tt_metal::Layout output_layout,
+     bool width_partials) {
 +    // BF16 min/max select existing values. Use the identity pack, since rounding
 +    // FP32 to BF16 turns NaNs into infinities.
 +    auto config = compute_kernel_config;
