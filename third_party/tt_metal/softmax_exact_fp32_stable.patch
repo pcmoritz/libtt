@@ -1,20 +1,24 @@
 diff --git ttnn/cpp/ttnn/operations/normalization/softmax/device/kernels/attention/compute/softmax.cpp ttnn/cpp/ttnn/operations/normalization/softmax/device/kernels/attention/compute/softmax.cpp
 --- ttnn/cpp/ttnn/operations/normalization/softmax/device/kernels/attention/compute/softmax.cpp
 +++ ttnn/cpp/ttnn/operations/normalization/softmax/device/kernels/attention/compute/softmax.cpp
-@@ -7,6 +7,8 @@
+@@ -7,6 +7,10 @@
  #include "api/compute/eltwise_binary.h"
  #include "api/compute/tile_move_copy.h"
  #include "api/compute/bcast.h"
 +#include "api/compute/eltwise_binary_sfpu.h"
 +#include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
++#include "ttnn/cpp/ttnn/kernel_lib/eltwise/binary/sfpu/basic.hpp"
++#include "ttnn/cpp/ttnn/kernel_lib/eltwise/broadcast/bcast.hpp"
  #include "api/compute/softmax.h"
  #include "api/compute/reduce.h"
  #include "api/dataflow/dataflow_buffer.h"
-@@ -75,6 +77,117 @@ void calc_numeric_stable(
-     dfb_out_obj.wait_front(static_cast<uint16_t>(Wt));
- }
- 
+@@ -21,3 +25,47 @@
+ #include "ttnn/cpp/ttnn/kernel_lib/eltwise/core/optional.hpp"
+
+ namespace ckl = compute_kernel_lib;
++
 +#ifdef EXACT_FP32_STABLE
++constexpr auto row_reduce_mode = ReduceFp32Mode::Accurate;
 +#ifdef SOFTMAX_ROWS
 +constexpr auto row_mode = VectorMode::R;  // only the top two faces contain data
 +#else
@@ -53,22 +57,21 @@ diff --git ttnn/cpp/ttnn/operations/normalization/softmax/device/kernels/attenti
 +    DataflowBuffer(dfb_in).pop_front(static_cast<uint16_t>(Wt));
 +    DataflowBuffer(dfb_col).pop_front(1);
 +}
-+
-+// The matrix unit's 19-bit source registers lose precision in x - max(x).
-+// Unpack directly to DEST and run the max and subtraction on the SFPU.
-+template <std::uint32_t dfb_in>
-+void calc_numeric_stable_exact(std::uint32_t Wt) {
-+    ckl::reduce<
-+        PoolType::MAX,
-+        ReduceDim::REDUCE_ROW,
-+        dfb_in,
-+        dfb::max_scaler,
-+        dfb::max,
-+        ckl::ReduceInputPolicy::WaitUpfrontNoPop,
-+        ckl::ReduceDataFormatReconfigMode::INPUT,
-+        ReduceFp32Mode::Accurate>(ckl::ReduceInputBlockShape::row(Wt));
-+
-+    apply_row_exact<dfb_in, dfb::max, dfb::exps>(Wt, [](std::uint32_t n) {
++#else
++constexpr auto row_reduce_mode = ReduceFp32Mode::Fast;
++#endif
+@@ -55,4 +103,4 @@ void calc_numeric_stable(
+         dfb_max,
+         compute_kernel_lib::ReduceInputPolicy::WaitUpfrontNoPop,
+-        compute_kernel_lib::ReduceDataFormatReconfigMode::INPUT>(
++        compute_kernel_lib::ReduceDataFormatReconfigMode::INPUT, row_reduce_mode>(
+         dfb_in_obj, dfb_max_scaler_obj, dfb_max_obj, compute_kernel_lib::ReduceInputBlockShape::row(Wt));
+@@ -61,5 +109,23 @@ void calc_numeric_stable(
+     pack_init(dfb_out);  // Quasar: retarget the packer from dfb_max back to the exps ring (see above)
+ #endif
++#ifdef EXACT_FP32_STABLE
++    // The matrix unit's 19-bit source registers lose precision in x - max(x).
++    apply_row_exact<dfb_in, dfb_max, dfb_out>(Wt, [](std::uint32_t n) {
 +        sub_binary_tile_init();
 +        for (std::uint32_t i = 0; i < n; ++i) {
 +            sub_binary_tile(i, n, i, row_mode);
@@ -83,86 +86,49 @@ diff --git ttnn/cpp/ttnn/operations/normalization/softmax/device/kernels/attenti
 +#endif
 +        }
 +    });
-+}
-+
-+// Copies a row that does not fill its last tile from dfb_in to dfb_x in FP32, with the -inf padding
-+// mask added on the SFPU, for calc_numeric_stable_exact. Blocks of 2 or 3 tiles divide dfb_in's
-+// capacity (2 * ndst), so no block crosses its end, and leave a DEST tile for the mask.
-+template <std::uint32_t dfb_in, std::uint32_t dfb_mask, std::uint32_t dfb_x>
-+void mask_padded_row_exact(std::uint32_t Wt, std::uint32_t in_capacity) {
-+    DataflowBuffer dfb_in_obj(dfb_in);
-+    DataflowBuffer dfb_x_obj(dfb_x);
-+    DataflowBuffer(dfb_mask).wait_front(1);  // pushed once by the reader, never popped
-+    pack_reconfig_data_format(dfb_x);
-+    const std::uint32_t blk = in_capacity % 3 == 0 ? 3 : 2;
-+    for (std::uint32_t wt = 0; wt < Wt; wt += blk) {
-+        const std::uint32_t rem = (wt + blk > Wt) ? (Wt - wt) : blk;  // clamped final block
-+        dfb_in_obj.wait_front(static_cast<uint16_t>(rem));
-+        tile_regs_acquire();
-+        copy_init(dfb_in);
-+        for (std::uint32_t wt8 = 0; wt8 < rem; wt8++) {
-+            copy_tile(dfb_in, wt8, wt8);
-+        }
-+        if (wt + rem == Wt) {  // the row's last tile
-+            // The broadcast reads the BF16 mask through source register B, which still holds the
-+            // format of whatever it read last (the FP32 max scaler on the first row).
-+            reconfig_data_format_srcb(dfb_mask);
-+            unary_bcast_init<BroadcastType::ROW>(dfb_mask);
-+            unary_bcast<BroadcastType::ROW>(dfb_mask, 0, rem);
-+            add_binary_tile_init();
-+            add_binary_tile(rem - 1, rem, rem - 1);
-+        }
-+        tile_regs_commit();
-+        dfb_in_obj.pop_front(static_cast<uint16_t>(rem));
-+        dfb_x_obj.reserve_back(static_cast<uint16_t>(rem));
-+        tile_regs_wait();
-+        for (std::uint32_t wt8 = 0; wt8 < rem; wt8++) {
-+            pack_tile(wt8, dfb_x);
-+        }
-+        tile_regs_release();
-+        dfb_x_obj.push_back(static_cast<uint16_t>(rem));
-+    }
-+}
++#else
+     ckl::eltwise_chain(
+         ckl::IterationShape::tiles(Wt).block_size(ndst),
+         ckl::BinaryFpu<
+@@ -74,3 +140,4 @@ void calc_numeric_stable(
+             ckl::DataFormatReconfig::Disabled)>{dfb_out_obj});
+     dfb_out_obj.wait_front(static_cast<uint16_t>(Wt));
 +#endif
-+
- // CB consumers cannot wrap mid-fifo: pops in one cycle must land exactly on fifo_limit.
- // After a partial row (Wt not a multiple of the CB capacity), rd/wr sit at that offset.
- // Push/pop `pad` tiles to complete the cycle and return pointers to the CB base.
-@@ -293,7 +406,10 @@ void kernel_main() {
- #ifndef NUMERIC_STABLE
-         exp_tile_init<EXP_APPROX>();
- #endif
--#ifdef MASK_PADDED_DATA
-+#if defined(MASK_PADDED_DATA) && defined(EXACT_FP32_STABLE)
-+        mask_padded_row_exact<dfb_in0, dfb_mask_padded, dfb_x>(Wt, in0_t);
-+        calc_numeric_stable_exact<dfb_x>(Wt);
-+#elif defined(MASK_PADDED_DATA)
-         {
-             if (Wt > 1) {
-                 ckl::eltwise_chain(
-@@ -337,7 +453,9 @@ void kernel_main() {
-         {
- // add numeric_stable
- // fuse exp with sub tiles
--#ifdef NUMERIC_STABLE
-+#if defined(EXACT_FP32_STABLE)
-+            calc_numeric_stable_exact<dfb_in0>(Wt);
-+#elif defined(NUMERIC_STABLE)
-             calc_numeric_stable<dfb_in0, dfb_max_scaler, dfb_max, dfb_exps>(
-                 dfb_in0_obj, dfb_max_scaler_obj, dfb_max_obj, dfb_exps_obj, Wt, ndst);
- #else
-@@ -402,5 +520,10 @@ void kernel_main() {
+ }
+@@ -312,13 +379,23 @@ void kernel_main() {
+             // last tile of the row gets the -inf padding mask
+             ckl::eltwise_chain(
+                 ckl::IterationShape::one_tile(),
++#ifdef EXACT_FP32_STABLE
++                // Add the mask in DEST so the last tile keeps its FP32 logits.
++                ckl::CopyTile<ckl::input(dfb_in0)>{dfb_in0_obj},
++                ckl::UnaryBcast<
++                    ckl::BroadcastDim::Row,
++                    ckl::input(dfb_mask_padded, ckl::WaitPolicy::Upfront, ckl::PopPolicy::None),
++                    ckl::Dst::D1>{dfb_mask_padded_obj},
++                ckl::AddBinary<>{},
++#else
+                 ckl::BinaryFpu<
+                     ckl::BinaryFpuOp::Add,
+                     ckl::input(dfb_in0),
+                     ckl::input(
+                         dfb_mask_padded, ckl::BroadcastDim::Row, ckl::WaitPolicy::Upfront, ckl::PopPolicy::None)>{
+                     dfb_in0_obj, dfb_mask_padded_obj},  // dfb_mask_padded: held scalar, chain waits(1), no
+                                                         // pop
++#endif
+                 ckl::Optional<!numeric_stable, ckl::Exp<static_cast<ckl::Approx>(EXP_APPROX), ckl::Dst::D0>>{},
+                 ckl::PackTile<ckl::output(
+                     dfb_x, ckl::ReservePolicy::PerTile, ckl::PushPolicy::PerTile, ckl::DataFormatReconfig::Disabled)>{
+@@ -402,5 +479,7 @@ void kernel_main() {
              dfb_sum_scaler,
              dfb_recipsumexps,
-+#ifdef EXACT_FP32_STABLE
-+            ckl::ReduceInputPolicy::WaitUpfrontNoPop, ckl::ReduceDataFormatReconfigMode::INPUT_AND_OUTPUT,
-+            ReduceFp32Mode::Accurate>(
-+#else
-             compute_kernel_lib::ReduceInputPolicy::WaitUpfrontNoPop>(
-+#endif
+-            compute_kernel_lib::ReduceInputPolicy::WaitUpfrontNoPop>(
++            ckl::ReduceInputPolicy::WaitUpfrontNoPop,
++            ckl::ReduceDataFormatReconfigMode::INPUT_AND_OUTPUT,
++            row_reduce_mode>(
              dfb_exps_obj,
              dfb_sum_scaler_obj,
-@@ -424,7 +547,16 @@ void kernel_main() {
+@@ -424,7 +503,16 @@ void kernel_main() {
          pack_init(dfb_out0);  // Quasar: retarget the packer to the output (see calc_numeric_stable)
  #endif
 +#ifdef EXACT_FP32_STABLE
