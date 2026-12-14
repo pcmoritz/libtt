@@ -629,3 +629,25 @@ def test_returned_column_scatter_is_tilized_in_its_reshaped_shape(tmp_path, dtyp
     scatters = [line for line in ir.splitlines() if '"ttnn.rows_scatter"' in line]
     assert scatters and all("column = true" in line for line in scatters), scatters
     assert not [line for line in ir.splitlines() if '"ttnn.to_layout"' in line and "64x1x4096" in line]
+
+
+@pytest.mark.parametrize("trace", [False, True])
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, np.float32, np.int32])
+@pytest.mark.parametrize("rows", [8192, 1680])
+def test_scatter_whole_rows_of_short_pages(dtype, trace, rows):
+    # Whole rows of short pages, Qwen4's per-layer-embedding short-convolution
+    # state: [9, 8192, 9] slots, a row of 8192 pages of 9 elements each, one
+    # slot overwritten per request. The table is copied by DRAM bank regions
+    # and each slot written over the copy a bank block at a time (1680 rows
+    # fill 7, 8, 12 or 16 banks alike). Positions apply in order: a repeated
+    # slot keeps its last row, and an out-of-bounds one is dropped.
+    rng = np.random.default_rng(41)
+    table = rng.integers(-100, 100, size=(9, rows, 9)).astype(dtype)
+    slots = np.array([3, 7, 3, 12], dtype=np.int32)
+    updates = rng.integers(-100, 100, size=(4, rows, 9)).astype(dtype)
+    got = run(lambda t, s, u: t.at[s].set(u, mode="drop"), table, slots, updates, trace=trace)
+    want = table.copy()
+    for slot, update in zip(slots, updates):
+        if slot < 9:
+            want[slot] = update
+    assert_equal(got, want)

@@ -20,6 +20,10 @@ struct IndexedRowsParams {
     bool fill_out_of_bounds = false;
     // rows_scatter only.
     RowsReduce reduce = RowsReduce::None;
+    // rows_scatter's put mode: the table is already a copy of the input table
+    // and the program writes the updated rows over it in place
+    // (RowsPutBanksProgramFactory).
+    bool put_banks = false;
     tt::tt_metal::MemoryConfig output_mem_config;
 };
 

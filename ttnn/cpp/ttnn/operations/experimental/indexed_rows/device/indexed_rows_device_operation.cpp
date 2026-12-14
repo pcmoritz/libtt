@@ -174,7 +174,10 @@ RowsGatherOperation::tensor_return_value_t RowsGatherOperation::create_output_te
 }
 
 RowsScatterOperation::program_factory_t RowsScatterOperation::select_program_factory(
-    const operation_attributes_t&, const tensor_args_t&) {
+    const operation_attributes_t& params, const tensor_args_t&) {
+    if (params.put_banks) {
+        return RowsPutBanksProgramFactory{};
+    }
     return RowsScatterProgramFactory{};
 }
 
@@ -192,6 +195,9 @@ RowsScatterOperation::spec_return_value_t RowsScatterOperation::compute_output_s
 
 RowsScatterOperation::tensor_return_value_t RowsScatterOperation::create_output_tensors(
     const operation_attributes_t& params, const tensor_args_t& in) {
+    if (params.put_banks) {
+        return {in.table};  // in place, over the copy of the table
+    }
     return {ttnn::create_device_tensor(compute_output_specs(params, in)[0], in.table.device())};
 }
 
