@@ -1,0 +1,225 @@
+diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
+--- a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
++++ b/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
+@@ -12442,6 +12442,11 @@
++namespace mlir::tt {
++void populateIndexedPoolingPatterns(RewritePatternSet &patterns);
++} // namespace mlir::tt
++
+ static void addReduceWindowOpConversionPattern(MLIRContext *ctx,
+                                                RewritePatternSet &patterns,
+                                                TypeConverter &typeConverter) {
+   patterns.add<StableHLOToTTIRReduceWindowOpConversionPattern>(typeConverter,
+                                                                ctx);
++  mlir::tt::populateIndexedPoolingPatterns(patterns);
+ }
+diff --git a/include/ttmlir/Dialect/TTIR/IR/TTIROps.td b/include/ttmlir/Dialect/TTIR/IR/TTIROps.td
+--- a/include/ttmlir/Dialect/TTIR/IR/TTIROps.td
++++ b/include/ttmlir/Dialect/TTIR/IR/TTIROps.td
+@@ -5850,6 +5850,24 @@
+   let hasVerifier = 1;
+ }
+
++def TTIR_WindowMaxOp : TTIR_NamedOp<"window_max"> {
++  let summary = "Maximum over strided, dilated windows with optional indices";
++  let description = [{
++    With (values, init) return the maximum. With (values, indices, init,
++    init_index) also select indices using the reducer's comparison table.
++    With just values return the flat winning positions for select_and_scatter.
++    Padding gives the low edge on each axis. The output shape sets the high edge.
++  }];
++  let arguments = (ins Variadic<AnyRankedTensor>:$inputs,
++                       DenseI32ArrayAttr:$window_dimensions,
++                       DenseI32ArrayAttr:$window_strides,
++                       DenseI32ArrayAttr:$window_dilations,
++                       DenseI32ArrayAttr:$base_dilations,
++                       DenseI32ArrayAttr:$padding,
++                       I32Attr:$predicate);
++  let results = (outs Variadic<AnyRankedTensor>:$outputs);
++}
++
+ def TTIR_WideIntOp : TTIR_NamedOp<"wide_int"> {
+   let summary = "Element-wise integer operation in 64 bits (libtt).";
+   let description = [{
+diff --git a/include/ttmlir/Dialect/TTNN/IR/TTNNOps.td b/include/ttmlir/Dialect/TTNN/IR/TTNNOps.td
+--- a/include/ttmlir/Dialect/TTNN/IR/TTNNOps.td
++++ b/include/ttmlir/Dialect/TTNN/IR/TTNNOps.td
+@@ -3815,6 +3815,37 @@
+   let hasVerifier = 1;
+ }
+
++def TTNN_WindowMaxOp : TTNN_Op<"window_max", [OpModelExempt]> {
++  let summary = "Maximum over strided, dilated windows with optional indices";
++  let description = [{
++    With (values, init) return the maximum. With (values, indices, init,
++    init_index) also select indices using the reducer's comparison table.
++    With just values return the flat winning positions for select_and_scatter.
++    Padding gives the low edge on each axis. The output shape sets the high edge.
++  }];
++  let arguments = (ins Variadic<AnyRankedTensor>:$inputs,
++                       DenseI32ArrayAttr:$window_dimensions,
++                       DenseI32ArrayAttr:$window_strides,
++                       DenseI32ArrayAttr:$window_dilations,
++                       DenseI32ArrayAttr:$base_dilations,
++                       DenseI32ArrayAttr:$padding,
++                       I32Attr:$predicate);
++  let results = (outs Variadic<AnyRankedTensor>:$outputs);
++
++  let extraClassDeclaration = [{
++    wa::TTNNOperandsWorkarounds getOperandsWorkarounds() {
++      wa::TTNNOperandWorkarounds tile;
++      tile.tensorLayoutWorkaround = Layout::Tile;
++      auto result = wa::TTNNOperandsWorkarounds::createEmptyTTNNOperandsWorkarounds();
++      for (size_t i = 0; i < getInputs().size(); ++i)
++        result = result.addInputOperandWorkaround(tile);
++      for (size_t i = 0; i < getOutputs().size(); ++i)
++        result = result.addOutputOperandWorkaround(tile);
++      return result;
++    }
++  }];
++}
++
+ def TTNN_WideIntOp : TTNN_Op<"wide_int", [OpModelExempt]> {
+     let summary = "Element-wise integer operation in 64 bits (libtt).";
+     let description = [{
+diff --git a/include/ttmlir/Target/TTNN/operations/pool.fbs b/include/ttmlir/Target/TTNN/operations/pool.fbs
+--- a/include/ttmlir/Target/TTNN/operations/pool.fbs
++++ b/include/ttmlir/Target/TTNN/operations/pool.fbs
+@@ -68,6 +68,17 @@
+   out: tt.target.ttnn.TensorRef;
+ }
+
++table WindowMaxOp {
++  inputs: [tt.target.ttnn.TensorRef];
++  window_dimensions: [int32];
++  window_strides: [int32];
++  window_dilations: [int32];
++  base_dilations: [int32];
++  padding: [int32];
++  predicate: uint32;
++  outputs: [tt.target.ttnn.TensorRef];
++}
++
+ table MaxPool2dWithIndicesOp {
+   in: tt.target.ttnn.TensorRef;
+   result: tt.target.ttnn.TensorRef;
+diff --git a/include/ttmlir/Target/TTNN/program.fbs b/include/ttmlir/Target/TTNN/program.fbs
+--- a/include/ttmlir/Target/TTNN/program.fbs
++++ b/include/ttmlir/Target/TTNN/program.fbs
+@@ -196,6 +196,7 @@
+   CopyOp,
+   WhileOp,
+   CumulativeOp,
++  WindowMaxOp,
+ }
+
+ table Operation {
+diff --git a/lib/Conversion/TTIRToTTNN/TTIRToTTNN.cpp b/lib/Conversion/TTIRToTTNN/TTIRToTTNN.cpp
+--- a/lib/Conversion/TTIRToTTNN/TTIRToTTNN.cpp
++++ b/lib/Conversion/TTIRToTTNN/TTIRToTTNN.cpp
+@@ -595,6 +595,26 @@
+     rewriter.replaceOpWithNewOp<ttnn::SortOp>(
+         op, resultTypes[0], resultTypes[1], adaptor.getInput(),
+         adaptor.getDim(), adaptor.getDescending(), adaptor.getStable());
++    return success();
++  }
++};
++} // namespace
++
++namespace {
++class WindowMaxOpConversionPattern : public OpConversionPattern<ttir::WindowMaxOp> {
++public:
++  using OpConversionPattern<ttir::WindowMaxOp>::OpConversionPattern;
++
++  LogicalResult
++  matchAndRewrite(ttir::WindowMaxOp op, OpAdaptor adaptor,
++                  ConversionPatternRewriter &rewriter) const override {
++    SmallVector<Type> resultTypes;
++    if (failed(getTypeConverter()->convertTypes(op->getResultTypes(), resultTypes)))
++      return failure();
++    rewriter.replaceOpWithNewOp<ttnn::WindowMaxOp>(
++        op, resultTypes, adaptor.getInputs(), adaptor.getWindowDimensions(),
++        adaptor.getWindowStrides(), adaptor.getWindowDilations(),
++        adaptor.getBaseDilations(), adaptor.getPadding(), adaptor.getPredicate());
+     return success();
+   }
+ };
+@@ -4417,6 +4437,7 @@
+            RowsGatherOpConversionPattern,
+            RowsScatterOpConversionPattern,
+            RngBitGeneratorOpConversionPattern,
++           WindowMaxOpConversionPattern,
+            WideIntOpConversionPattern,
+            PermuteOpConversionPattern,
+            UpsampleOpConversionPattern,
+diff --git a/lib/Dialect/TTNN/Transforms/Workarounds/TTNNWorkaroundsPatterns.cpp b/lib/Dialect/TTNN/Transforms/Workarounds/TTNNWorkaroundsPatterns.cpp
+--- a/lib/Dialect/TTNN/Transforms/Workarounds/TTNNWorkaroundsPatterns.cpp
++++ b/lib/Dialect/TTNN/Transforms/Workarounds/TTNNWorkaroundsPatterns.cpp
+@@ -651,6 +651,7 @@
+         ttnn::RowsGatherOp::getOperationName(),
+         ttnn::RowsScatterOp::getOperationName(),
+         ttnn::RngBitGeneratorOp::getOperationName(),
++        ttnn::WindowMaxOp::getOperationName(),
+         ttnn::WideIntOp::getOperationName(),
+         ttnn::ConcatOp::getOperationName(),
+         // ttnn clamp TT_FATALs on uint8/uint16 inputs; its operands
+diff --git a/lib/Target/TTNN/TTNNToFlatbuffer.cpp b/lib/Target/TTNN/TTNNToFlatbuffer.cpp
+--- a/lib/Target/TTNN/TTNNToFlatbuffer.cpp
++++ b/lib/Target/TTNN/TTNNToFlatbuffer.cpp
+@@ -3359,6 +3359,25 @@
+       seed, dtype, layout, memoryConfig, out);
+ }
+
++::flatbuffers::Offset<::tt::target::ttnn::WindowMaxOp>
++createWindowMaxOp(FlatbufferObjectCache &cache, WindowMaxOp op) {
++  std::vector<::flatbuffers::Offset<::tt::target::ttnn::TensorRef>> inputs, outputs;
++  for (Value input : op.getInputs())
++    inputs.push_back(cache.at<::tt::target::ttnn::TensorRef>(
++        getOperandThroughDPSOps(input)));
++  for (Value output : op.getOutputs())
++    outputs.push_back(cache.getOrCreateNoSharding(
++        output, tensorValueToFlatbuffer, /*local_shape*/ std::nullopt));
++  auto array = [&](ArrayRef<int32_t> values) {
++    return cache.fbb->CreateVector(values.data(), values.size());
++  };
++  return ::tt::target::ttnn::CreateWindowMaxOp(
++      *cache.fbb, cache.fbb->CreateVector(inputs), array(op.getWindowDimensions()),
++      array(op.getWindowStrides()), array(op.getWindowDilations()),
++      array(op.getBaseDilations()), array(op.getPadding()), op.getPredicate(),
++      cache.fbb->CreateVector(outputs));
++}
++
+ ::flatbuffers::Offset<::tt::target::ttnn::WideIntOp>
+ createWideIntOp(FlatbufferObjectCache &cache, WideIntOp op) {
+   std::vector<::flatbuffers::Offset<::tt::target::ttnn::TensorRef>> inputs;
+@@ -5693,6 +5712,9 @@
+     return createOperation(cache, createRandOp(cache, randOp), debugString,
+                            locInfo);
+   }
++  if (auto window = dyn_cast<WindowMaxOp>(op))
++    return createOperation(cache, createWindowMaxOp(cache, window),
++                           debugString, locInfo);
+   if (auto wideIntOp = dyn_cast<WideIntOp>(op); wideIntOp) {
+     return createOperation(cache, createWideIntOp(cache, wideIntOp),
+                            debugString, locInfo);
+diff --git a/runtime/lib/ttnn/program_executor.cpp b/runtime/lib/ttnn/program_executor.cpp
+--- a/runtime/lib/ttnn/program_executor.cpp
++++ b/runtime/lib/ttnn/program_executor.cpp
+@@ -101,6 +101,7 @@
+ #include "operations/normalization/softmax.h"
+ #include "operations/pool/pool2d.h"
+ #include "operations/pool/upsample.h"
++#include "operations/pool/window_max.h"
+ #include "operations/rand/rand.h"
+ #include "operations/rand/rng_bit_generator.h"
+ #include "operations/wide_int/wide_int.h"
+@@ -512,6 +513,9 @@
+   case ::tt::target::ttnn::OpType::WideIntOp: {
+     return operations::wide_int::run(op->type_as_WideIntOp(), getContext());
+   }
++  case ::tt::target::ttnn::OpType::WindowMaxOp: {
++    return operations::pool::run(op->type_as_WindowMaxOp(), getContext());
++  }
+   case ::tt::target::ttnn::OpType::RngBitGeneratorOp: {
+     return operations::rand::run(op->type_as_RngBitGeneratorOp(),
+                                  getContext());
