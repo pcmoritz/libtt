@@ -52,7 +52,8 @@ ttnn::Tensor rows_gather(
 // StableHLO's scatter), or reduced into it with `reduce`. Duplicate positions
 // apply in increasing m; the result is deterministic. source is row-major
 // [B, M * W, S..., R] in the table's type, or [B, M * W * w] with a column
-// window.
+// window. For whole rows a table [N, R] and source [M * W, R] omit the
+// unit batch dimension.
 ttnn::Tensor rows_scatter(
     const ttnn::Tensor& table,
     const ttnn::Tensor& indices,

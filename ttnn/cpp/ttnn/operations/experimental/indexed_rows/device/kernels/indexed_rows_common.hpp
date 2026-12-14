@@ -20,6 +20,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/dataflow_buffer.h"
@@ -95,6 +96,7 @@ enum ElemKind : uint32_t {
     kU16 = 7,
     kI8 = 8,
     kU8 = 9,
+    kI64 = 10,
 };
 
 enum ReduceKind : uint32_t { kNone = 0, kAdd = 1, kMul = 2, kMax = 3, kMin = 4 };
@@ -214,16 +216,24 @@ FORCE_INLINE float reduce_f32(float cur, float upd) {
 }
 
 // Integers add and multiply modulo 2^bits, like StableHLO.
-template <typename T, typename U, uint32_t kReduce>
-FORCE_INLINE T reduce_int(T cur, T upd) {
-    if constexpr (kReduce == kAdd) {
-        return static_cast<T>(static_cast<U>(static_cast<U>(cur) + static_cast<U>(upd)));
-    } else if constexpr (kReduce == kMul) {
-        return static_cast<T>(static_cast<U>(static_cast<U>(cur) * static_cast<U>(upd)));
-    } else if constexpr (kReduce == kMax) {
-        return cur > upd ? cur : upd;
-    } else {
-        return cur < upd ? cur : upd;
+template <typename T, uint32_t kReduce>
+FORCE_INLINE void reduce_int_rows(uint32_t cur_addr, uint32_t upd_addr, uint32_t count) {
+    // Use at least 32 bits to avoid promotion to signed int for uint16 products.
+    using U = std::conditional_t<sizeof(T) == 8, uint64_t, uint32_t>;
+    auto* cur = reinterpret_cast<volatile tt_l1_ptr T*>(cur_addr);
+    auto* upd = reinterpret_cast<volatile tt_l1_ptr T*>(upd_addr);
+    for (uint32_t i = 0; i < count; ++i) {
+        const T a = cur[i];
+        const T b = upd[i];
+        if constexpr (kReduce == kAdd) {
+            cur[i] = static_cast<T>(static_cast<U>(a) + static_cast<U>(b));
+        } else if constexpr (kReduce == kMul) {
+            cur[i] = static_cast<T>(static_cast<U>(a) * static_cast<U>(b));
+        } else if constexpr (kReduce == kMax) {
+            cur[i] = a > b ? a : b;
+        } else {
+            cur[i] = a < b ? a : b;
+        }
     }
 }
 
@@ -250,42 +260,20 @@ __attribute__((noinline)) void reduce_rows(uint32_t cur_addr, uint32_t upd_addr,
         for (uint32_t i = 0; i < count; ++i) {
             cur[i] = f32_to_f16(reduce_f32<kReduce>(f16_to_f32(cur[i]), f16_to_f32(upd[i])));
         }
+    } else if constexpr (kElem == kI64) {
+        reduce_int_rows<int64_t, kReduce>(cur_addr, upd_addr, count);
     } else if constexpr (kElem == kI32) {
-        auto* cur = reinterpret_cast<volatile tt_l1_ptr int32_t*>(cur_addr);
-        auto* upd = reinterpret_cast<volatile tt_l1_ptr int32_t*>(upd_addr);
-        for (uint32_t i = 0; i < count; ++i) {
-            cur[i] = reduce_int<int32_t, uint32_t, kReduce>(cur[i], upd[i]);
-        }
+        reduce_int_rows<int32_t, kReduce>(cur_addr, upd_addr, count);
     } else if constexpr (kElem == kU32) {
-        auto* cur = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cur_addr);
-        auto* upd = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(upd_addr);
-        for (uint32_t i = 0; i < count; ++i) {
-            cur[i] = reduce_int<uint32_t, uint32_t, kReduce>(cur[i], upd[i]);
-        }
+        reduce_int_rows<uint32_t, kReduce>(cur_addr, upd_addr, count);
     } else if constexpr (kElem == kI16) {
-        auto* cur = reinterpret_cast<volatile tt_l1_ptr int16_t*>(cur_addr);
-        auto* upd = reinterpret_cast<volatile tt_l1_ptr int16_t*>(upd_addr);
-        for (uint32_t i = 0; i < count; ++i) {
-            cur[i] = reduce_int<int16_t, uint16_t, kReduce>(cur[i], upd[i]);
-        }
+        reduce_int_rows<int16_t, kReduce>(cur_addr, upd_addr, count);
     } else if constexpr (kElem == kU16) {
-        auto* cur = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(cur_addr);
-        auto* upd = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(upd_addr);
-        for (uint32_t i = 0; i < count; ++i) {
-            cur[i] = reduce_int<uint16_t, uint16_t, kReduce>(cur[i], upd[i]);
-        }
+        reduce_int_rows<uint16_t, kReduce>(cur_addr, upd_addr, count);
     } else if constexpr (kElem == kI8) {
-        auto* cur = reinterpret_cast<volatile tt_l1_ptr int8_t*>(cur_addr);
-        auto* upd = reinterpret_cast<volatile tt_l1_ptr int8_t*>(upd_addr);
-        for (uint32_t i = 0; i < count; ++i) {
-            cur[i] = reduce_int<int8_t, uint8_t, kReduce>(cur[i], upd[i]);
-        }
+        reduce_int_rows<int8_t, kReduce>(cur_addr, upd_addr, count);
     } else if constexpr (kElem == kU8) {
-        auto* cur = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(cur_addr);
-        auto* upd = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(upd_addr);
-        for (uint32_t i = 0; i < count; ++i) {
-            cur[i] = reduce_int<uint8_t, uint8_t, kReduce>(cur[i], upd[i]);
-        }
+        reduce_int_rows<uint8_t, kReduce>(cur_addr, upd_addr, count);
     }
 }
 
