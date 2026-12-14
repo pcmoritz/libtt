@@ -1,9 +1,20 @@
 --- a/lib/Dialect/TTNN/Transforms/TTNNLayout.cpp
 +++ b/lib/Dialect/TTNN/Transforms/TTNNLayout.cpp
-@@ -238,6 +238,23 @@
+@@ -228,7 +228,8 @@
+   if (mlir::isa<ttir::RowsGatherOp, ttir::RowsScatterOp>(owner)) {
+     return true;
+   }
+-  if (mlir::isa<ttir::ReshapeOp, ttir::PermuteOp, ttir::ConcatOp>(owner)) {
++  if (mlir::isa<ttir::ReshapeOp, ttir::PermuteOp, ttir::ConcatOp,
++                ttir::SliceStaticOp>(owner)) {
+     return keepsRowMajor(owner);
+   }
+   return false;
+@@ -238,7 +239,29 @@
    if (mlir::isa<ttir::RowsGatherOp, ttir::RowsScatterOp>(op)) {
      return true;
    }
+-  if (mlir::isa<ttir::ReshapeOp, ttir::PermuteOp, ttir::ConcatOp>(op)) {
 +  // A reshape of a rows op's result stays row-major as well, and the ops
 +  // using it tilize the reshaped tensor. Tilizing the rows op's result first
 +  // would pad a unit row dimension to 32 rows: a column scatter's [N, 1, M]
@@ -21,10 +32,16 @@
 +      return true;
 +    }
 +  }
-   if (mlir::isa<ttir::ReshapeOp, ttir::PermuteOp, ttir::ConcatOp>(op)) {
++  // Slices too: the part of a row-major row that a scatter writes back
++  // (Qwen4's short-convolution state, whose concatenated window drops its
++  // oldest column: tiled, a 91 us column slice and a 27 us untilize a decode
++  // step).
++  if (mlir::isa<ttir::ReshapeOp, ttir::PermuteOp, ttir::ConcatOp,
++                ttir::SliceStaticOp>(op)) {
      return !op->use_empty() && llvm::all_of(op->getUses(), feedsRowsOp);
    }
-@@ -249,6 +266,35 @@
+   return false;
+@@ -249,6 +272,35 @@
    return keepsRowMajor(op);
  }
  
@@ -60,7 +77,7 @@
  class TTNNLayoutRewriter : public OpInterfaceRewritePattern<ttir::TTIROp> {
  public:
    TTNNLayoutRewriter(MLIRContext *ctx)
-@@ -692,6 +738,15 @@
+@@ -692,6 +744,15 @@
      funcOp.walk([&](mlir::func::ReturnOp returnOp) {
        for (auto [type, operand] :
             llvm::zip_equal(funcOp.getResultTypes(), returnOp->getOperands())) {
@@ -76,7 +93,7 @@
          if (!mlir::isa<RankedTensorType>(type) ||
              !mlir::isa_and_present<ttir::MeshShardOp>(
                  operand.getDefiningOp())) {
-@@ -856,6 +911,11 @@
+@@ -856,6 +917,11 @@
  
        Location newLoc =
            appendInputSuffix(op.getLoc(), operand.getOperandNumber());

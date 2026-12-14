@@ -27,8 +27,8 @@ def assert_equal(got, want):
     np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
-# Trace capture copies its inputs with ttnn.copy, which has no float16 path, so
-# float16 is tested without trace.
+# Trace capture copies its inputs with ttnn.copy, which has no path for tiled
+# float16, so float16 is tested without trace.
 @pytest.mark.parametrize(
     "dtype,trace",
     [(d, t) for d in (jnp.bfloat16, np.float32, np.int32, np.uint32, np.uint8) for t in (False, True)]
@@ -525,7 +525,7 @@ def _compile_ir(tmp_path, fn, *args, trace=False):
         export_tensors="false",
     )
     compiled = jax.jit(fn, compiler_options=options)
-    result = np.asarray(compiled(*[jax.device_put(a, device) for a in args]))
+    result = jax.tree.map(np.asarray, compiled(*[jax.device_put(a, device) for a in args]))
     (ir,) = (tmp_path / "irs").glob("ttnn_runtime_routing_*.mlir")
     return result, ir.read_text()
 
@@ -651,3 +651,30 @@ def test_scatter_whole_rows_of_short_pages(dtype, trace, rows):
         if slot < 9:
             want[slot] = update
     assert_equal(got, want)
+
+
+@pytest.mark.parametrize("trace", [False, True])
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, np.float32, np.int32])
+def test_scatter_of_a_sliced_row_stays_row_major(tmp_path, dtype, trace):
+    # A sliding window per slot, Qwen4's short-convolution state: the slot's
+    # row with a new column appended is read in full, and the row without its
+    # oldest column is written back. The slice of the row-major row feeds only
+    # the scatter, so it is not tilized.
+    rng = np.random.default_rng(42)
+    state = rng.integers(-100, 100, size=(9, 512, 9)).astype(dtype)
+    new = rng.integers(-100, 100, size=(1, 512)).astype(dtype)
+    slot = np.array([5], dtype=np.int32)
+
+    def fn(state, new, slot):
+        window = jnp.concatenate([state[slot], new[:, :, None]], axis=2)
+        return window.sum(axis=2), state.at[slot].set(window[:, :, 1:])
+
+    (total, result), ir = _compile_ir(tmp_path, fn, state, new, slot, trace=trace)
+    window = np.concatenate([state[slot], new[:, :, None]], axis=2)
+    want = state.copy()
+    want[slot] = window[:, :, 1:]
+    assert_equal(result, want)
+    assert_equal(total, window.astype(np.float32).sum(axis=2).astype(dtype))
+    slices = [line for line in ir.splitlines() if '"ttnn.slice_static"' in line and "1x512x9x" in line]
+    assert slices
+    assert not [line for line in ir.splitlines() if '"ttnn.to_layout"' in line and "1x512x9x" in line]
