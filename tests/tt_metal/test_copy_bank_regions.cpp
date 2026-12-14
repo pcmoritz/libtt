@@ -6,18 +6,20 @@
 // [9, 8192, 9] short-convolution state, a page per 18-byte row), rows of a few
 // KiB, page counts that leave the banks uneven, one page, and more pages than
 // fit one chunk per bank, in 16- and 32-bit types; and a copy into a slot that
-// held other data.
+// held other data. ttnn::clone of such a tensor takes the same path.
 #include <gtest/gtest.h>
 
 #include <bit>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <random>
 #include <vector>
 
 #include <tt-metalium/mesh_device.hpp>
 
 #include "ttnn/operations/creation/creation.hpp"
+#include "ttnn/operations/data_movement/clone/clone.hpp"
 #include "ttnn/operations/data_movement/copy/copy.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
@@ -80,8 +82,34 @@ TEST_F(CopyBankRegionsTest, MatchesInput) {
             ttnn::Tensor fresh = ttnn::empty_like(src);
             ttnn::copy(src, fresh);
             EXPECT_EQ(bits(fresh), bits(src)) << shape.volume() << " elements, dtype " << static_cast<int>(dtype) << " into an empty tensor";
+            const ttnn::Tensor cloned = ttnn::clone(src, std::nullopt, std::nullopt, std::nullopt);
+            EXPECT_EQ(cloned.tensor_spec(), src.tensor_spec());
+            EXPECT_NE(cloned.buffer()->address(), src.buffer()->address());
+            EXPECT_EQ(bits(cloned), bits(src)) << shape.volume() << " elements, dtype " << static_cast<int>(dtype) << " cloned";
         }
     }
+}
+
+// Every type ttnn::clone takes row-major: without a type change the copy moves
+// bytes, so it needs no path of its own per type.
+TEST_F(CopyBankRegionsTest, ClonesEveryRowMajorType) {
+    const auto check = [&]<typename T>(DataType dtype) {
+        std::vector<T> values(37 * 300);
+        for (size_t i = 0; i < values.size(); ++i) {
+            values[i] = static_cast<T>(static_cast<float>(i % 120));
+        }
+        const TensorSpec spec(ttnn::Shape({37, 300}), TensorLayout(dtype, PageConfig(Layout::ROW_MAJOR), {}));
+        const ttnn::Tensor src = ttnn::Tensor::from_vector(values, spec).to_device(mesh_device_.get());
+        const ttnn::Tensor cloned = ttnn::clone(src, std::nullopt, std::nullopt, std::nullopt);
+        EXPECT_EQ(cloned.tensor_spec(), src.tensor_spec());
+        EXPECT_EQ(cloned.cpu().to_vector<T>(), values) << "dtype " << static_cast<int>(dtype);
+    };
+    check.operator()<float16>(DataType::FLOAT16);
+    check.operator()<uint8_t>(DataType::UINT8);
+    check.operator()<uint16_t>(DataType::UINT16);
+    check.operator()<uint32_t>(DataType::UINT32);
+    check.operator()<int64_t>(DataType::INT64);
+    check.operator()<uint64_t>(DataType::UINT64);
 }
 
 }  // namespace

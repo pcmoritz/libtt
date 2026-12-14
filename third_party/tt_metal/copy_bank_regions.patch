@@ -1,3 +1,31 @@
+diff --git ttnn/cpp/ttnn/operations/data_movement/clone/clone.cpp ttnn/cpp/ttnn/operations/data_movement/clone/clone.cpp
+--- ttnn/cpp/ttnn/operations/data_movement/clone/clone.cpp
++++ ttnn/cpp/ttnn/operations/data_movement/clone/clone.cpp
+@@ -5,6 +5,7 @@
+ #include "clone.hpp"
+ 
+ #include "device/clone_device_operation.hpp"
++#include "ttnn/operations/data_movement/copy/copy.hpp"
+ 
+ namespace ttnn {
+ 
+@@ -14,6 +15,16 @@
+     const std::optional<MemoryConfig>& memory_config,
+     const std::optional<DeviceComputeKernelConfig>& compute_kernel_config,
+     const std::optional<CoreRangeSet>& sub_core_grids) {
++    // libtt: an interleaved DRAM row-major tensor is copied by DRAM bank regions (copy_bank_regions.cpp), not a row at
++    // a time: cloning a [9, 8192, 9] BF16 trace output took 260 us.
++    const MemoryConfig& input_config = input.memory_config();
++    if (input.layout() == Layout::ROW_MAJOR && input.physical_volume() > 0 &&
++        input.padded_shape() == input.logical_shape() && dtype.value_or(input.dtype()) == input.dtype() &&
++        input_config.memory_layout() == TensorMemoryLayout::INTERLEAVED &&
++        input_config.buffer_type() == BufferType::DRAM && memory_config.value_or(input_config) == input_config &&
++        !sub_core_grids.has_value()) {
++        return ttnn::assign(input, input_config);
++    }
+     return ttnn::prim::clone(input, dtype, memory_config, compute_kernel_config, sub_core_grids);
+ }
+ }  // namespace ttnn
 diff --git ttnn/cpp/ttnn/operations/data_movement/copy/device/copy_same_memory_config_program_factory.cpp ttnn/cpp/ttnn/operations/data_movement/copy/device/copy_same_memory_config_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/data_movement/copy/device/copy_same_memory_config_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/data_movement/copy/device/copy_same_memory_config_program_factory.cpp
