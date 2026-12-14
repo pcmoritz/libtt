@@ -95,6 +95,7 @@ enum ElemKind : uint32_t {
     kU16 = 7,
     kI8 = 8,
     kU8 = 9,
+    kU64 = 10,
 };
 
 enum ReduceKind : uint32_t { kNone = 0, kAdd = 1, kMul = 2, kMax = 3, kMin = 4 };
@@ -285,6 +286,12 @@ __attribute__((noinline)) void reduce_rows(uint32_t cur_addr, uint32_t upd_addr,
         auto* upd = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(upd_addr);
         for (uint32_t i = 0; i < count; ++i) {
             cur[i] = reduce_int<uint8_t, uint8_t, kReduce>(cur[i], upd[i]);
+        }
+    } else if constexpr (kElem == kU64) {
+        auto* cur = reinterpret_cast<volatile tt_l1_ptr uint64_t*>(cur_addr);
+        auto* upd = reinterpret_cast<volatile tt_l1_ptr uint64_t*>(upd_addr);
+        for (uint32_t i = 0; i < count; ++i) {
+            cur[i] = reduce_int<uint64_t, uint64_t, kReduce>(cur[i], upd[i]);
         }
     }
 }

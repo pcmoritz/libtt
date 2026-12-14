@@ -36,6 +36,7 @@
 #include "mlir/IR/TypeUtilities.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "stablehlo/dialect/StablehloOps.h"
+#include "ttnn/operations/experimental/wide_int/wide_int_op.hpp"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 
@@ -236,20 +237,53 @@ Canonical canonicalize(ArrayRef<OperandDim> operandDims) {
   return c;
 }
 
+// Reshapes and permutes the table and the updates. ttnn's views don't take
+// uint64, which a wide_int copy reads through the view's strides instead.
+Value copyUint64(ConversionPatternRewriter &rewriter, Location loc, Value value,
+                 ArrayRef<int64_t> shape, ArrayRef<int64_t> strides) {
+  auto type = mlir::cast<RankedTensorType>(value.getType()).clone(shape);
+  return rewriter.create<ttir::WideIntOp>(
+      loc, type, value,
+      static_cast<int32_t>(::ttnn::experimental::WideIntOp::Copy),
+      /*is_signed=*/false, ArrayRef<int64_t>{0}, strides);
+}
+
+Value reshape(ConversionPatternRewriter &rewriter, Location loc, Value value,
+              ArrayRef<int64_t> shape) {
+  auto type = mlir::cast<RankedTensorType>(value.getType());
+  if (type.getElementType().isUnsignedInteger(64) && type.getShape() != shape) {
+    return copyUint64(rewriter, loc, value, shape,
+                      ttmlir::utils::calculateStrides(shape));
+  }
+  return ttir::utils::createReshapeOp(rewriter, loc, value, shape);
+}
+
+Value permute(ConversionPatternRewriter &rewriter, Location loc, Value value,
+              ArrayRef<int64_t> permutation) {
+  auto type = mlir::cast<RankedTensorType>(value.getType());
+  ArrayRef<int64_t> inputShape = type.getShape();
+  SmallVector<int64_t> shape =
+      ttmlir::utils::applyPermutation(inputShape, permutation);
+  if (type.getElementType().isUnsignedInteger(64)) {
+    SmallVector<int64_t> strides = ttmlir::utils::calculateStrides(inputShape);
+    return copyUint64(rewriter, loc, value, shape,
+                      ttmlir::utils::applyPermutation(
+                          ArrayRef<int64_t>(strides), permutation));
+  }
+  return rewriter.create<ttir::PermuteOp>(loc, type.clone(shape), value,
+                                          permutation);
+}
+
 // Emits the operand as the [B, N, R] table.
 Value buildTable(ConversionPatternRewriter &rewriter, Location loc,
                  Value operand, const Canonical &c) {
-  auto type = mlir::cast<RankedTensorType>(operand.getType());
   if (!isIdentity(c.permutation)) {
-    SmallVector<int64_t> shape =
-        ttmlir::utils::applyPermutation(type.getShape(), c.permutation);
-    operand = rewriter.create<ttir::PermuteOp>(
-        ttmlir::utils::appendLocationSuffix(loc, "_permute_table"),
-        type.clone(shape), operand, c.permutation);
+    operand = permute(
+        rewriter, ttmlir::utils::appendLocationSuffix(loc, "_permute_table"),
+        operand, c.permutation);
   }
-  return ttir::utils::createReshapeOp(
-      rewriter, ttmlir::utils::appendLocationSuffix(loc, "_table"), operand,
-      c.tableShape());
+  return reshape(rewriter, ttmlir::utils::appendLocationSuffix(loc, "_table"),
+                 operand, c.tableShape());
 }
 
 // Moves dimensions by `permutation`: a reshape when only size-1 dimensions
@@ -822,12 +856,12 @@ Value untable(ConversionPatternRewriter &rewriter, Location loc, Value scattered
               const Canonical &c, RankedTensorType operandType) {
   SmallVector<int64_t> permutedShape =
       ttmlir::utils::applyPermutation(operandType.getShape(), c.permutation);
-  Value result = ttir::utils::createReshapeOp(
-      rewriter, ttmlir::utils::appendLocationSuffix(loc, "_untable"),
-      scattered, permutedShape);
+  Value result =
+      reshape(rewriter, ttmlir::utils::appendLocationSuffix(loc, "_untable"),
+              scattered, permutedShape);
   if (!isIdentity(c.permutation)) {
-    result = rewriter.create<ttir::PermuteOp>(
-        ttmlir::utils::appendLocationSuffix(loc, "_unpermute"), operandType,
+    result = permute(
+        rewriter, ttmlir::utils::appendLocationSuffix(loc, "_unpermute"),
         result, ttmlir::utils::inversePermutation(c.permutation));
   }
   return result;
@@ -1080,15 +1114,14 @@ public:
     }
     Value source = updates;
     if (!isIdentity(updatePermutation)) {
-      source = rewriter.create<ttir::PermuteOp>(
-          ttmlir::utils::appendLocationSuffix(loc, "_permute_updates"),
-          updatesType.clone(
-              ttmlir::utils::applyPermutation(updatesShape, updatePermutation)),
-          source, updatePermutation);
+      source = permute(
+          rewriter,
+          ttmlir::utils::appendLocationSuffix(loc, "_permute_updates"), source,
+          updatePermutation);
     }
-    source = ttir::utils::createReshapeOp(
-        rewriter, ttmlir::utils::appendLocationSuffix(loc, "_source"), source,
-        sourceType.getShape());
+    source = reshape(rewriter,
+                     ttmlir::utils::appendLocationSuffix(loc, "_source"),
+                     source, sourceType.getShape());
     if (computation->negateUpdates) {
       source = rewriter.create<ttir::NegOp>(loc, sourceType, source);
     }
