@@ -362,6 +362,21 @@ def test_uint64_strided_buffers_and_bitcasts():
         np.testing.assert_array_equal(np.asarray(restored), values)
 
 
+@pytest.mark.parametrize("impl", ["threefry2x32", "unsafe_rbg"])
+def test_split_in_loop(impl):
+    # The loop carries uint32 words, but splitting the key uses a uint64
+    # counter (Threefry) or bitcasts the words to uint64 (RBG).
+    def split(_, key):
+        return jax.random.split(key)[0]
+
+    key = jax.random.key(13, impl=impl)
+    expected = key
+    for i in range(3):
+        expected = split(i, expected)
+    actual = jax.lax.fori_loop(0, 3, split, key)
+    np.testing.assert_array_equal(jax.random.key_data(actual), jax.random.key_data(expected))
+
+
 def test_jax_rbg_key_bitcasts():
     # JAX stores RBG state as u32[4], bitcasting to/from u64[2]. Its initial
     # state duplicates the key words: high seed and counter bits must not cancel.
