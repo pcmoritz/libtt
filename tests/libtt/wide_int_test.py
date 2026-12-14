@@ -287,6 +287,28 @@ def test_scatter_set(dtype):
     assert_same(run(lambda a, i: a.at[i].set(a[:2]), x, idx), want)
 
 
+@pytest.mark.parametrize("minimum", [True, False])
+def test_scatter_extrema(minimum):
+    # Empty bags keep the identity, even when it is also used to mask updates.
+    identity = np.iinfo(np.int64).max if minimum else np.iinfo(np.int64).min
+    rows = np.array([1, 1, 2], np.int64)
+    updates = np.array(
+        [[2**32, -1, 2**31 - 1], [1, -(2**32), 2**31], [identity, 2**40, -2**40]], np.int64
+    )
+
+    def f(i, x):
+        dest = jnp.full((3, 3), identity, dtype=jnp.int64).at[i]
+        values = dest.min(x) if minimum else dest.max(x)
+        return values, jnp.where(values == identity, 0, values)
+
+    expected = np.full((3, 3), identity, np.int64)
+    (np.minimum if minimum else np.maximum).at(expected, rows, updates)
+    values, masked = run(f, rows, updates)
+    assert_same(values, expected)
+    assert_same(masked, np.where(expected == identity, 0, expected))
+    assert_same(run(lambda i, x: f(i, x)[0].astype(jnp.int32), rows, updates), expected.astype(np.int32))
+
+
 def _dus(a, u, i, j):
     out = a.copy()
     out[i : i + u.shape[0], j : j + u.shape[1]] = u

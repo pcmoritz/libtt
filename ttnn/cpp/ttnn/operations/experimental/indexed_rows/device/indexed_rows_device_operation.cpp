@@ -142,7 +142,8 @@ void validate_indexed_rows(const IndexedRowsParams& params, const IndexedRowsInp
             TT_FATAL(
                 dtype == DataType::FLOAT32 || dtype == DataType::BFLOAT16 || dtype == DataType::FLOAT16 ||
                     dtype == DataType::INT32 || dtype == DataType::UINT32 || dtype == DataType::UINT16 ||
-                    dtype == DataType::UINT8 || dtype == DataType::INT8,
+                    dtype == DataType::UINT8 || dtype == DataType::INT8 ||
+                    (dtype == DataType::INT64 && (params.reduce == RowsReduce::Min || params.reduce == RowsReduce::Max)),
                 "rows_scatter: cannot reduce {} rows",
                 dtype);
         }
