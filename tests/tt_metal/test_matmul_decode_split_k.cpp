@@ -116,6 +116,20 @@ TEST_F(MatmulDecodeSplitKTest, TransposedWeight) {
     EXPECT_LT(matmul_error(4096, 96, true, DataType::BFLOAT16, DataType::BFLOAT16, split_config(8, 4)), 0.03);
 }
 
+// Transposed weights of one or two K blocks a core, whose cores each start at
+// another K tile of a block (rotate_k): whole rows on one core ([8192, 256]
+// and [4096, 512], two or three output tiles a core), and K split into eight
+// shares ([256, 8192], [4, 8192]) or fewer ([256, 4096]).
+TEST_F(MatmulDecodeSplitKTest, TransposedWeightRotatesBanks) {
+    for (const DataType weight : {DataType::BFLOAT16, DataType::BFLOAT8_B}) {
+        EXPECT_LT(matmul_error(256, 8192, true, weight, DataType::BFLOAT16, std::nullopt), 0.03);
+        EXPECT_LT(matmul_error(512, 4096, true, weight, DataType::BFLOAT16, std::nullopt), 0.03);
+        EXPECT_LT(matmul_error(8192, 256, true, weight, DataType::BFLOAT16, std::nullopt), 0.03);
+        EXPECT_LT(matmul_error(8192, 4, true, weight, DataType::BFLOAT16, std::nullopt), 0.03);
+        EXPECT_LT(matmul_error(4096, 256, true, weight, DataType::BFLOAT16, std::nullopt), 0.03);
+    }
+}
+
 TEST_F(MatmulDecodeSplitKTest, FP32OutputKeepsPartialSumPrecision) {
     // Integers small enough that FP32 sums are exact, so any rounding of a
     // partial sum to a narrower type shows.

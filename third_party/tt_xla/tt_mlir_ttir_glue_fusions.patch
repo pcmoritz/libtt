@@ -208,7 +208,7 @@ diff --git a/lib/Dialect/TTIR/Transforms/TTIRFusing.cpp b/lib/Dialect/TTIR/Trans
      auto gammaType = mlir::cast<RankedTensorType>(gamma.getType());
      // Gamma must be [D] or [1, ..., 1, D]. Validate before creating any ops.
      auto gammaShape = gammaType.getShape();
-@@ -4139,6 +4234,148 @@ public:
+@@ -4139,6 +4234,423 @@ public:
    }
  };
  
@@ -227,22 +227,69 @@ diff --git a/lib/Dialect/TTIR/Transforms/TTIRFusing.cpp b/lib/Dialect/TTIR/Trans
 +  return tiles * llvm::divideCeil(rank >= 1 ? shape[rank - 1] : 1, 32);
 +}
 +
++static bool isConstantOperand(Value operand) {
++  Operation *source = utils::lookThroughLayoutOps(operand).getDefiningOp();
++  return (source && source->hasTrait<mlir::OpTrait::ConstantLike>()) ||
++         mlir::isa_and_present<FullOp, ZerosOp, OnesOp>(source) ||
++         ttcore::valueTracesToConstantArgs(operand);
++}
++
++// Whether `value` is computed from one function argument alone, by
++// single-use reshapes and elementwise ops whose other operands are constants:
++// a PyTorch program's weights are runtime arguments, so a norm weight's
++// (1 + w) in FP32 is one. HoistReshapeToFewerTilesPattern carries a reshape of
++// it up to the argument, one reshape of the weight per call.
++static bool tracesToOneArgument(Value value, int depth = 0) {
++  if (mlir::isa<BlockArgument>(value)) {
++    return mlir::isa<func::FuncOp>(
++        mlir::cast<BlockArgument>(value).getOwner()->getParentOp());
++  }
++  Operation *op = value.getDefiningOp();
++  if (depth > 8 || !op || !value.hasOneUse()) {
++    return false;
++  }
++  if (auto reshape = mlir::dyn_cast<ReshapeOp>(op)) {
++    return tracesToOneArgument(reshape.getInput(), depth + 1);
++  }
++  if (!mlir::isa<ElementwiseUnary, ElementwiseBinary>(op)) {
++    return false;
++  }
++  Value runtime;
++  for (Value operand : op->getOperands()) {
++    if (isConstantOperand(operand)) {
++      continue;
++    }
++    if (runtime) {
++      return false;
++    }
++    runtime = operand;
++  }
++  return runtime && tracesToOneArgument(runtime, depth + 1);
++}
++
 +// The index of the one operand of elementwise `op` (of result type `type`)
 +// that is a runtime value of the op's shape, when every other operand is free
 +// to reshape: a constant or parameter (its reshape runs in const-eval) that
-+// is a scalar or has the op's shape. nullopt otherwise.
++// is a scalar or has the op's shape, or a value of the op's shape computed
++// from one function argument (tracesToOneArgument). nullopt otherwise.
 +static std::optional<unsigned> findReshapedOperand(Operation *op,
 +                                                   RankedTensorType type) {
-+  std::optional<unsigned> data;
++  // An operand computed from one argument is free next to other data, and
++  // the data itself otherwise.
++  std::optional<unsigned> data, chain;
 +  for (auto [i, operand] : llvm::enumerate(op->getOperands())) {
 +    auto operandType = mlir::cast<RankedTensorType>(operand.getType());
-+    Operation *source = utils::lookThroughLayoutOps(operand).getDefiningOp();
-+    bool constant =
-+        (source && source->hasTrait<mlir::OpTrait::ConstantLike>()) ||
-+        mlir::isa_and_present<FullOp, ZerosOp, OnesOp>(source) ||
-+        ttcore::valueTracesToConstantArgs(operand);
-+    bool free = constant && (operandType.getNumElements() == 1 ||
-+                             operandType.getShape() == type.getShape());
++    bool free = isConstantOperand(operand) &&
++                (operandType.getNumElements() == 1 ||
++                 operandType.getShape() == type.getShape());
++    // A reshape from fewer tiles is the data, whatever it reads.
++    auto reshape = operand.getDefiningOp<ReshapeOp>();
++    if (!free && operandType.getShape() == type.getShape() &&
++        !(reshape && tileCount(reshape.getInput().getType()) < tileCount(type)) &&
++        tracesToOneArgument(operand)) {
++      chain = chain ? chain : std::optional<unsigned>(i);
++      continue;
++    }
 +    if (free) {
 +      continue;
 +    }
@@ -251,7 +298,7 @@ diff --git a/lib/Dialect/TTIR/Transforms/TTIRFusing.cpp b/lib/Dialect/TTIR/Trans
 +    }
 +    data = i;
 +  }
-+  return data;
++  return data ? data : chain;
 +}
 +
 +// `op` rebuilt with result shape `shape`: operand `data` becomes `value` and
@@ -354,10 +401,238 @@ diff --git a/lib/Dialect/TTIR/Transforms/TTIRFusing.cpp b/lib/Dialect/TTIR/Trans
 +  }
 +};
 +
++// reshape(v(op(x, u(reshape(y))))) -> v(op(reshape(x), u(y))) when the outer
++// reshape restores y's shape, u and v are chains of single-use unary
++// elementwise ops (perhaps empty) and x is op's only other operand of its
++// shape: one reshape instead of two, whichever side has fewer tiles; and
++// reshape(v(reshape(y))) -> v(y). Qwen4's GDN output gate multiplies
++// norm(core) [8, 128] by sigmoid(z), z [1, 1024] viewed as [8, 128] (in FP32
++// between typecasts), and views the product back as [1, 1024] for the output
++// projection. A y free to reshape is SinkReshapeToFewerTilesPattern's case,
++// which would undo this.
++class ElementwiseBetweenInverseReshapesPattern
++    : public mlir::OpRewritePattern<ReshapeOp> {
++  using mlir::OpRewritePattern<ReshapeOp>::OpRewritePattern;
++
++  static bool isSingleUseUnary(Operation *op) {
++    return op && op->hasOneUse() && op->getNumOperands() == 1 &&
++           op->getNumResults() == 1 && mlir::isa<ElementwiseUnary>(op);
++  }
++
++  // `unary` again on `value`, of `shape`.
++  static Value rebuildUnary(PatternRewriter &rewriter, Operation *unary,
++                            Value value, ArrayRef<int64_t> shape) {
++    auto type = mlir::cast<RankedTensorType>(unary->getResult(0).getType());
++    return rewriter
++        .create(unary->getLoc(),
++                rewriter.getStringAttr(unary->getName().getStringRef()),
++                ValueRange{value},
++                RankedTensorType::get(shape, type.getElementType()),
++                unary->getAttrs())
++        ->getResult(0);
++  }
++
++  // The reshape from `target` at the end of a chain of single-use unary ops
++  // from `value` (pushed to `chain`, outermost first), unless its input is
++  // free to reshape.
++  static ReshapeOp innerReshape(Value value, ArrayRef<int64_t> target,
++                                SmallVector<Operation *> &chain) {
++    while (isSingleUseUnary(value.getDefiningOp())) {
++      chain.push_back(value.getDefiningOp());
++      value = value.getDefiningOp()->getOperand(0);
++    }
++    auto reshape = value.getDefiningOp<ReshapeOp>();
++    if (!reshape || !reshape->hasOneUse() ||
++        reshape.getInput().getType().getShape() != target ||
++        isConstantOperand(reshape.getInput()) ||
++        tracesToOneArgument(reshape.getInput())) {
++      return nullptr;
++    }
++    return reshape;
++  }
++
++public:
++  mlir::LogicalResult
++  matchAndRewrite(ReshapeOp outer,
++                  mlir::PatternRewriter &rewriter) const final {
++    ArrayRef<int64_t> target = outer.getType().getShape();
++    SmallVector<Operation *> head;
++    Value core;
++    if (ReshapeOp only = innerReshape(outer.getInput(), target, head)) {
++      core = only.getInput();
++    } else {
++      head.clear();
++      Value value = outer.getInput();
++      while (isSingleUseUnary(value.getDefiningOp())) {
++        head.push_back(value.getDefiningOp());
++        value = value.getDefiningOp()->getOperand(0);
++      }
++      Operation *op = value.getDefiningOp();
++      if (!op || !op->hasOneUse() || op->getNumResults() != 1 ||
++          !mlir::isa<ElementwiseBinary>(op)) {
++        return mlir::failure();
++      }
++      auto type = mlir::cast<RankedTensorType>(op->getResult(0).getType());
++      std::optional<unsigned> inner, other;
++      SmallVector<Operation *> chain;
++      ReshapeOp reshape;
++      unsigned others = 0;
++      for (auto [i, operand] : llvm::enumerate(op->getOperands())) {
++        auto operandType = mlir::cast<RankedTensorType>(operand.getType());
++        if (operandType.getNumElements() == 1) {
++          continue;
++        }
++        if (operandType.getShape() != type.getShape()) {
++          return mlir::failure();
++        }
++        if (!inner) {
++          SmallVector<Operation *> ops;
++          if (ReshapeOp r = innerReshape(operand, target, ops)) {
++            inner = i;
++            chain = std::move(ops);
++            reshape = r;
++            continue;
++          }
++        }
++        ++others;
++        other = i;
++      }
++      if (!inner || others > 1) {
++        return mlir::failure();
++      }
++      Value value2 = reshape.getInput();
++      for (Operation *unary : llvm::reverse(chain)) {
++        value2 = rebuildUnary(rewriter, unary, value2, target);
++      }
++      // x's own single-use unary ops (a typecast, say) go after its reshape,
++      // so that they stay with op in one fused kernel.
++      Value x;
++      if (other) {
++        SmallVector<Operation *> xChain;
++        Value base = op->getOperand(*other);
++        while (isSingleUseUnary(base.getDefiningOp())) {
++          xChain.push_back(base.getDefiningOp());
++          base = base.getDefiningOp()->getOperand(0);
++        }
++        x = utils::createReshapeOp(rewriter, op->getLoc(), base, target);
++        for (Operation *unary : llvm::reverse(xChain)) {
++          x = rebuildUnary(rewriter, unary, x, target);
++        }
++      }
++      SmallVector<Value> operands;
++      for (auto [i, operand] : llvm::enumerate(op->getOperands())) {
++        if (i == *inner) {
++          operands.push_back(value2);
++        } else if (other && i == *other) {
++          operands.push_back(x);
++        } else {
++          // A one-element operand.
++          SmallVector<int64_t> ones(target.size(), 1);
++          operands.push_back(
++              utils::createReshapeOp(rewriter, op->getLoc(), operand, ones));
++        }
++      }
++      core = rewriter
++                 .create(op->getLoc(),
++                         rewriter.getStringAttr(op->getName().getStringRef()),
++                         operands,
++                         RankedTensorType::get(target, type.getElementType()),
++                         op->getAttrs())
++                 ->getResult(0);
++    }
++    for (Operation *unary : llvm::reverse(head)) {
++      core = rebuildUnary(rewriter, unary, core, target);
++    }
++    rewriter.replaceOp(outer, core);
++    return mlir::success();
++  }
++};
++
++// slice(reshape(x)) -> reshape(slice(x)) when the reshape only inserts or
++// removes size-1 dims: the slice then runs on x's tiles. Qwen4's partial RoPE
++// splits a key head [1, 256] through its rank-1 view [256], whose slices take
++// a slow path (9 us each, against a tile-aligned slice of [1, 256]); the
++// reshape back afterwards folds with the ones that follow.
++class SliceThroughUnitReshapePattern
++    : public mlir::OpRewritePattern<SliceStaticOp> {
++  using mlir::OpRewritePattern<SliceStaticOp>::OpRewritePattern;
++
++public:
++  mlir::LogicalResult
++  matchAndRewrite(SliceStaticOp slice,
++                  mlir::PatternRewriter &rewriter) const final {
++    // The reshape may feed several slices (a head split in two): each
++    // takes its part of x.
++    auto reshape = slice.getInput().getDefiningOp<ReshapeOp>();
++    if (!reshape) {
++      return mlir::failure();
++    }
++    auto inputType = mlir::cast<RankedTensorType>(reshape.getInput().getType());
++    auto viewType = mlir::cast<RankedTensorType>(reshape.getType());
++    // The non-unit dims, in order, must be the same on both sides; map each
++    // view dim to its input dim (unit view dims map to none).
++    SmallVector<int64_t> inputDims, viewDims;
++    for (int64_t d = 0; d < inputType.getRank(); ++d) {
++      if (inputType.getDimSize(d) != 1) {
++        inputDims.push_back(d);
++      }
++    }
++    for (int64_t d = 0; d < viewType.getRank(); ++d) {
++      if (viewType.getDimSize(d) != 1) {
++        viewDims.push_back(d);
++      }
++    }
++    if (inputDims.size() != viewDims.size()) {
++      return mlir::failure();
++    }
++    for (auto [i, v] : llvm::zip_equal(inputDims, viewDims)) {
++      if (inputType.getDimSize(i) != viewType.getDimSize(v)) {
++        return mlir::failure();
++      }
++    }
++    auto begins = slice.getBegins().getValue();
++    auto ends = slice.getEnds().getValue();
++    auto steps = slice.getStep().getValue();
++    SmallVector<int32_t> newBegins(inputType.getRank(), 0);
++    SmallVector<int32_t> newEnds(inputType.getShape().begin(),
++                                 inputType.getShape().end());
++    SmallVector<int32_t> newSteps(inputType.getRank(), 1);
++    SmallVector<int64_t> newShape(inputType.getShape());
++    for (int64_t v = 0; v < viewType.getRank(); ++v) {
++      auto begin = mlir::cast<IntegerAttr>(begins[v]).getInt();
++      auto end = mlir::cast<IntegerAttr>(ends[v]).getInt();
++      auto step = mlir::cast<IntegerAttr>(steps[v]).getInt();
++      auto it = llvm::find(viewDims, v);
++      if (it == viewDims.end()) {
++        if (begin != 0 || end != 1 || step != 1) {
++          return mlir::failure();
++        }
++        continue;
++      }
++      int64_t d = inputDims[it - viewDims.begin()];
++      newBegins[d] = static_cast<int32_t>(begin);
++      newEnds[d] = static_cast<int32_t>(end);
++      newSteps[d] = static_cast<int32_t>(step);
++      newShape[d] = mlir::cast<RankedTensorType>(slice.getType()).getDimSize(v);
++    }
++    auto newType = RankedTensorType::get(
++        newShape, mlir::cast<RankedTensorType>(slice.getType()).getElementType());
++    Value sliced = rewriter.create<SliceStaticOp>(
++        slice.getLoc(), newType, reshape.getInput(),
++        rewriter.getI32ArrayAttr(newBegins), rewriter.getI32ArrayAttr(newEnds),
++        rewriter.getI32ArrayAttr(newSteps));
++    rewriter.replaceOp(slice, utils::createReshapeOp(
++                                  rewriter, slice.getLoc(), sliced,
++                                  mlir::cast<RankedTensorType>(slice.getType())
++                                      .getShape()));
++    return mlir::success();
++  }
++};
++
  class TTIRFusingPass : public impl::TTIRFusingBase<TTIRFusingPass> {
  public:
    using impl::TTIRFusingBase<TTIRFusingPass>::TTIRFusingBase;
-@@ -4188,7 +4425,8 @@ public:
+@@ -4188,7 +4653,8 @@ public:
        }
        patterns.add<RepVGGConvSumFusionPattern>(&getContext());
        patterns.add<ConcatenateHeadsUpdatePattern>(&getContext());
@@ -367,7 +642,7 @@ diff --git a/lib/Dialect/TTIR/Transforms/TTIRFusing.cpp b/lib/Dialect/TTIR/Trans
        patterns.add<SpatialMeanOptimizationPattern>(&getContext());
        patterns.add<SharedLHSMatmulFusion<MatmulOp>>(&getContext());
        patterns.add<SharedLHSMatmulFusion<LinearOp>>(&getContext());
-@@ -4203,6 +4441,7 @@ public:
+@@ -4203,6 +4669,7 @@ public:
        patterns.add<GeluFusionPattern>(&getContext());
        patterns.add<Relu6FusionPattern>(&getContext());
        patterns.add<SiluFusionPattern>(&getContext());
@@ -375,10 +650,17 @@ diff --git a/lib/Dialect/TTIR/Transforms/TTIRFusing.cpp b/lib/Dialect/TTIR/Trans
        patterns.add<HardsigmoidFusionPattern>(&getContext());
        patterns.add<MishFusingPattern>(&getContext());
        patterns.add<ReshapeBroadcastReshapeToRepeatPattern>(&getContext());
-@@ -4221,6 +4460,13 @@ public:
+@@ -4221,6 +4688,20 @@ public:
        config.setUseTopDownTraversal(true);
        (void)applyPatternsGreedily(getOperation(), std::move(patterns), config);
      }
++    {
++      // Reshapes around elementwise ops and slices, after the fusions.
++      RewritePatternSet patterns(&getContext());
++      patterns.add<ElementwiseBetweenInverseReshapesPattern,
++                   SliceThroughUnitReshapePattern>(&getContext());
++      (void)applyPatternsGreedily(getOperation(), std::move(patterns));
++    }
 +    {
 +      // After the fusions, which match the graph as the frontend wrote it.
 +      RewritePatternSet patterns(&getContext());

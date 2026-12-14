@@ -5,9 +5,8 @@
 // result must equal the projection followed by SiluAndMul's ops (the halves
 // sliced, the gate cast to FP32, silu, cast back to BF16, times up) bit for
 // bit: BF16 weights in either layout and FP8 weights with row, column and
-// single column scales, for one to 32 rows. The shapes keep the projection on
-// the decode program unsplit over K, as the fused one runs; a narrower weight,
-// whose matmul splits over K, runs SiluAndMul's ops apart.
+// single column scales, for one to 32 rows, on the decode program unsplit over
+// K and, for narrow weights, split over K.
 #include <gtest/gtest.h>
 
 #include <bit>
@@ -166,12 +165,17 @@ TEST_F(MatmulExactSwiGLUTest, Float8Scaled) {
     }
 }
 
-// Qwen3-0.6B's gate and up projection on four chips, [1024, 1536]: too narrow
-// for the decode program unsplit over K.
-TEST_F(MatmulExactSwiGLUTest, SplitOverKRunsTheOpsApart) {
+// Projections too narrow for the decode program unsplit over K, whose owner
+// cores add both halves' partial sums before SiluAndMul: Qwen3-0.6B's gate and
+// up projection on four chips, [1024, 1536], and Qwen4-35B-A3B's shared expert,
+// [2048, 256].
+TEST_F(MatmulExactSwiGLUTest, SplitOverK) {
     for (uint32_t M : {1u, 4u}) {
         EXPECT_EQ(bf16_mismatches(M, 1024, 768, true), 0u) << M;
         EXPECT_EQ(fp8_mismatches(M, 1024, 768, Col::Column), 0u) << M;
+        EXPECT_EQ(bf16_mismatches(M, 2048, 128, true), 0u) << M;
+        EXPECT_EQ(bf16_mismatches(M, 2048, 128, false), 0u) << M;
+        EXPECT_EQ(fp8_mismatches(M, 2048, 128, Col::Scalar), 0u) << M;
     }
 }
 

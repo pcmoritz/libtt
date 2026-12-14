@@ -10,6 +10,7 @@
 
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/work_split.hpp>
 
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
@@ -387,6 +388,87 @@ ttnn::device_operation::ProgramArtifacts RowsScatterProgramFactory::create_progr
     run_args.kernel_run_args.push_back(std::move(reader_run_args));
     run_args.kernel_run_args.push_back(std::move(writer_run_args));
     run_args.tensor_args = {{TABLE, table}, {INDICES, indices}, {SOURCE, source}, {OUTPUT, output}};
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
+}
+
+
+ttnn::device_operation::ProgramArtifacts RowsPutBanksProgramFactory::create_program_artifacts(
+    const IndexedRowsParams& params, const IndexedRowsInputs& in, std::vector<Tensor>& outputs) {
+    const auto& indices = in.indices.mesh_tensor();
+    const auto& source = in.source->mesh_tensor();
+    const auto& output = outputs.at(0).mesh_tensor();
+    const auto& device = output.device();
+    Geometry g = geometry(params, in);
+
+    // Each bank holds a row's S / num_banks pages as one block, copied in
+    // chunks of up to 16 KiB; the units (bank, chunk) of a row are dealt out to
+    // the cores, each taking its units of every row (see rows_put_banks.cpp).
+    const uint32_t num_banks = outputs.at(0).device()->allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM);
+    const uint32_t aligned_page = outputs.at(0).buffer()->aligned_page_size();
+    const uint32_t block_pages = g.table.S / num_banks;
+    const uint32_t chunk_pages = std::clamp<uint32_t>((16 * 1024) / aligned_page, 1, block_pages);
+    const uint32_t units = num_banks * ((block_pages + chunk_pages - 1) / chunk_pages);
+    const Split s = split(device, units);
+    g.compile_time_args["batches"] = g.table.B;
+    g.compile_time_args["num_banks"] = num_banks;
+    g.compile_time_args["aligned_page"] = aligned_page;
+    g.compile_time_args["chunk_pages"] = chunk_pages;
+
+    const KernelSpecName PUT{"put"};
+    const DFBSpecName INDEX_DFB{"index"};
+    const DFBSpecName CHUNK_DFB{"chunk"};
+    const TensorParamName INDICES{"indices"};
+    const TensorParamName SOURCE{"source"};
+    const TensorParamName OUTPUT{"output"};
+
+    Group<DataflowBufferSpec> dataflow_buffers = {
+        {.unique_id = INDEX_DFB, .entry_size = g.index_entry_bytes, .num_entries = 1},
+        {.unique_id = CHUNK_DFB, .entry_size = chunk_pages * aligned_page, .num_entries = 1},
+    };
+    KernelSpec put{
+        .unique_id = PUT,
+        .source = std::string(kKernelDir) + "rows_put_banks.cpp",
+        .compiler_options = g.compiler_options,
+        .dfb_bindings =
+            {
+                DFBBinding{.dfb_spec_name = INDEX_DFB, .accessor_name = "index", .endpoint_type = DFBEndpointType::PRODUCER},
+                DFBBinding{.dfb_spec_name = INDEX_DFB, .accessor_name = "index", .endpoint_type = DFBEndpointType::CONSUMER},
+                DFBBinding{.dfb_spec_name = CHUNK_DFB, .accessor_name = "chunk", .endpoint_type = DFBEndpointType::PRODUCER},
+                DFBBinding{.dfb_spec_name = CHUNK_DFB, .accessor_name = "chunk", .endpoint_type = DFBEndpointType::CONSUMER},
+            },
+        .tensor_bindings =
+            {
+                TensorBinding{.tensor_parameter_name = INDICES, .accessor_name = "indices"},
+                TensorBinding{.tensor_parameter_name = SOURCE, .accessor_name = "source"},
+                TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "output"},
+            },
+        .compile_time_args = g.compile_time_args,
+        .runtime_arg_schema = {.runtime_arg_names = {"first_unit", "num_units"}},
+        .hw_config = ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
+    };
+
+    KernelRunArgs put_run_args{.kernel = PUT};
+    for (const auto& [core, range] : s.ranges) {
+        AddRuntimeArgsForNode(
+            put_run_args.runtime_arg_values, core, {{"first_unit", range.first}, {"num_units", range.second}});
+    }
+
+    ProgramSpec spec{
+        .name = "rows_put_banks",
+        .kernels = {std::move(put)},
+        .dataflow_buffers = std::move(dataflow_buffers),
+        .tensor_parameters =
+            {
+                TensorParameter{.unique_id = INDICES, .spec = indices.tensor_spec()},
+                TensorParameter{.unique_id = SOURCE, .spec = source.tensor_spec()},
+                TensorParameter{.unique_id = OUTPUT, .spec = output.tensor_spec()},
+            },
+        .work_units = {{.name = "main", .kernels = {PUT}, .target_nodes = s.all_cores}},
+    };
+
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args.push_back(std::move(put_run_args));
+    run_args.tensor_args = {{INDICES, indices}, {SOURCE, source}, {OUTPUT, output}};
     return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 

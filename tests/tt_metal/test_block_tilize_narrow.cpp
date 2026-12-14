@@ -65,5 +65,15 @@ TEST_F(BlockTilizeNarrowTest, NarrowWithPadding) {
     EXPECT_EQ(tiled.cpu().to_vector<uint8_t>(), values);
 }
 
+// The block programs give each core one block, so a tensor with many more tile rows than cores has no split
+// ("No solution found for single_block_size"): Qwen4-35B-A3B's N-gram table, 40000896 x 128 float8 on each
+// chip. Its 128-byte rows go whole to the default program instead.
+TEST_F(BlockTilizeNarrowTest, TallRowsTakeWholeRows) {
+    const auto values = bytes(65536 * 128);
+    const ttnn::Tensor tiled = ttnn::tilize(uint8_rows(65536, 128, values));
+    ASSERT_EQ(tiled.layout(), Layout::TILE);
+    EXPECT_EQ(tiled.cpu().to_vector<uint8_t>(), values);
+}
+
 }  // namespace
 }  // namespace tt::tt_metal::distributed::test

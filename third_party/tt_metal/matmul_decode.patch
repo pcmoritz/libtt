@@ -9,7 +9,7 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/config/matmul_program_config.c
  #include "ttnn/operations/matmul/device/utilities/matmul_utilities.hpp"
  #include "ttnn/types.hpp"
  #include <algorithm>
-@@ -1127,16 +1128,284 @@ std::tuple<uint32_t, uint32_t> get_matmul_subblock_params(
+@@ -1127,16 +1128,294 @@ std::tuple<uint32_t, uint32_t> get_matmul_subblock_params(
  }
  }  // namespace bmm_op_utils
  
@@ -38,18 +38,26 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/config/matmul_program_config.c
 +// RISCV_1's; a larger one in double-buffered blocks of up to 16 tiles on both
 +// NOCs, so that reads overlap the matmul: Qwen3-8B's qkv projection on four
 +// chips, [4096, 1536], BF16 35.3 -> 29.3 us and FP8 23.8 -> 18.8 us. Shares of
-+// 16 to 40 tiles were fastest as one block.
++// 16 to 40 tiles were fastest as one block. From 256 K tiles on, eight shares
++// in double-buffered blocks are faster than four or five: Qwen4-35B-A3B's
++// hyper-connection projections, [256, 8192] and [4, 8192], 15.8 -> 14.6 us and
++// 8.4 -> 7.3 us; Qwen3.8-Flash-Next's, [324, 10240], 24.4 -> 21.4 us. Not where
++// an untransposed weight's N tiles are a multiple of the DRAM banks: a core then
++// reads its output tile's weights from one bank, the same one as that tile's
++// other shares ([8192, 256] 17.1 -> 19.0 us).
 +std::optional<MatmulDecodeProgramConfig> create_matmul_decode_split_k_program_config(
 +    const Tensor& input_tensor_a,
 +    const Tensor& input_tensor_b,
 +    const bool transpose_b,
 +    const tt::tt_metal::CoreCoord& grid) {
 +    constexpr uint32_t min_share_tiles = 4;
-+    constexpr uint32_t max_splits = 5;
 +    const uint32_t Kt = utilities::get_matmul_tensor_padded_shape(input_tensor_a, /*transpose_a=*/false)[-1] /
 +                        tt::constants::TILE_WIDTH;
 +    const uint32_t out_Nt =
 +        utilities::get_matmul_tensor_padded_shape(input_tensor_b, transpose_b)[-1] / tt::constants::TILE_WIDTH;
++    const uint32_t banks = input_tensor_b.device()->allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM);
++    const bool long_k = Kt >= 256 && (transpose_b || out_Nt % banks != 0);
++    const uint32_t max_splits = long_k ? 8 : 5;
 +    if (out_Nt == 0 || Kt < 2 * min_share_tiles) {
 +        return std::nullopt;
 +    }
@@ -62,7 +70,7 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/config/matmul_program_config.c
 +        return std::nullopt;
 +    }
 +    const uint32_t share = Kt / k_splits;
-+    uint32_t in0_block_w = share < 64 ? share : 16;
++    uint32_t in0_block_w = share < 64 && !long_k ? share : 16;
 +    while (share % in0_block_w != 0) {
 +        --in0_block_w;
 +    }
@@ -165,8 +173,10 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/config/matmul_program_config.c
 +                rows_per_share * config.k_splits,
 +                grid.y);
 +        }
-+        if (config.fuse_swiglu || bias.has_value()) {
-+            return "a matmul split over K takes neither a bias nor SwiGLU";
++        // The exact SwiGLU (PyTorch's SiluAndMul) runs on the owners once
++        // they have added the other shares' partial sums of both halves.
++        if ((config.fuse_swiglu && !config.exact_swiglu) || bias.has_value()) {
++            return "a matmul split over K takes neither a bias nor the BFP8 SwiGLU";
 +        }
 +    }
 +
@@ -295,7 +305,7 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/config/matmul_program_config.c
      auto config = generate_matmul_program_config(
          input_tensor_a,
          input_tensor_b,
-@@ -1156,7 +1425,9 @@ MatmulProgramConfig get_program_config(
+@@ -1156,7 +1435,9 @@ MatmulProgramConfig get_program_config(
      std::visit(
          [input_tensor_a](const auto& program_config) {
              using ProgramConfigType = std::decay_t<decltype(program_config)>;
@@ -408,7 +418,7 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_decode_program_
 new file mode 100644
 --- /dev/null
 +++ ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_decode_program_factory.cpp
-@@ -0,0 +1,421 @@
+@@ -0,0 +1,424 @@
 +// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 +//
 +// SPDX-License-Identifier: Apache-2.0
@@ -529,7 +539,7 @@ new file mode 100644
 +    return plan.Kt * tile_bytes(input_tensor_a.dtype()) +
 +           2 * in1_buffers * weight_block_tiles * tile_bytes(input_tensor_b.dtype()) +
 +           plan.count_of(0) * out_tile_bytes +
-+           (plan.k_splits - 1) * tile_bytes(tt::tt_metal::DataType::FLOAT32) +
++           (plan.k_splits - 1) * plan.halves * tile_bytes(tt::tt_metal::DataType::FLOAT32) +
 +           (bias.has_value() ? plan.count_of(0) * tile_bytes(bias->dtype()) : 0);
 +}
 +
@@ -638,12 +648,12 @@ new file mode 100644
 +    }
 +    if (split) {
 +        // The other shares pack their FP32 partial sum (one output tile a
-+        // core) into c_5, which their writers place in the owner's partials
-+        // buffer, tile share - 1. Every core has both, so that one kernel
-+        // binary serves either role and the partials buffer has the same
-+        // address on all cores.
-+        add_cb(tt::CBIndex::c_5, 1, tt::DataFormat::Float32, all_cores);
-+        add_cb(tt::CBIndex::c_4, k_splits - 1, tt::DataFormat::Float32, all_cores);
++        // core, of each half for SwiGLU) into c_5, which their writers place
++        // in the owner's partials buffer, from tile (share - 1) * halves.
++        // Every core has both, so that one kernel binary serves either role
++        // and the partials buffer has the same address on all cores.
++        add_cb(tt::CBIndex::c_5, plan.halves, tt::DataFormat::Float32, all_cores);
++        add_cb(tt::CBIndex::c_4, (k_splits - 1) * plan.halves, tt::DataFormat::Float32, all_cores);
 +    }
 +
 +    constexpr uint32_t sender_sem_id = 0;
@@ -683,6 +693,9 @@ new file mode 100644
 +        {"n_step", plan.n_step},
 +        {"group", plan.group},
 +        {"in0_block_w", in0_block_w},
++        // With one block or two of K, one read per NOC, the cores would all
++        // read a transposed weight's DRAM banks in the same order.
++        {"rotate_k", transpose_b && plan.Kt <= 2 * in0_block_w},
 +        {"in0_mcast_w", plan.in0_mcast_w},
 +        {"rows_tile_h", rows_tile_h},
 +        {"out_tile_h", out_tile.has_value() ? rows_tile_h : TILE_HEIGHT},
@@ -875,7 +888,7 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/kernels/compute/matmul_decode.
 new file mode 100644
 --- /dev/null
 +++ ttnn/cpp/ttnn/operations/matmul/device/kernels/compute/matmul_decode.cpp
-@@ -0,0 +1,188 @@
+@@ -0,0 +1,194 @@
 +// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 +// SPDX-License-Identifier: Apache-2.0
 +
@@ -954,7 +967,8 @@ new file mode 100644
 +    const bool producer = role == 2;
 +    constexpr uint32_t block_tiles = kblock * halves * group;
 +    static_assert(group > 0 && halves * group <= 8, "a group's accumulators must fit in FP32 DST");
-+    static_assert(!split || (halves == 1 && group == 1), "a split matmul has one output tile per core");
++    static_assert(!split || group == 1, "a split matmul has one output tile per core");
++    static_assert(!split || halves == 1 || exact_swiglu, "a split matmul's SwiGLU is the exact one");
 +
 +    compute_kernel_hw_startup<SrcOrder::Reverse>(cb_in0, cb_weights, cb_out);
 +    const uint32_t cb_result = producer ? cb_partial_out : cb_out;
@@ -1009,18 +1023,21 @@ new file mode 100644
 +            }
 +        }
 +        if (split && owner) {
-+            // The other shares' partial sums are added to DST 0 through DST 1.
-+            cb_wait_front(cb_partials, k_splits - 1);
++            // The other shares' partial sums are added to DST 0 (and, of a
++            // SwiGLU weight, the up half's to DST 1) through DST `halves`.
++            cb_wait_front(cb_partials, (k_splits - 1) * halves);
 +            reconfig_data_format_srca(cb_partials);
 +            for (uint32_t share = 1; share < k_splits; ++share) {
-+                copy_init(cb_partials);
-+                copy_tile(cb_partials, share - 1, 1);
-+                add_binary_tile_init();
-+                add_binary_tile(0, 1, 0);
++                for (uint32_t half = 0; half < halves; ++half) {
++                    copy_init(cb_partials);
++                    copy_tile(cb_partials, (share - 1) * halves + half, halves);
++                    add_binary_tile_init();
++                    add_binary_tile(half, halves, half);
++                }
 +            }
 +            reconfig_data_format<SrcOrder::Reverse>(cb_in0, cb_weights);
 +        }
-+        if constexpr (exact_swiglu) {
++        if (exact_swiglu && !producer) {
 +            // PyTorch's SiluAndMul on the BF16 projection, rounding as its ops
 +            // do on TT: both halves to BF16 as the matmul's output packs (ties
 +            // away from zero), silu in FP32 (ttnn.silu) rounded to BF16 as
@@ -1049,16 +1066,18 @@ new file mode 100644
 +        }
 +        tile_regs_commit();
 +        tile_regs_wait();
-+        cb_reserve_back(cb_result, width);
-+        for (uint32_t i = 0; i < width; ++i) {
++        // A producer hands on both halves' partial sums of a SwiGLU weight.
++        const uint32_t packed = producer ? halves * width : width;
++        cb_reserve_back(cb_result, packed);
++        for (uint32_t i = 0; i < packed; ++i) {
 +            pack_tile(i, cb_result);
 +        }
-+        cb_push_back(cb_result, width);
++        cb_push_back(cb_result, packed);
 +        tile_regs_release();
 +    }
 +    cb_pop_front(cb_in0, Kt);
 +    if (split && owner) {
-+        cb_pop_front(cb_partials, k_splits - 1);
++        cb_pop_front(cb_partials, (k_splits - 1) * halves);
 +    }
 +    if constexpr (has_bias) {
 +        cb_pop_front(cb_bias, count);
@@ -1068,7 +1087,7 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/matmul_decode
 new file mode 100644
 --- /dev/null
 +++ ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/matmul_decode_weights.hpp
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,74 @@
 +// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 +// SPDX-License-Identifier: Apache-2.0
 +
@@ -1090,6 +1109,13 @@ new file mode 100644
 +// progress. A core of a matmul split over K reads the Kt rows of its share,
 +// from k_start of the weight's Kt_total. A core's output tiles are n_start, then
 +// every n_step-th.
++//
++// A transposed weight's tile (n, k) lies in DRAM bank k % banks when the number
++// of K tiles is a multiple of the banks, whatever n is. With rotate_k each core
++// starts its blocks at another K tile, so that the cores do not all queue at
++// the same bank: [8192, 256], 17.0 -> 12.5 us; [4096, 512], 13.1 -> 11.5 us.
++// With more blocks the cores drift apart by themselves, and the rotation made
++// [3072, 2048] 0.8 us slower.
 +template <uint32_t parity, typename Accessor, typename Poll>
 +FORCE_INLINE void stream_decode_weights(
 +    const Accessor& weight, uint32_t n_start, uint32_t count, uint32_t cb, Poll poll, uint32_t k_start = 0) {
@@ -1102,6 +1128,7 @@ new file mode 100644
 +    constexpr bool transpose_b = get_named_compile_time_arg_val("transpose_b");
 +    constexpr bool gate_first = get_named_compile_time_arg_val("exact_swiglu");
 +    constexpr uint32_t n_step = get_named_compile_time_arg_val("n_step");
++    constexpr bool rotate_k = get_named_compile_time_arg_val("rotate_k");
 +    constexpr uint32_t block_tiles = kblock * halves * group;
 +    const uint32_t tile_bytes = get_tile_size(cb);
 +    uint32_t index = 0;
@@ -1115,8 +1142,10 @@ new file mode 100644
 +                poll();
 +            } while (!cb_pages_reservable_at_back(cb, block_tiles));
 +            cb_reserve_back(cb, block_tiles);
-+            uint32_t local = get_write_ptr(cb);
-+            for (uint32_t k = 0; k < kblock; ++k) {
++            const uint32_t block = get_write_ptr(cb);
++            for (uint32_t i_k = 0; i_k < kblock; ++i_k) {
++                const uint32_t k = rotate_k ? (i_k + n_start + k_start / Kt) % kblock : i_k;
++                uint32_t local = block + k * halves * width * tile_bytes;
 +                for (uint32_t half = 0; half < halves; ++half) {
 +                    const uint32_t first =
 +                        (gate_first ? half : halves - 1 - half) * out_Nt + n_start + group_start * n_step;
@@ -1137,7 +1166,7 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/reader_matmul
 new file mode 100644
 --- /dev/null
 +++ ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/reader_matmul_decode.cpp
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,132 @@
 +// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 +// SPDX-License-Identifier: Apache-2.0
 +
@@ -1194,6 +1223,8 @@ new file mode 100644
 +    constexpr uint32_t partial_sem_id = get_named_compile_time_arg_val("partial_sem");
 +    constexpr uint32_t ready_sem_id = get_named_compile_time_arg_val("ready_sem");
 +    constexpr bool split = k_splits > 1;
++    // A SwiGLU weight's partial sums: one of each half.
++    constexpr uint32_t halves = get_named_compile_time_arg_val("halves");
 +    const uint32_t role = split ? get_arg_val<uint32_t>(4) : 0;
 +    const bool owner = role == 1;
 +    const bool producer = role == 2;
@@ -1205,7 +1236,7 @@ new file mode 100644
 +
 +    Noc noc;
 +    if (owner) {
-+        cb_reserve_back(cb_partials, k_splits - 1);
++        cb_reserve_back(cb_partials, (k_splits - 1) * halves);
 +        Semaphore<> ready_sem(ready_sem_id);
 +        const uint32_t num_producers = get_arg_val<uint32_t>(9);
 +        for (uint32_t i = 0; i < num_producers; ++i) {
@@ -1222,15 +1253,15 @@ new file mode 100644
 +        const uint32_t slot = get_arg_val<uint32_t>(8);
 +        const uint32_t tile_bytes = get_tile_size(cb_partial_out);
 +        // Partials buffers have the same address on every core.
-+        const uint32_t remote = get_write_ptr(cb_partials) + slot * tile_bytes;
++        const uint32_t remote = get_write_ptr(cb_partials) + slot * halves * tile_bytes;
 +        Semaphore<> ready_sem(ready_sem_id);
 +        ready_sem.wait(1);
 +        ready_sem.set(0);
 +        CircularBuffer partial_cb(cb_partial_out);
-+        partial_cb.wait_front(1);
-+        noc_async_write(get_read_ptr(cb_partial_out), get_noc_addr(owner_x, owner_y, remote), tile_bytes);
++        partial_cb.wait_front(halves);
++        noc_async_write(get_read_ptr(cb_partial_out), get_noc_addr(owner_x, owner_y, remote), halves * tile_bytes);
 +        noc_async_write_barrier();
-+        partial_cb.pop_front(1);
++        partial_cb.pop_front(halves);
 +        Semaphore<> partial_sem(partial_sem_id);
 +        partial_sem.up(noc, owner_x, owner_y, 1);
 +        noc_async_atomic_barrier();
@@ -1240,7 +1271,7 @@ new file mode 100644
 +        Semaphore<> partial_sem(partial_sem_id);
 +        partial_sem.wait(k_splits - 1);
 +        partial_sem.set(0);
-+        cb_push_back(cb_partials, k_splits - 1);
++        cb_push_back(cb_partials, (k_splits - 1) * halves);
 +    }
 +
 +    CircularBuffer out_cb(cb_out);
@@ -1592,7 +1623,7 @@ diff --git ttnn/cpp/ttnn/operations/matmul/matmul.cpp ttnn/cpp/ttnn/operations/m
  
  #include "ttnn/config.hpp"
  #include "ttnn/operations/matmul/device/config/matmul_program_config.hpp"
-@@ -344,14 +345,16 @@ static ttnn::Tensor bound_matmul(
+@@ -348,14 +349,16 @@ static ttnn::Tensor bound_matmul(
          parameters.transpose_a,
          parameters.transpose_b,
          bias_single_tile_size,
@@ -1611,7 +1642,7 @@ diff --git ttnn/cpp/ttnn/operations/matmul/matmul.cpp ttnn/cpp/ttnn/operations/m
      bool needs_manual_transpose_a = parameters.transpose_a && needs_manual_transpose;
      bool needs_manual_transpose_b = parameters.transpose_b && needs_manual_transpose;
  
-@@ -555,6 +558,79 @@ Tensor matmul(
+@@ -577,6 +580,80 @@ Tensor matmul(
          optional_output_tensor);
  }
  
@@ -1660,9 +1691,10 @@ diff --git ttnn/cpp/ttnn/operations/matmul/matmul.cpp ttnn/cpp/ttnn/operations/m
 +            get_program_config(input_tensor_a, input_tensor_b, false, transpose_b, 0, attributes);
 +        normalize_program_config(config, grid);
 +        auto* decode = std::get_if<MatmulDecodeProgramConfig>(&config);
-+        if (decode == nullptr || decode->k_splits != 1) {
-+            // A narrow weight's matmul splits over K (or runs the 1D program),
-+            // which beats one core per gate and up pair: SiluAndMul's ops apart.
++        // A narrow weight's matmul splits over K, whose owner cores add both
++        // halves' partial sums before SiluAndMul. The 1D program runs
++        // SiluAndMul's ops apart.
++        if (decode == nullptr) {
 +            return silu_and_mul(
 +                ttnn::matmul(
 +                    input_tensor_a,

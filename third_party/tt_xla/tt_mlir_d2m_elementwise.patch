@@ -204,7 +204,7 @@ diff --git a/include/ttmlir/Target/TTKernel/TTKernelIncludesMap.h b/include/ttml
 diff --git a/lib/Conversion/D2MToTTKernel/D2MToTTKernel.cpp b/lib/Conversion/D2MToTTKernel/D2MToTTKernel.cpp
 --- a/lib/Conversion/D2MToTTKernel/D2MToTTKernel.cpp
 +++ b/lib/Conversion/D2MToTTKernel/D2MToTTKernel.cpp
-@@ -497,6 +497,14 @@ static Value getInCB(ConversionPatternRewriter &rewriter, Operation *op) {
+@@ -497,6 +497,14 @@
    return getRemappedFirstL1Cb(rewriter, op, /*forInput=*/true);
  }
  
@@ -219,7 +219,39 @@ diff --git a/lib/Conversion/D2MToTTKernel/D2MToTTKernel.cpp b/lib/Conversion/D2M
  static Value getOutCB(ConversionPatternRewriter &rewriter, Operation *op) {
    return getRemappedFirstL1Cb(rewriter, op, /*forInput=*/false);
  }
-@@ -1198,10 +1206,26 @@ public:
+@@ -514,6 +522,31 @@
+   return false;
+ }
+ 
++// libtt: the data format of the DST slots `operand` was loaded from: the DST
++// memref's tile type. A kernel with a 32-bit DST holds a bf16 operand as FP32,
++// so copies between DST slots must move FP32 values.
++static std::optional<ttcore::DataType> dstSlotDataType(Value operand) {
++  if (auto cast = operand.getDefiningOp<d2m::DstReinterpretCastOp>()) {
++    operand = cast->getOperand(0);
++  }
++  Value memref;
++  if (auto affineLoad = operand.getDefiningOp<affine::AffineLoadOp>()) {
++    memref = affineLoad.getMemRef();
++  } else if (auto memrefLoad = operand.getDefiningOp<memref::LoadOp>()) {
++    memref = memrefLoad.getMemRef();
++  }
++  if (!memref || ttcore::getMemorySpace(memref) !=
++                     ttcore::MemorySpace::RegisterDst) {
++    return std::nullopt;
++  }
++  auto tile = mlir::dyn_cast<ttcore::TileType>(
++      mlir::cast<MemRefType>(memref.getType()).getElementType());
++  if (!tile) {
++    return std::nullopt;
++  }
++  return tile.getDataType();
++}
++
+ static void setInsertionPointAfterOperands(OpBuilder &rewriter,
+                                            llvm::ArrayRef<Value> operands,
+                                            bool allowHoisting) {
+@@ -1198,10 +1231,26 @@
        auto cb = getCB(rewriter, op.getInput());
        auto dstIdx = getDstIdxFromResult(op.getResult());
        ensureDominatesInsertionPoint(rewriter, dstIdx);
@@ -247,7 +279,7 @@ diff --git a/lib/Conversion/D2MToTTKernel/D2MToTTKernel.cpp b/lib/Conversion/D2M
      } else if constexpr (arity == 2) {
        auto dstIdx = getDstIdxFromResult(op.getResult());
        ensureDominatesInsertionPoint(rewriter, dstIdx);
-@@ -1423,8 +1447,14 @@ public:
+@@ -1423,8 +1472,16 @@
            mlir::cast<ttcore::TileType>(op.getInput().getType()).getDataType();
        const auto outDtype =
            mlir::cast<ttcore::TileType>(op.getResult().getType()).getDataType();
@@ -257,26 +289,76 @@ diff --git a/lib/Conversion/D2MToTTKernel/D2MToTTKernel.cpp b/lib/Conversion/D2M
 +      // a BF16 CB into the 32-bit DST and the packer narrows into a BF16 CB.
 +      // libtt's tt-metal typecasts for these pairs work on TTNN's raw UInt16
 +      // tiles instead (they made infinities of D2M's values).
-+      if (!isBF16FP32Cast(inDtype, outDtype)) {
++      // A cast fused into a kernel with a 32-bit DST reads its input through
++      // the DST's FP32 type (FP32 -> FP32): nothing to do either.
++      if (!isBF16FP32Cast(inDtype, outDtype) && inDtype != outDtype) {
 +        rewriter.create<ttkernel::TypecastTileInitOp>(op->getLoc(), inDtype,
 +                                                      outDtype);
 +      }
      } else {
        rewriter.create<InitOp>(op->getLoc());
      }
-@@ -1439,8 +1469,10 @@ public:
+@@ -1439,8 +1496,10 @@
            mlir::cast<ttcore::TileType>(op.getInput().getType()).getDataType();
        const auto outDtype =
            mlir::cast<ttcore::TileType>(op.getResult().getType()).getDataType();
 -      rewriter.create<ttkernel::TypecastTileOp>(
 -          op->getLoc(), adaptor.getInput(), inDtype, outDtype);
-+      if (!isBF16FP32Cast(inDtype, outDtype)) {
++      if (!isBF16FP32Cast(inDtype, outDtype) && inDtype != outDtype) {
 +        rewriter.create<ttkernel::TypecastTileOp>(
 +            op->getLoc(), adaptor.getInput(), inDtype, outDtype);
 +      }
      } else if constexpr (std::is_same_v<SFPUOp, ttkernel::ClampScalarTileOp>) {
        auto loc = op->getLoc();
        // The hardware clamp API takes i32 params for both int and float clamps.
+@@ -1678,6 +1737,13 @@
+     auto dstIdx = getDstIdxFromResult(op.getResult());
+     ensureDominatesInsertionPoint(rewriter, dstIdx);
+ 
++    // libtt: binary_op_init_common is hoisted to the kernel's start and sets
++    // the unpackers' formats once; a fused kernel unpacks CBs of other formats
++    // in between (an f32 scratch before a bf16 multiply read every other
++    // element of the bf16 CB as f32).
++    rewriter.create<ttkernel::ReconfigDataFormatSrcAOp>(loc, cbA);
++    rewriter.create<ttkernel::ReconfigDataFormatSrcBOp>(loc, cbB);
++
+     if constexpr (std::is_same_v<ConcreteOp, d2m::TileAddOp>) {
+       rewriter.create<ttkernel::AddTilesInitOp>(loc, cbA, cbB);
+       rewriter.create<ttkernel::AddTilesOp>(loc, cbA, cbB, adaptor.getLhs(),
+@@ -1775,11 +1841,32 @@
+ 
+     auto eltwiseType = getEltwiseBinaryType();
+ 
++    // libtt: the CB operand's unpacker may have been set to another format
++    // by an earlier phase of a fused kernel (see emitFPUTiles).
++    if (reuseType == BinaryDestReuseType::DestToSrcA) {
++      rewriter.create<ttkernel::ReconfigDataFormatSrcBOp>(loc, cb);
++    } else {
++      rewriter.create<ttkernel::ReconfigDataFormatSrcAOp>(loc, cb);
++    }
++
+     // binary_dest_reuse is an in-place operation. If the DST
+     // operand comes from a different slot, copy it first to the output slot.
+     if (dstOperandIdx != dstIdx) {
+-      const auto dataFormat =
++      auto dataFormat =
+           mlir::cast<ttcore::TileType>(dstOperandType).getDataType();
++      if (std::optional<ttcore::DataType> slotType = dstSlotDataType(
++              reuseType == BinaryDestReuseType::DestToSrcA ? op.getLhs()
++                                                           : op.getRhs())) {
++        dataFormat = *slotType;
++      }
++      // A kernel D2MToTTKernelPass marked d2m.dst32 runs with a 32-bit DST,
++      // whatever this phase's DST type.
++      auto func = op->template getParentOfType<func::FuncOp>();
++      if (func && func->hasAttr("d2m.dst32") &&
++          (dataFormat == ttcore::DataType::BFloat16 ||
++           dataFormat == ttcore::DataType::Float16)) {
++        dataFormat = ttcore::DataType::Float32;
++      }
+       rewriter.create<ttkernel::CopyDestValuesInitOp>(loc);
+       rewriter.create<ttkernel::CopyDestValuesOp>(loc, dstOperandIdx, dstIdx,
+                                                   dataFormat);
 diff --git a/lib/Conversion/D2MToTTNN/D2MToTTNN.cpp b/lib/Conversion/D2MToTTNN/D2MToTTNN.cpp
 --- a/lib/Conversion/D2MToTTNN/D2MToTTNN.cpp
 +++ b/lib/Conversion/D2MToTTNN/D2MToTTNN.cpp
@@ -288,7 +370,7 @@ diff --git a/lib/Conversion/D2MToTTNN/D2MToTTNN.cpp b/lib/Conversion/D2MToTTNN/D
  #include "ttmlir/Dialect/TTKernel/IR/TTKernelOpsTypes.h"
  #include "ttmlir/Dialect/TTNN/IR/TTNNOps.h"
  #include "ttmlir/Dialect/TTNN/IR/TTNNOpsAttrs.h"
-@@ -302,7 +303,52 @@ static SmallVector<mlir::Attribute> createKernelDescriptors(
+@@ -302,7 +303,60 @@
      const llvm::DenseMap<size_t, size_t> &semIndexMap,
      const DenseMap<uint32_t, uint32_t> &additionalArgMapping,
      const DenseMap<size_t, size_t> &cbOperandIndexToPortMapping,
@@ -300,6 +382,11 @@ diff --git a/lib/Conversion/D2MToTTNN/D2MToTTNN.cpp b/lib/Conversion/D2MToTTNN/D
 +  // unpack-to-DST Float32 CB through SrcA/SrcB: in a kernel with FPU ops,
 +  // Float32 CBs keep the default.
 +  bool fpuOps = false;
++  // libtt: D2MToTTKernelPass marks a kernel that touches any 32-bit tile (a
++  // fused bf16 -> f32 -> activation -> bf16 chain, all of whose CBs are
++  // 16-bit, computes in FP32) d2m.dst32: it needs the 32-bit DST its DST
++  // allocation assumed.
++  bool castsFp32 = false;
 +  for (Attribute thread : threads) {
 +    auto threadAttr = mlir::cast<d2m::ThreadAttr>(thread);
 +    if (threadAttr.getThreadType() != d2m::ThreadType::Compute) {
@@ -312,8 +399,12 @@ diff --git a/lib/Conversion/D2MToTTNN/D2MToTTNN.cpp b/lib/Conversion/D2MToTTNN/D
 +          fpuOps |= op->hasTrait<ttkernel::TTKernelFPUOpTrait>() &&
 +                    !mlir::isa<ttkernel::UnaryBcastTileOp>(op);
 +        });
++    castsFp32 |= symbolTable
++                     .lookup<mlir::func::FuncOp>(
++                         threadAttr.getKernelSymbol().getRootReference())
++                     ->hasAttr("d2m.dst32");
 +  }
-+  bool fp32DestAccum = false;
++  bool fp32DestAccum = castsFp32;
 +  SmallVector<ttnn::ComputeKernelUnpackToDestMode> unpackToDestModes;
 +  for (ttnn::KernelCBAttr cb : cbDescriptors) {
 +    for (ttnn::KernelCBFormatAttr format : cb.getFormats()) {
@@ -338,11 +429,10 @@ diff --git a/lib/Conversion/D2MToTTNN/D2MToTTNN.cpp b/lib/Conversion/D2MToTTNN/D
 +  if (unpackToDestModes.empty()) {
 +    unpackToDestModes.push_back(ttnn::ComputeKernelUnpackToDestMode::Default);
 +  }
-+
    SmallVector<mlir::Attribute> kernelConfigs(threads.size());
    for (const auto [i, thread] : llvm::enumerate(threads)) {
      const d2m::ThreadAttr threadAttr = mlir::cast<d2m::ThreadAttr>(thread);
-@@ -337,12 +383,9 @@ static SmallVector<mlir::Attribute> createKernelDescriptors(
+@@ -337,12 +391,9 @@
        // TODO (vtangTT) #5032: support lowering to different compute configs.
        kernelConfigs[i] = builder.getAttr<ttnn::ComputeKernelAttr>(
            kernelSymbol, coreRangeSet,
@@ -357,7 +447,7 @@ diff --git a/lib/Conversion/D2MToTTNN/D2MToTTNN.cpp b/lib/Conversion/D2MToTTNN/D
            /*bfp8_pack_precise*/ false,
            /*math_approx_mode*/ false, kernelCRTArgs, kernelCTArgs);
        break;
-@@ -729,7 +772,8 @@ static LogicalResult convertSingleGeneric(d2m::GenericOp op,
+@@ -729,7 +780,8 @@
    const auto arch = ttcore::getOpChipDescAttr(op).getArch().getValue();
    SmallVector<mlir::Attribute> kernelDescriptors = createKernelDescriptors(
        rewriter, op.getThreads(), coreRangeSet, opSymTable, mathFidelity,
@@ -694,7 +784,7 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialec
  
  namespace mlir::tt::ttnn {
  #define GEN_PASS_DEF_TTNNCREATED2MSUBGRAPHS
-@@ -40,25 +42,81 @@ public:
+@@ -40,31 +42,113 @@
  
    llvm::ArrayRef<FusionGroup> getFusionGroups() const { return fusionGroups; }
  
@@ -763,6 +853,17 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialec
        return true;
      }
 -    // Eltwise binary ops.
++    // libtt: BF16 <-> FP32 typecasts, which PyTorch puts around every
++    // activation it computes in FP32 (opmath), so chains such as
++    // x / c -> f32 -> silu -> bf16 become one subgraph instead of four ops.
++    if (auto cast = mlir::dyn_cast<TypecastOp>(op)) {
++      auto floatKind = [](Type t) {
++        auto e = mlir::cast<RankedTensorType>(t).getElementType();
++        return e.isBF16() || e.isF32();
++      };
++      return floatKind(cast.getInput().getType()) &&
++             floatKind(cast.getResult().getType());
++    }
 +    // Eltwise binary ops, with any activations TTNNFusing fused into them
 +    // for unary ops above (ConvertTTNNToTTIR rebuilds them).
      if (mlir::isa<AddOp, DivideOp, MultiplyOp, SubtractOp, EqualOp, NotEqualOp,
@@ -785,6 +886,51 @@ diff --git a/lib/Dialect/TTNN/Transforms/TTNNCreateD2MSubgraphs.cpp b/lib/Dialec
      }
  
      if (mlir::isa<ClampTensorOp>(op)) {
+       return true;
+     }
+ 
++    // libtt: where (D2M's tile_where) choosing between float values, so
++    // select chains fuse with the compares that feed them: PyTorch's FP4
++    // rounding of Qwen4's K/V ran as seven compare kernels and seven TTNN
++    // wheres per tensor. Rank-1 integer index arithmetic stays on TTNN
++    // (TTIRToD2M crashed on [1] si32 compare -> where chains).
++    // The predicate has the result's shape: a broadcast one ([16, 1] or a
++    // scalar against [16, 128]) came out wrong (only values broadcast).
++    if (auto where = mlir::dyn_cast<WhereOp>(op)) {
++      auto type = mlir::cast<RankedTensorType>(where.getResult().getType());
++      auto predicate = mlir::cast<RankedTensorType>(where.getFirst().getType());
++      return type.getRank() >= 2 &&
++             mlir::isa<FloatType>(type.getElementType()) &&
++             predicate.getShape() == type.getShape();
++    }
++
+     return false;
+   }
+ 
+@@ -73,14 +157,20 @@
+     if (!isAllowedToBeFused(op)) {
+       return false;
+     }
++    // libtt: a result that an unfusible op reads is written out anyway, so it
++    // ends a group even when fusible ops read it too (they take it as an
++    // input). Such an op was in no group: Qwen4's normed hyper-connection
++    // input feeds a matmul's reshape and the gate kernel.
++    bool fusibleUser = false;
+     for (Value result : op->getResults()) {
+       for (Operation *user : result.getUsers()) {
+-        if (isAllowedToBeFused(user)) {
+-          return false;
++        if (!isAllowedToBeFused(user)) {
++          return true;
+         }
++        fusibleUser = true;
+       }
+     }
+-    return true;
++    return !fusibleUser;
+   }
+ 
+   void analyze(Operation *rootOp) {
 diff --git a/lib/Target/TTKernel/TTKernelToCpp.cpp b/lib/Target/TTKernel/TTKernelToCpp.cpp
 --- a/lib/Target/TTKernel/TTKernelToCpp.cpp
 +++ b/lib/Target/TTKernel/TTKernelToCpp.cpp
@@ -798,3 +944,650 @@ diff --git a/lib/Target/TTKernel/TTKernelToCpp.cpp b/lib/Target/TTKernel/TTKerne
  
      const auto &headerMap = getCalleeToHeadersMap();
  
+diff --git a/include/ttmlir/Dialect/D2M/Transforms/InsertDstRegisterAccess/Shared.h b/include/ttmlir/Dialect/D2M/Transforms/InsertDstRegisterAccess/Shared.h
+--- a/include/ttmlir/Dialect/D2M/Transforms/InsertDstRegisterAccess/Shared.h
++++ b/include/ttmlir/Dialect/D2M/Transforms/InsertDstRegisterAccess/Shared.h
+@@ -156,6 +156,12 @@
+   void deallocateIntermediate(unsigned id);
+   void deallocateAllButFirstInput();
+ 
++  // A multi-operand op whose operands are not all loaded by it (some are
++  // results of earlier ops in DST): keep `keep` as the current slice and free
++  // every other slot in `operandSlots` (entries < 0 are ignored). Inputs of
++  // other ops stay allocated.
++  void foldOperandsInto(int64_t keep, ArrayRef<int64_t> operandSlots);
++
+ private:
+   unsigned dstSliceCapacity = 0;
+   std::optional<unsigned> currSliceIndex;
+diff --git a/lib/Dialect/D2M/Transforms/InsertDstRegisterAccess/Scheduled.cpp b/lib/Dialect/D2M/Transforms/InsertDstRegisterAccess/Scheduled.cpp
+--- a/lib/Dialect/D2M/Transforms/InsertDstRegisterAccess/Scheduled.cpp
++++ b/lib/Dialect/D2M/Transforms/InsertDstRegisterAccess/Scheduled.cpp
+@@ -71,6 +71,12 @@
+     const unsigned inputSliceStride =
+         static_cast<unsigned>(computeOp.getDstInputSliceStride());
+ 
++    // The DST slot of each DST operand, in operand order: a slot loaded here,
++    // or the slot an earlier compute op of this region left its result in
++    // (e.g. a tile_bcast, which reads its input from the CB). -1: unknown.
++    SmallVector<int64_t, 4> dstOperandSlots;
++    bool anyIntermediateOperand = false;
++
+     for (int64_t operandIdx : computeOp.getOperandsLoadFromDstRegister()) {
+       if (computeOp.isScalarOperand(operandIdx)) {
+         continue;
+@@ -81,16 +87,26 @@
+       Value operand = computeOp->getOperand(operandIdx);
+       if (auto affineLoad = operand.getDefiningOp<affine::AffineLoadOp>();
+           affineLoad && notDstMemspace(affineLoad)) {
++        const unsigned slot =
++            dstAllocator.allocateInputStrided(inputSliceStride);
++        dstOperandSlots.push_back(slot);
+         collectDstLoadWithAccumAnalysis(
+             affineLoad, operandIdx, carriedOutputRegions, accumOperandIndices,
+-            copyInfos, dstAllocator.allocateInputStrided(inputSliceStride),
+-            outermostInnerComputeLoop, noAccumGuardForLoads);
++            copyInfos, slot, outermostInnerComputeLoop, noAccumGuardForLoads);
+       } else if (auto memrefLoad = operand.getDefiningOp<memref::LoadOp>();
+                  memrefLoad && notDstMemspace(memrefLoad)) {
++        const unsigned slot =
++            dstAllocator.allocateInputStrided(inputSliceStride);
++        dstOperandSlots.push_back(slot);
+         collectDstLoadWithAccumAnalysis(
+             memrefLoad, operandIdx, carriedOutputRegions, accumOperandIndices,
+-            copyInfos, dstAllocator.allocateInputStrided(inputSliceStride),
+-            outermostInnerComputeLoop, noAccumGuardForLoads);
++            copyInfos, slot, outermostInnerComputeLoop, noAccumGuardForLoads);
++      } else if (auto it = dstIntermediates.find(operand.getDefiningOp());
++                 it != dstIntermediates.end()) {
++        dstOperandSlots.push_back(it->second.dstSlice);
++        anyIntermediateOperand = true;
++      } else {
++        dstOperandSlots.push_back(-1);
+       }
+     }
+ 
+@@ -148,8 +164,15 @@
+         } else if (numLoads >= 2) {
+           TT_assertv(!dstAllocator.didStoreToDst(),
+                      "Multiple stores from last op to dst not supported");
+-          dstSliceIndex = dstAllocator.getFirstInputSliceIndex();
+-          dstAllocator.deallocateAllButFirstInput();
++          if (anyIntermediateOperand && dstOperandSlots.front() >= 0) {
++            // An operand is an earlier op's result: the inputs loaded here are
++            // not all of the operands, so fold into operand 0's slot.
++            dstSliceIndex = dstOperandSlots.front();
++            dstAllocator.foldOperandsInto(dstSliceIndex, dstOperandSlots);
++          } else {
++            dstSliceIndex = dstAllocator.getFirstInputSliceIndex();
++            dstAllocator.deallocateAllButFirstInput();
++          }
+           dstAllocator.setStoreToDst();
+         } else {
+           TT_assertv(!dstAllocator.didStoreToDst(),
+@@ -180,8 +203,13 @@
+         if (overwriteInput) {
+           allocatedIndex = dstAllocator.getCurrSliceIndex();
+         } else if (numLoads >= 2) {
+-          allocatedIndex = dstAllocator.getFirstInputSliceIndex();
+-          dstAllocator.deallocateAllButFirstInput();
++          if (anyIntermediateOperand && dstOperandSlots.front() >= 0) {
++            allocatedIndex = dstOperandSlots.front();
++            dstAllocator.foldOperandsInto(allocatedIndex, dstOperandSlots);
++          } else {
++            allocatedIndex = dstAllocator.getFirstInputSliceIndex();
++            dstAllocator.deallocateAllButFirstInput();
++          }
+         } else {
+           allocatedIndex = dstAllocator.allocateOutput();
+         }
+diff --git a/lib/Dialect/D2M/Transforms/InsertDstRegisterAccess/Shared.cpp b/lib/Dialect/D2M/Transforms/InsertDstRegisterAccess/Shared.cpp
+--- a/lib/Dialect/D2M/Transforms/InsertDstRegisterAccess/Shared.cpp
++++ b/lib/Dialect/D2M/Transforms/InsertDstRegisterAccess/Shared.cpp
+@@ -23,6 +23,7 @@
+ #include "llvm/ADT/STLExtras.h"
+ #include "llvm/Support/Debug.h"
+ #include "llvm/Support/DebugLog.h"
++#include "llvm/Support/ErrorHandling.h"
+ 
+ #include <algorithm>
+ #include <type_traits>
+@@ -272,6 +273,27 @@
+   currSliceIndex = firstInput;
+ }
+ 
++void DstSliceAllocator::foldOperandsInto(int64_t keep,
++                                         ArrayRef<int64_t> operandSlots) {
++  TT_assertv(keep >= 0, "No dst slice to fold into");
++  for (int64_t slot : operandSlots) {
++    if (slot < 0 || slot == keep) {
++      continue;
++    }
++    const unsigned id = static_cast<unsigned>(slot);
++    TT_assertv(!llvm::is_contained(scratchSlots, id),
++               "Cannot fold away a DST scratch slice");
++    llvm::erase(inputStack, id);
++    if (!llvm::is_contained(sliceStack, id)) {
++      sliceStack.push_back(id);
++    }
++    debugDumpDstSliceAllocator("== FOLD: FREE OPERAND ==", sliceStack,
++                               inputStack, scratchSlots, id);
++  }
++  llvm::erase(inputStack, static_cast<unsigned>(keep));
++  currSliceIndex = static_cast<unsigned>(keep);
++}
++
+ void DstSliceAllocator::initSliceStack() {
+   TT_assert((dstSliceCapacity > 0u && dstSliceCapacity <= 16u));
+ 
+@@ -761,8 +783,15 @@
+   }
+ 
+   auto [elementType, maxDstSlice] = inferDstInfoFromAllAccesses(copyInfos);
+-  TT_assertv(maxDstSlice < static_cast<int64_t>(dstCapacity),
+-             "Insufficient DST capacity for all operands.");
++  // libtt: a release build compiles TT_assertv out, and a slice past the
++  // capacity then lands in the DST half the packer is reading: wrong tiles
++  // instead of an error.
++  if (maxDstSlice >= static_cast<int64_t>(dstCapacity)) {
++    llvm::report_fatal_error(llvm::Twine("D2M: DST slice ") +
++                             llvm::Twine(maxDstSlice) +
++                             " is past the DST capacity of " +
++                             llvm::Twine(dstCapacity) + " tiles");
++  }
+   SmallVector<int64_t> dstShape({static_cast<int64_t>(dstCapacity)});
+   MemRefType dstType =
+       MemRefType::get(dstShape, elementType,
+diff --git a/lib/Dialect/D2M/Utils/DstRegisterAnalysis.cpp b/lib/Dialect/D2M/Utils/DstRegisterAnalysis.cpp
+--- a/lib/Dialect/D2M/Utils/DstRegisterAnalysis.cpp
++++ b/lib/Dialect/D2M/Utils/DstRegisterAnalysis.cpp
+@@ -12,6 +12,7 @@
+ #include "ttmlir/Utils.h"
+ 
+ #include "mlir/Dialect/Linalg/IR/Linalg.h"
++#include "llvm/ADT/SmallPtrSet.h"
+ #include "llvm/Support/ErrorHandling.h"
+ 
+ #include <limits>
+@@ -71,6 +72,34 @@
+   return execClass;
+ }
+ 
++// libtt: the DST slices an SFPU linalg op holds per tile: one for each tile
++// it loads into DST (block arguments and other non-compute values) and one for
++// each result an op does not write over its operand (getDstRegInPlace). An f32
++// binary op with a broadcast operand holds three (the broadcast tile, the other
++// input and the result), more than the input + output that "half of DST"
++// assumes: with f32's 4 logical tiles, chunks of 2 put the third slice into
++// the half the packer was still reading, and every 4th tile of a 4-tile shard
++// came out wrong.
++static int64_t countSfpuDstSlicesPerTile(linalg::GenericOp op) {
++  llvm::SmallPtrSet<Value, 4> loaded;
++  int64_t results = 0;
++  op.getRegion().walk([&](OperandLoadStoreRegisterOpInterface computeOp) {
++    for (int64_t operandIdx : computeOp.getOperandsLoadFromDstRegister()) {
++      if (computeOp.isScalarOperand(operandIdx)) {
++        continue;
++      }
++      Value operand = computeOp->getOperand(operandIdx);
++      if (!operand.getDefiningOp<OperandLoadStoreRegisterOpInterface>()) {
++        loaded.insert(operand);
++      }
++    }
++    if (!computeOp.getDstRegInPlace()) {
++      results += computeOp->getNumResults();
++    }
++  });
++  return static_cast<int64_t>(loaded.size()) + results;
++}
++
+ static std::optional<int64_t>
+ getMaxDstTilesForLinalgOp(linalg::GenericOp op,
+                           unsigned maxDstPhysicalSizeTiles) {
+@@ -101,10 +130,17 @@
+   // SFPU ops only get half of DST, and whatever is left is split evenly because
+   // every output must be resident simultaneously.
+   int64_t coResidentTiles = op.getOutputs().size();
+-  int64_t tilesOnHW =
+-      (classifyLinalgExecutionClass(op) == DstExecutionClass::FPU)
+-          ? static_cast<int64_t>(dstLogicalSizeTiles)
+-          : static_cast<int64_t>(dstLogicalSizeTiles) / 2;
++  if (classifyLinalgExecutionClass(op) == DstExecutionClass::SFPU) {
++    // libtt: size SFPU chunks by the slices the op holds per tile, at least
++    // the input + output per output the halving below stands for.
++    const int64_t slicesPerTile =
++        std::max(2 * coResidentTiles, countSfpuDstSlicesPerTile(op));
++    if (static_cast<int64_t>(dstLogicalSizeTiles) < slicesPerTile) {
++      return std::nullopt;
++    }
++    return static_cast<int64_t>(dstLogicalSizeTiles) / slicesPerTile;
++  }
++  int64_t tilesOnHW = static_cast<int64_t>(dstLogicalSizeTiles);
+   if (tilesOnHW < coResidentTiles) {
+     return std::nullopt;
+   }
+diff --git a/lib/Dialect/TTIR/Transforms/MultiDeviceTensorAnnotation.cpp b/lib/Dialect/TTIR/Transforms/MultiDeviceTensorAnnotation.cpp
+--- a/lib/Dialect/TTIR/Transforms/MultiDeviceTensorAnnotation.cpp
++++ b/lib/Dialect/TTIR/Transforms/MultiDeviceTensorAnnotation.cpp
+@@ -30,6 +30,12 @@
+     assert(valueTensorMeshAttr == tensorMeshAttr && "MeshAttr mismatch");
+     return;
+   }
++  // A value that already has a layout (a TTNN module lowered before D2M runs
++  // this pass on it) keeps it: retyping a block argument would leave the
++  // function's signature out of step.
++  if (type.getEncoding()) {
++    return;
++  }
+   mlir::Type elementType = type.getElementType();
+   llvm::ArrayRef<int64_t> shape = type.getShape();
+   value.setType(
+diff --git a/lib/Dialect/TTNN/Pipelines/TTNNPipelines.cpp b/lib/Dialect/TTNN/Pipelines/TTNNPipelines.cpp
+--- a/lib/Dialect/TTNN/Pipelines/TTNNPipelines.cpp
++++ b/lib/Dialect/TTNN/Pipelines/TTNNPipelines.cpp
+@@ -525,7 +525,11 @@
+                "Optimizer "
+                "enabled. Automatically enabling Optimizer as a dependency.\n";
+       }
+-      options.optimizerPassEnabled = true;
++      // LIBTT_D2M_NO_OPTIMIZER=1 keeps the optimizer off (an experiment: D2M
++      // subgraphs compile without it).
++      if (!std::getenv("LIBTT_D2M_NO_OPTIMIZER")) {
++        options.optimizerPassEnabled = true;
++      }
+       devicePm.addPass(tt::ttnn::createTTNNCreateD2MSubgraphs());
+     }
+ 
+diff --git a/lib/Dialect/TTIR/Transforms/PredicateTypeAlignment.cpp b/lib/Dialect/TTIR/Transforms/PredicateTypeAlignment.cpp
+--- a/lib/Dialect/TTIR/Transforms/PredicateTypeAlignment.cpp
++++ b/lib/Dialect/TTIR/Transforms/PredicateTypeAlignment.cpp
+@@ -126,6 +126,23 @@
+                       agreesWith(rhsElemType, firstNonI1) &&
+                       agreesWith(resultElemType, firstNonI1);
+ 
++    // libtt: operands of one type and a result of another (f32 >= f32 -> bf16,
++    // si32 != si32 -> bf16, f32 + f32 -> bf16): compute in the operands' type
++    // and cast the result, as TTNN does. Casting the operands to the result
++    // type compared f32 values at bf16 precision and si32 values above 256
++    // inexactly (token ids and positions).
++    if (!typesAgree && lhsElemType == rhsElemType &&
++        !lhsElemType.isInteger(1) && !resultElemType.isInteger(1)) {
++      mlir::OperationState state(op->getLoc(), op->getName().getStringRef());
++      state.addOperands({op->getOperand(0), op->getOperand(1)});
++      state.addAttributes(op->getAttrs());
++      state.addTypes(buildTensorWithElementType(resultType, lhsElemType));
++      mlir::Operation *newOp = rewriter.create(state);
++      rewriter.replaceOpWithNewOp<TypecastOp>(op, resultType,
++                                              newOp->getResult(0));
++      return mlir::success();
++    }
++
+     Type targetElemType;
+     if (typesAgree) {
+       targetElemType = firstNonI1;
+diff --git a/include/ttmlir/Dialect/D2M/IR/D2MGenericRegionOps.td b/include/ttmlir/Dialect/D2M/IR/D2MGenericRegionOps.td
+--- a/include/ttmlir/Dialect/D2M/IR/D2MGenericRegionOps.td
++++ b/include/ttmlir/Dialect/D2M/IR/D2MGenericRegionOps.td
+@@ -1305,7 +1305,10 @@
+     let hasVerifier = 1;
+ }
+ 
+-def D2M_TileTypecastOp : D2M_GenericRegionComputeUnaryDstOp<"tile_typecast", [D2M_SkipOpEltwiseFusionTrait]> {
++// libtt: typecasts fuse like other unary ops (BF16 <-> FP32 casts around the
++// activations PyTorch computes in FP32); D2MToTTNN gives a kernel that casts
++// to FP32 a 32-bit DST.
++def D2M_TileTypecastOp : D2M_GenericRegionComputeUnaryDstOp<"tile_typecast", []> {
+     let summary = "D2M Tile Typecast Op";
+     let description = [{
+         The `tile_typecast` operation casts the input tile to the desired dataformat.
+diff --git a/lib/Dialect/D2M/Transforms/InsertScratchBuffers.cpp b/lib/Dialect/D2M/Transforms/InsertScratchBuffers.cpp
+--- a/lib/Dialect/D2M/Transforms/InsertScratchBuffers.cpp
++++ b/lib/Dialect/D2M/Transforms/InsertScratchBuffers.cpp
+@@ -120,28 +120,48 @@
+     return;
+   }
+ 
+-  ttcore::TileType tileType = getTileType(refMemRefType);
+-
+-  size_t numTiles = computeScratchNumTiles(tileType);
+-
+-  // Build scratch shard shape: [1, numTiles].
+-  SmallVector<int64_t> scratchShardShape = {1, static_cast<int64_t>(numTiles)};
++  // libtt: one scratch buffer per tile type of the generic's intermediates.
++  // A fused bf16 -> f32 -> sigmoid -> bf16 chain spills f32 and bf16 tiles,
++  // and a scratch buffer of one type cannot hold the other (the subviews
++  // D2MLowerScratchAllocate cuts keep its element type).
++  SmallVector<ttcore::TileType> tileTypes;
++  genericOp.getRegion(0).walk([&](memref::AllocOp alloc) {
++    if (alloc->hasAttr("d2m.scratch_buffer")) {
++      return;
++    }
++    if (ttcore::TileType t = getTileType(alloc.getType());
++        t && !llvm::is_contained(tileTypes, t)) {
++      tileTypes.push_back(t);
++    }
++  });
++  if (tileTypes.empty()) {
++    tileTypes.push_back(getTileType(refMemRefType));
++  }
+ 
+   auto l1MemorySpace = ttcore::MemorySpaceAttr::get(
+       genericOp.getContext(), ttcore::MemorySpace::DeviceL1);
+ 
+-  // Shard memref type for the scratch buffer inside the region.
+-  MemRefType scratchShardMemRefType = MemRefType::get(
+-      scratchShardShape, tileType, MemRefLayoutAttrInterface{}, l1MemorySpace);
+-
+   // Insert memref.alloc + scratch_init at the start of the region body.
+   Block &block = genericOp.getRegion(0).front();
+   OpBuilder builder(&block, block.begin());
+ 
+-  auto scratchAlloc = builder.create<memref::AllocOp>(genericOp.getLoc(),
+-                                                      scratchShardMemRefType);
+-  scratchAlloc->setAttr("d2m.scratch_buffer", builder.getUnitAttr());
+-  builder.create<ScratchInitOp>(genericOp.getLoc(), scratchAlloc.getResult());
++  for (ttcore::TileType tileType : tileTypes) {
++    size_t numTiles = computeScratchNumTiles(tileType);
++
++    // Build scratch shard shape: [1, numTiles].
++    SmallVector<int64_t> scratchShardShape = {1,
++                                              static_cast<int64_t>(numTiles)};
++
++    // Shard memref type for the scratch buffer inside the region.
++    MemRefType scratchShardMemRefType =
++        MemRefType::get(scratchShardShape, tileType,
++                        MemRefLayoutAttrInterface{}, l1MemorySpace);
++
++    auto scratchAlloc = builder.create<memref::AllocOp>(
++        genericOp.getLoc(), scratchShardMemRefType);
++    scratchAlloc->setAttr("d2m.scratch_buffer", builder.getUnitAttr());
++    builder.create<ScratchInitOp>(genericOp.getLoc(), scratchAlloc.getResult());
++  }
+ }
+ 
+ static void addTopkIndexBuffers(GenericOp genericOp) {
+diff --git a/lib/Dialect/D2M/Transforms/LowerScratchAllocate.cpp b/lib/Dialect/D2M/Transforms/LowerScratchAllocate.cpp
+--- a/lib/Dialect/D2M/Transforms/LowerScratchAllocate.cpp
++++ b/lib/Dialect/D2M/Transforms/LowerScratchAllocate.cpp
+@@ -75,67 +75,84 @@
+       return success();
+     }
+ 
+-    // Find the scratch_init op in the region.
+-    ScratchInitOp scratchInit = nullptr;
+-    region.walk([&](ScratchInitOp op) { scratchInit = op; });
++    // libtt: a generic can have one scratch buffer per tile type
++    // (D2MInsertScratchBuffers); each scratch_allocate goes to the buffer of
++    // its element type, or to the last one when none matches (one buffer, as
++    // before).
++    SmallVector<ScratchInitOp> scratchInits;
++    region.walk([&](ScratchInitOp op) { scratchInits.push_back(op); });
+ 
+-    if (!scratchInit) {
++    if (scratchInits.empty()) {
+       return success();
+     }
+ 
+-    Value scratchMemRef = scratchInit.getScratch();
+-    auto scratchMemRefType = mlir::cast<MemRefType>(scratchMemRef.getType());
+-
+-    // Collect all scratch_allocate ops in this region.
+-    SmallVector<ScratchAllocationInfo> allocations;
++    // Collect all scratch_allocate ops in this region, per scratch buffer.
++    SmallVector<SmallVector<ScratchAllocationInfo>> allocationsPerInit(
++        scratchInits.size());
+     region.walk([&](ScratchAllocateOp allocOp) {
+       auto memrefType = mlir::cast<MemRefType>(allocOp.getResult().getType());
+       assert(!llvm::is_contained(memrefType.getShape(), ShapedType::kDynamic) &&
+              "scratch memrefs must be static");
+-      allocations.push_back(
++      size_t initIndex = scratchInits.size() - 1;
++      for (size_t i = 0; i < scratchInits.size(); ++i) {
++        auto scratchType =
++            mlir::cast<MemRefType>(scratchInits[i].getScratch().getType());
++        if (scratchType.getElementType() == memrefType.getElementType()) {
++          initIndex = i;
++          break;
++        }
++      }
++      allocationsPerInit[initIndex].push_back(
+           {allocOp, static_cast<int64_t>(allocOp.getSlot()),
+            ttmlir::utils::volume<int64_t>(memrefType.getShape()),
+            /*elementOffset=*/0});
+     });
+ 
+-    if (allocations.empty()) {
+-      scratchInit.erase();
+-      return success();
+-    }
+-
+-    // Sort descending by size so larger allocations are placed first, giving
+-    // the best chance for smaller ones to be packed inside them.
+-    llvm::sort(allocations, [](const auto &a, const auto &b) {
+-      if (a.numElements != b.numElements) {
+-        return a.numElements > b.numElements;
++    for (size_t i = 0; i < scratchInits.size(); ++i) {
++      ScratchInitOp scratchInit = scratchInits[i];
++      SmallVector<ScratchAllocationInfo> &allocations = allocationsPerInit[i];
++      Value scratchMemRef = scratchInit.getScratch();
++      auto scratchMemRefType = mlir::cast<MemRefType>(scratchMemRef.getType());
++
++      if (allocations.empty()) {
++        scratchInit.erase();
++        continue;
+       }
+-      return a.slotId < b.slotId;
+-    });
+ 
+-    computeLiveness(allocations, region);
+-    int64_t peakUsage = assignOffsets(allocations);
++      // Sort descending by size so larger allocations are placed first,
++      // giving the best chance for smaller ones to be packed inside them.
++      llvm::sort(allocations, [](const auto &a, const auto &b) {
++        if (a.numElements != b.numElements) {
++          return a.numElements > b.numElements;
++        }
++        return a.slotId < b.slotId;
++      });
++
++      computeLiveness(allocations, region);
++      int64_t peakUsage = assignOffsets(allocations);
++
++      // Verify allocations fit in the scratch buffer.
++      assert(!llvm::is_contained(scratchMemRefType.getShape(),
++                                 ShapedType::kDynamic) &&
++             "scratch memrefs must be static");
++      int64_t scratchCapacity =
++          ttmlir::utils::volume<int64_t>(scratchMemRefType.getShape());
++      if (peakUsage > scratchCapacity) {
++        return genericOp.emitOpError()
++               << "peak scratch usage (" << peakUsage
++               << " elements) exceed scratch buffer capacity ("
++               << scratchCapacity << " elements)";
++      }
+ 
+-    // Verify allocations fit in the scratch buffer.
+-    assert(!llvm::is_contained(scratchMemRefType.getShape(),
+-                               ShapedType::kDynamic) &&
+-           "scratch memrefs must be static");
+-    int64_t scratchCapacity =
+-        ttmlir::utils::volume<int64_t>(scratchMemRefType.getShape());
+-    if (peakUsage > scratchCapacity) {
+-      return genericOp.emitOpError()
+-             << "peak scratch usage (" << peakUsage
+-             << " elements) exceed scratch buffer capacity (" << scratchCapacity
+-             << " elements)";
+-    }
++      // Replace each scratch_allocate with a rank-reducing subview.
++      for (auto &info : allocations) {
++        replaceScratchAllocate(info, scratchMemRef);
++      }
+ 
+-    // Replace each scratch_allocate with a rank-reducing subview.
+-    for (auto &info : allocations) {
+-      replaceScratchAllocate(info, scratchMemRef);
++      // Erase the scratch_init anchor op now that all allocates are lowered.
++      scratchInit.erase();
+     }
+ 
+-    // Erase the scratch_init anchor op now that all allocates are lowered.
+-    scratchInit.erase();
+-
+     return success();
+   }
+ 
+diff --git a/lib/Conversion/D2MToTTKernel/D2MToTTKernelPass.cpp b/lib/Conversion/D2MToTTKernel/D2MToTTKernelPass.cpp
+--- a/lib/Conversion/D2MToTTKernel/D2MToTTKernelPass.cpp
++++ b/lib/Conversion/D2MToTTKernel/D2MToTTKernelPass.cpp
+@@ -62,6 +62,26 @@
+ 
+   void runOnOperation() final {
+     func::FuncOp funcOp = getOperation();
++
++    // libtt: a kernel touching any 32-bit tile (an f32 or si32 CB, or an f32
++    // value between typecasts that leave no trace once lowered) runs with a
++    // 32-bit DST. Mark it before lowering: DST-to-DST copies must move FP32
++    // values, and D2MToTTNN sets fp32_dest_acc_en from the mark.
++    auto is32BitTile = [](Type type) {
++      if (auto memref = mlir::dyn_cast<MemRefType>(type)) {
++        type = memref.getElementType();
++      }
++      auto tile = mlir::dyn_cast<ttcore::TileType>(type);
++      return tile && ttcore::getNumberOfBits(tile.getDataType()) == 32u;
++    };
++    bool uses32BitTiles = llvm::any_of(funcOp.getArgumentTypes(), is32BitTile);
++    funcOp.walk([&](Operation *op) {
++      uses32BitTiles |= llvm::any_of(op->getOperandTypes(), is32BitTile) ||
++                        llvm::any_of(op->getResultTypes(), is32BitTile);
++    });
++    if (uses32BitTiles) {
++      funcOp->setAttr("d2m.dst32", UnitAttr::get(&getContext()));
++    }
+     mlir::ConversionTarget target(getContext());
+     target.addLegalDialect<BuiltinDialect>();
+     target.addLegalDialect<arith::ArithDialect>();
+@@ -217,6 +237,44 @@
+       return;
+     }
+ 
++    // libtt: one hardware startup per compute kernel. Each pattern emits one
++    // for the CBs its op touches, all hoisted to the top - SFPU ops as
++    // init_sfpu, a startup and a copy init - and every one reprograms the
++    // unpack, math and pack configuration and resets the DST synchronization
++    // (tt-metal: it "must run exactly ONCE, at the top of the kernel"); Qwen4
++    // decode's fused kernels ran up to seven. Copies, packs, FPU binaries and
++    // broadcasts reconfigure the formats they use, so only kernels with ops
++    // that read the configuration a startup left behind - reductions, tilize,
++    // untilize, transpose, top-k, matmul, fills and random tiles - keep them
++    // all.
++    {
++      SmallVector<Operation *> startups;
++      bool readsStartupConfig = false;
++      funcOp.walk([&](Operation *op) {
++        if (mlir::isa<ttkernel::ComputeKernelHWStartupOp, ttkernel::InitSFPUOp>(
++                op)) {
++          startups.push_back(op);
++        }
++        readsStartupConfig |= mlir::isa<
++            ttkernel::ReduceInitOp, ttkernel::SFPUReduceInitOp,
++            ttkernel::MaxReduceWithIndicesInitOp, ttkernel::TilizeInitOp,
++            ttkernel::TilizeBlockOp, ttkernel::ExperimentalTilizeBlockOp,
++            ttkernel::UntilizeInitOp, ttkernel::UntilizeBlockOp,
++            ttkernel::ExperimentalUntilizeBlockOp,
++            ttkernel::PackUntilizeInitOp,
++            ttkernel::ExperimentalPackUntilizeBlockOp,
++            ttkernel::MatmulInitOp, ttkernel::MatmulBlockInitOp,
++            ttkernel::ExperimentalMatmulBlockOp, ttkernel::FillTileInitOp,
++            ttkernel::RandTileInitOp, ttkernel::ExperimentalFillArangeTileOp,
++            ttkernel::TransposeInitOp, ttkernel::TopkTileInitOp>(op);
++      });
++      if (!readsStartupConfig) {
++        for (size_t i = 1; i < startups.size(); ++i) {
++          startups[i]->erase();
++        }
++      }
++    }
++
+     // The d2m.thread attr is kept until the end of this pass, when body
+     // rewrites have consumed nocIndex.
+     funcOp->removeAttr(d2m::ThreadAttr::name);
+diff --git a/include/ttmlir/Dialect/TTCore/IR/TTCoreOpsTypes.h b/include/ttmlir/Dialect/TTCore/IR/TTCoreOpsTypes.h
+--- a/include/ttmlir/Dialect/TTCore/IR/TTCoreOpsTypes.h
++++ b/include/ttmlir/Dialect/TTCore/IR/TTCoreOpsTypes.h
+@@ -190,6 +190,12 @@
+     case DataType::Float32:
+     case DataType::BFloat16:
+     case DataType::Int32:
++    // libtt: D2M circular buffers of these tiles (a release build fell through
++    // the assert below and gave uint32 CBs a Float16 format).
++    case DataType::UInt32:
++    case DataType::UInt16:
++    case DataType::UInt8:
++    case DataType::Float16:
+     case DataType::Float8E4M3FN:
+     case DataType::Float8E5M2:
+       return tileType.getDataType();
+diff --git a/lib/Dialect/D2M/Utils/GridSelectionUtils.cpp b/lib/Dialect/D2M/Utils/GridSelectionUtils.cpp
+--- a/lib/Dialect/D2M/Utils/GridSelectionUtils.cpp
++++ b/lib/Dialect/D2M/Utils/GridSelectionUtils.cpp
+@@ -236,7 +236,12 @@
+   ttcore::MetalLayoutAttr layout =
+       mlir::cast<ttcore::MetalLayoutAttr>(tensorType.getEncoding());
+ 
+-  if (layout.getMemoryLayout() == ttcore::TensorMemoryLayout::Interleaved) {
++  // libtt: an interleaved tensor's grid only splits the work (every core reads
++  // its tiles from DRAM), so one tile row [1, N] can spread over a virtual
++  // grid too instead of the few cores of one grid row (a decode activation,
++  // [1, 64] tiles: 8 cores, 8 tiles each).
++  if (layout.getMemoryLayout() == ttcore::TensorMemoryLayout::Interleaved &&
++      physicalShape.size() != 2) {
+     return false;
+   }
+ 
+@@ -261,7 +266,17 @@
+                                               ArrayRef<int64_t> targetGrid) {
+   if (shouldImplementAsVirtualGrid(tensorType, physicalShape, targetGrid)) {
+     auto virtualGrid = computeOptimalVirtualGrid(physicalShape, targetGrid);
+-    if (!virtualGrid.empty()) {
++    // libtt: an interleaved tensor only on a few tiles per core: its CBs
++    // then hold the whole shard (a vocabulary row on 80 cores, 97 tiles each,
++    // overflowed L1; one grid row streams it).
++    constexpr int64_t kMaxInterleavedTilesPerCore = 16;
++    bool interleaved =
++        mlir::cast<ttcore::MetalLayoutAttr>(tensorType.getEncoding())
++            .getMemoryLayout() == ttcore::TensorMemoryLayout::Interleaved;
++    if (!virtualGrid.empty() &&
++        (!interleaved || ttmlir::utils::volume<int64_t>(physicalShape) <=
++                             kMaxInterleavedTilesPerCore *
++                                 ttmlir::utils::volume<int64_t>(virtualGrid))) {
+       return virtualGrid;
+     }
+   }
+diff --git a/lib/Dialect/D2M/Transforms/GridSelection.cpp b/lib/Dialect/D2M/Transforms/GridSelection.cpp
+--- a/lib/Dialect/D2M/Transforms/GridSelection.cpp
++++ b/lib/Dialect/D2M/Transforms/GridSelection.cpp
+@@ -805,6 +805,24 @@
+     genericOp.emitOpError() << "grid selection failed to recreate generic op";
+     return failure();
+   }
++  // libtt: a virtual grid over DRAM-interleaved operands only (no operand
++  // carries a virtual grid mapping of its own): the generic's grid gets the
++  // virtual-to-physical maps.
++  if (newGenericOp->getGrid().getVirtToPhysicalMap().isEmpty()) {
++    llvm::SmallVector<int64_t> shape(newGenericOp->getGrid().getShape());
++    if (ttmlir::d2m::utils::grids::requiresVirtualGrid(
++            shape, effectiveTargetGridRange.shape)) {
++      auto [inverse, forward] =
++          deriveVirtualGridAttrs(shape, effectiveTargetGridRange, builder);
++      if (forward && inverse) {
++        if (auto maps = utils::getGridMapsFromVirtualGridMapping(
++                forward.getAffineMap(), inverse.getAffineMap(), shape)) {
++          newGenericOp->setGridAttr(builder.getAttr<ttcore::GridAttr>(
++              shape, maps->first, maps->second));
++        }
++      }
++    }
++  }
+ 
+   normalizeSpatialOpContainingGeneric(*newGenericOp);
+   return success();

@@ -686,17 +686,18 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/moe_compute_uti
  #include <numeric>
  #include <utility>
  #include <vector>
-@@ -16,6 +18,9 @@
+@@ -16,6 +18,10 @@
  #include <tt-metalium/vocabulary/core_coord.hpp>
  #include <tt-metalium/workload/legacy/kernel_types.hpp>
  #include <tt-metalium/mesh/mesh_device.hpp>
 +#include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
++#include <tt-metalium/experimental/mock_device/mock_allocator.hpp>
 +#include <tt-metalium/memory/buffer/host_buffer.hpp>
 +#include <tt-metalium/memory/tensor/tensor_types.hpp>
  #include <tt_stl/assert.hpp>
  #include <tt_stl/small_vector.hpp>
  #include <tt_stl/span.hpp>
-@@ -31,6 +36,7 @@
+@@ -31,6 +37,7 @@
  #include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
  #include "ttnn/operations/data_movement/slice/slice.hpp"
  #include "ttnn/operations/data_movement/unsqueeze/unsqueeze.hpp"
@@ -704,7 +705,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/moe_compute_uti
  #include "ttnn/tensor/shape/shape.hpp"
  #include "ttnn/tensor/tensor.hpp"
  
-@@ -456,7 +462,8 @@ WeightMemoryConfigs get_weight_mem_configs(
+@@ -456,7 +463,8 @@ WeightMemoryConfigs get_weight_mem_configs(
      uint32_t experts_per_device,
      uint32_t hidden_size,
      uint32_t intermediate_size,
@@ -714,7 +715,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/moe_compute_uti
      TT_FATAL(
          hidden_size % TILE_SIZE == 0, "hidden_size ({}) must be divisible by TILE_SIZE ({})", hidden_size, TILE_SIZE);
      TT_FATAL(
-@@ -468,9 +475,7 @@ WeightMemoryConfigs get_weight_mem_configs(
+@@ -468,9 +476,7 @@ WeightMemoryConfigs get_weight_mem_configs(
      const auto shard_maps = get_weight_core_shard_maps(mesh_device, hidden_size, intermediate_size);
      const auto& w0_w1_shard_map = shard_maps.w0_w1_shard_map;
  
@@ -724,7 +725,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/moe_compute_uti
      const uint32_t Nt_w0_w1 = intermediate_size / TILE_SIZE;
  
      const uint32_t num_cores = static_cast<uint32_t>(w0_w1_shard_map.size());
-@@ -478,6 +483,8 @@ WeightMemoryConfigs get_weight_mem_configs(
+@@ -478,6 +484,8 @@ WeightMemoryConfigs get_weight_mem_configs(
  
      // Per-shape DRAM transaction size (both streams) and the stored rows of one block.
      const uint32_t tiles_per_txn = ::moe_ring::tiles_per_txn_for_shape(Ht, Nt_w0_w1, has_bias, num_cores);
@@ -733,7 +734,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/moe_compute_uti
      const uint32_t block_rows = ::moe_ring::block_tiles_h(tiles_per_txn) * TILE_SIZE;
  
      // Compact W0/W1 layout (prepare_w0_w1_tensor_for_moe_compute): every bank holds the same whole blocks
-@@ -501,7 +508,9 @@ WeightMemoryConfigs get_weight_mem_configs(
+@@ -501,7 +509,9 @@ WeightMemoryConfigs get_weight_mem_configs(
      // half-width last one; prepare_w2_tensor_for_moe_compute).
      const uint32_t Nt = intermediate_size / TILE_SIZE;
      const uint32_t w2_core_rows =
@@ -744,7 +745,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/moe_compute_uti
      const uint32_t w2_total_rows = num_layers * experts_per_device * num_cores * w2_core_rows;
      TT_FATAL(
          w2_total_rows % num_banks == 0,
-@@ -836,6 +845,261 @@ ttnn::Tensor prepare_w2_tensor_for_moe_compute(
+@@ -836,6 +846,263 @@ ttnn::Tensor prepare_w2_tensor_for_moe_compute(
      return result;
  }
  
@@ -787,10 +788,12 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/moe_compute_uti
 +        scales.logical_shape());
 +    auto host = ttnn::to_layout(ttnn::from_device(scales), ttnn::Layout::ROW_MAJOR);
 +    const float largest = std::ldexp(65504.0f, -::moe_ring::COLUMN_SCALE_SHIFT);
++    // A constraint query runs on a mock device, whose tensors hold no data to check.
++    const bool on_mock_device = tt::tt_metal::experimental::get_mock_allocator(*scales.device()) != nullptr;
 +    host.host_storage().buffer().apply([&](const tt::tt_metal::HostBuffer& shard) {
 +        const auto values = shard.view_as<float>();
 +        // A traced call (a constraint query) has no data to read.
-+        if (values.size() != static_cast<size_t>(L) * E * columns) {
++        if (on_mock_device || values.size() != static_cast<size_t>(L) * E * columns) {
 +            return;
 +        }
 +        for (const float scale : values) {

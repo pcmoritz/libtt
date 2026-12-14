@@ -24,4 +24,11 @@ struct RowsScatterProgramFactory {
         const IndexedRowsParams&, const IndexedRowsInputs&, std::vector<Tensor>&);
 };
 
+// rows_scatter's put mode (IndexedRowsParams::put_banks): whole rows written in
+// place over a copy of the table, a row's pages in each DRAM bank as one block.
+struct RowsPutBanksProgramFactory {
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
+        const IndexedRowsParams&, const IndexedRowsInputs&, std::vector<Tensor>&);
+};
+
 }  // namespace ttnn::experimental::prim
