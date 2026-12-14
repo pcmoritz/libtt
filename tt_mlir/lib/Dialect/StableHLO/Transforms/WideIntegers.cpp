@@ -357,36 +357,36 @@ Value lowerConstant(shlo::ConstantOp op, Type resultType, bool isSigned) {
                      Opcode::JoinWords, isSigned);
 }
 
-// A min/max scatter must compare complete integers. In particular, an
-// untouched embedding bag retains INT64_MAX until the following comparison.
-bool isRowMinMax(Operation *op) {
+// Whole rows of a matrix, indexed by a single column of row numbers.
+std::optional<ttcore::ReduceType> rowReduction(Operation *op) {
   auto scatter = dyn_cast<shlo::ScatterOp>(op);
   if (!scatter || scatter.getInputs().size() != 1 ||
       !isNarrowI64(scatter.getInputs()[0].getType()) ||
       !llvm::all_of(op->getOperandTypes(), kernelType)) {
-    return false;
+    return std::nullopt;
   }
   auto dims = scatter.getScatterDimensionNumbers();
   auto table = cast<RankedTensorType>(scatter.getInputs()[0].getType());
-  auto indices = cast<RankedTensorType>(scatter.getScatterIndices().getType());
   auto updates = cast<RankedTensorType>(scatter.getUpdates()[0].getType());
-  if (table.getRank() != 2 || indices.getRank() != 2 ||
-      dims.getIndexVectorDim() != 1 || indices.getDimSize(1) != 1 ||
+  if (table.getRank() != 2 || updates.getRank() != 2 ||
+      dims.getIndexVectorDim() != 1 ||
       dims.getScatterDimsToOperandDims() != ArrayRef<int64_t>{0} ||
       dims.getInsertedWindowDims() != ArrayRef<int64_t>{0} ||
       dims.getUpdateWindowDims() != ArrayRef<int64_t>{1} ||
-      !dims.getInputBatchingDims().empty() ||
       updates.getDimSize(1) != table.getDimSize(1) ||
       !updates.getNumElements() || !table.getNumElements()) {
-    return false;
+    return std::nullopt;
   }
   Block &body = scatter.getUpdateComputation().front();
   Operation &reduce = body.front();
-  return body.getOperations().size() == 2 &&
-         isa<shlo::MinOp, shlo::MaxOp>(reduce) &&
-         reduce.getOperand(0) == body.getArgument(0) &&
-         reduce.getOperand(1) == body.getArgument(1) &&
-         body.getTerminator()->getOperand(0) == reduce.getResult(0);
+  if (body.getOperations().size() != 2 ||
+      !isa<shlo::MinOp, shlo::MaxOp>(reduce) ||
+      !llvm::equal(reduce.getOperands(), body.getArguments()) ||
+      body.getTerminator()->getOperand(0) != reduce.getResult(0)) {
+    return std::nullopt;
+  }
+  return isa<shlo::MinOp>(reduce) ? ttcore::ReduceType::Min
+                                 : ttcore::ReduceType::Max;
 }
 
 // Data movement that can run independently on the two 32-bit words.
@@ -424,10 +424,7 @@ Demand operandDemand(Operation *op, unsigned index, Demand resultDemand) {
     }
     return resultDemand == kSaturate ? kWrap : resultDemand;
   }
-  if (isRowMinMax(op)) {
-    return index == 1 ? kSaturate : kAll;
-  }
-  if (isView(op) || isa<shlo::SelectOp>(op) || movesData(op)) {
+  if (isView(op) || isa<shlo::SelectOp, shlo::ScatterOp>(op) || movesData(op)) {
     return isIndexOperand(op, index) ? kSaturate : resultDemand;
   }
   if (auto convert = dyn_cast<shlo::ConvertOp>(op)) {
@@ -535,48 +532,12 @@ Value lowerBitcast(shlo::BitcastConvertOp op) {
   return {};
 }
 
-Value lowerRowMinMax(shlo::ScatterOp scatter, Type type) {
-  OpBuilder builder(scatter);
-  Location loc = scatter.getLoc();
-  auto reshape = [&](Value v, Type resultType) -> Value {
-    auto shape = cast<RankedTensorType>(resultType).getShape();
-    return builder.create<ttir::ReshapeOp>(
-        loc, resultType, v,
-        builder.getI32ArrayAttr(llvm::to_vector_of<int32_t>(shape)));
-  };
-  // Add the leading batch dimension while extending narrow inputs. A
-  // wide_int copy also accepts a tiled source and writes row-major rows.
-  auto rows = [&](Value v) {
-    auto t = cast<RankedTensorType>(toWide(v.getType()));
-    return elementwise(builder, loc,
-                       t.clone({1, t.getDimSize(0), t.getDimSize(1)}), {v},
-                       Opcode::Copy, true);
-  };
-  Value table = rows(scatter.getInputs()[0]);
-  Value source = rows(scatter.getUpdates()[0]);
-  Value indices = scatter.getScatterIndices();
-  auto it = cast<RankedTensorType>(indices.getType());
-  indices = reshape(indices, it.clone({1, 1, it.getNumElements()}));
-  int64_t n = cast<RankedTensorType>(type).getDimSize(0);
-  auto reduce = isa<shlo::MinOp>(scatter.getUpdateComputation().front().front())
-                    ? ttcore::ReduceType::Min
-                    : ttcore::ReduceType::Max;
-  Value result = builder.create<ttir::RowsScatterOp>(
-      loc, table.getType(), table, indices, source,
-      builder.getDenseI64ArrayAttr({n}), builder.getDenseI64ArrayAttr({1}),
-      builder.getBoolAttr(false),
-      ttcore::ReduceTypeAttr::get(builder.getContext(), reduce));
-  return reshape(result, type);
-}
-
 // Single-result lowerings shared by signed and unsigned integers.
 Value lowerWide(Operation *op, Type type, bool isSigned) {
   if (auto constant = dyn_cast<shlo::ConstantOp>(op)) {
     if (isa<DenseIntElementsAttr>(constant.getValue())) {
       return lowerConstant(constant, type, isSigned);
     }
-  } else if (isRowMinMax(op)) {
-    return lowerRowMinMax(cast<shlo::ScatterOp>(op), type);
   } else if (movesData(op) && is64BitInteger(type)) {
     return moveHalves(op, TypeRange{type}, isSigned).front();
   } else if (auto opcode = elementwiseOpcode(op)) {
@@ -684,6 +645,11 @@ private:
 
   void computeDemand() {
     for (Operation *op : llvm::reverse(ops)) {
+      if (auto reduce = rowReduction(op)) {
+        // Compare full values even when the consumer truncates the result.
+        rowReductions[op] = *reduce;
+        demand[op->getResult(0)] = kAll;
+      }
       const bool supported = capable(op);
       const Demand resultDemand =
           supported ? demand.lookup(op->getResult(0)) : kNone;
@@ -747,7 +713,7 @@ private:
     if (isView(op) || isa<shlo::ShiftRightArithmeticOp>(op)) {
       return fits32(op->getOperand(0));
     }
-    if (movesData(op) || isRowMinMax(op) ||
+    if (movesData(op) || rowReductions.contains(op) ||
         isa<shlo::AndOp, shlo::OrOp, shlo::XorOp, shlo::NotOp, shlo::MinOp,
             shlo::MaxOp, shlo::ClampOp, shlo::SelectOp>(op)) {
       return llvm::all_of(op->getOpOperands(), [&](OpOperand &operand) {
@@ -761,9 +727,9 @@ private:
     return isa<shlo::SignOp>(op);
   }
 
-  // Whether wide_int computes `op` (its operand and result types allowing).
+  // Whether this pass can lower the op with full precision.
   bool capable(Operation *op) const {
-    return elementwiseOpcode(op) || isRowMinMax(op) ||
+    return elementwiseOpcode(op) || rowReductions.contains(op) ||
            (movesData(op) && kernelType(op->getResult(0).getType()) &&
             llvm::all_of(op->getOperandTypes(), kernelType));
   }
@@ -815,8 +781,7 @@ private:
       } else if (!capable(op)) {
         continue;
       }
-      // A row reduction compares full values even for a narrow consumer.
-      if (demand.lookup(result) == kAll || isRowMinMax(op)) {
+      if (demand.lookup(result) == kAll) {
         wideValues.insert(result);
       }
     }
@@ -841,7 +806,8 @@ private:
     if (Value to = forwardedTo(use)) {
       return wideValues.contains(to);
     }
-    return isa<ttir::WideIntOp>(user);
+    return isa<ttir::WideIntOp>(user) ||
+           (isa<ttir::RowsScatterOp>(user) && use.getOperandNumber() != 1);
   }
 
   // All narrow users of a wide value share one low-word copy.
@@ -861,6 +827,26 @@ private:
     }
   }
 
+  Value lowerRows(shlo::ScatterOp scatter, ttcore::ReduceType reduce) {
+    OpBuilder builder(scatter);
+    Location loc = scatter.getLoc();
+    auto wide = [&](Value v) {
+      return wideValues.contains(v)
+                 ? v
+                 : elementwise(builder, loc, toWide(v.getType()), {v},
+                               Opcode::Copy, true);
+    };
+    Value indices = scatter.getScatterIndices();
+    auto it = cast<RankedTensorType>(indices.getType());
+    indices = builder.create<shlo::ReshapeOp>(
+        loc, it.clone({1, 1, it.getNumElements()}), indices);
+    auto type = toWide(scatter.getResult(0).getType());
+    return builder.create<ttir::RowsScatterOp>(
+        loc, type, wide(scatter.getInputs()[0]), indices,
+        wide(scatter.getUpdates()[0]), ArrayRef<int64_t>{type.getDimSize(0)},
+        ArrayRef<int64_t>{1}, false, reduce);
+  }
+
   void rewrite() {
     // Rewrite users first. When a value changes type, its users already
     // distinguish wide reads from narrow ones, and its inputs are still
@@ -878,7 +864,9 @@ private:
       Type type = wideValues.contains(old) ? Type(toWide(old.getType()))
                                            : old.getType();
       Value result;
-      if (select) {
+      if (auto it = rowReductions.find(op); it != rowReductions.end()) {
+        result = lowerRows(cast<shlo::ScatterOp>(op), it->second);
+      } else if (select) {
         result = tryLowerModulo(select, type);
         fused |= bool(result);
       }
@@ -909,6 +897,7 @@ private:
 
   func::FuncOp func;
   SmallVector<Operation *> ops;
+  llvm::DenseMap<Operation *, ttcore::ReduceType> rowReductions;
   llvm::DenseMap<Value, Demand> demand;
   llvm::DenseSet<Value> fits;
   llvm::DenseSet<Value> wideValues;

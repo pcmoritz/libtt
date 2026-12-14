@@ -25,14 +25,15 @@ uint32_t indexed_rows_window(const IndexedRowsParams& params) {
 IndexedRowsTable indexed_rows_table(const IndexedRowsParams& params, const Tensor& table) {
     const auto& shape = table.logical_shape();
     IndexedRowsTable t;
-    t.B = shape[0];
-    t.N = shape[1];
+    const bool batched = shape.rank() > 2;
+    t.B = batched ? shape[0] : 1;
+    t.N = batched ? shape[1] : shape[0];
     t.R = shape[-1];
     t.S = 1;
     for (int d = 2; d < static_cast<int>(shape.rank()) - 1; ++d) {
         t.S *= shape[d];
     }
-    t.trailing.assign(shape.cbegin() + 2, shape.cend());
+    t.trailing.assign(shape.cbegin() + (batched ? 2 : 1), shape.cend());
     t.column_window = params.column ? params.windows.back() : 0;
     return t;
 }
@@ -43,6 +44,9 @@ tt::tt_metal::Shape indexed_rows_gathered_shape(
     const uint32_t positions = indices.logical_shape()[2] * indexed_rows_window(params);
     if (params.column) {
         return tt::tt_metal::Shape({t.B, positions * t.column_window});
+    }
+    if (table.logical_shape().rank() == 2) {
+        return tt::tt_metal::Shape({positions, t.R});
     }
     ttsl::SmallVector<uint32_t> dims{t.B, positions};
     dims.insert(dims.end(), t.trailing.begin(), t.trailing.end());
@@ -72,7 +76,7 @@ void validate_indexed_rows(const IndexedRowsParams& params, const IndexedRowsInp
             tensor.logical_shape());
         TT_FATAL(tensor.device() == in.table.device(), "{}: {} must be on the table's device", name, what);
     };
-    check_tensor(in.table, "the table", 3);
+    check_tensor(in.table, "the table", scatter && !params.column ? 2 : 3);
     check_tensor(in.indices, "the index tensor", 3);
     TT_FATAL(
         in.indices.logical_shape().rank() == 3, "{}: the index tensor must be [Bi, K, M], got {}", name, in.indices.logical_shape());

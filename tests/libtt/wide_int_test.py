@@ -288,7 +288,7 @@ def test_scatter_set(dtype):
 
 
 @pytest.mark.parametrize("minimum", [True, False])
-def test_scatter_extrema(minimum):
+def test_scatter_extrema(minimum, tmp_path):
     # Empty bags keep the identity, even when it is also used to mask updates.
     identity = np.iinfo(np.int64).max if minimum else np.iinfo(np.int64).min
     rows = np.array([1, 1, 2], np.int64)
@@ -303,10 +303,17 @@ def test_scatter_extrema(minimum):
 
     expected = np.full((3, 3), identity, np.int64)
     (np.minimum if minimum else np.maximum).at(expected, rows, updates)
-    values, masked = run(f, rows, updates)
+    with jax.enable_x64(True):
+        compiled = jax.jit(f, compiler_options={"export_path": str(tmp_path)})
+        values, masked = compiled(*jax.device_put((rows, updates), jax.devices("tt")[0]))
     assert_same(values, expected)
     assert_same(masked, np.where(expected == identity, 0, expected))
     assert_same(run(lambda i, x: f(i, x)[0].astype(jnp.int32), rows, updates), expected.astype(np.int32))
+
+    (ir,) = (tmp_path / "irs").glob("ttnn_[0-9]*.mlir")
+    program = ir.read_text()
+    assert '"ttnn.rows_scatter"' in program
+    assert '"ttnn.from_device"' not in program
 
 
 def _dus(a, u, i, j):
