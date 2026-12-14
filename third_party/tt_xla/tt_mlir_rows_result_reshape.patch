@@ -24,3 +24,67 @@
    if (mlir::isa<ttir::ReshapeOp, ttir::PermuteOp, ttir::ConcatOp>(op)) {
      return !op->use_empty() && llvm::all_of(op->getUses(), feedsRowsOp);
    }
+@@ -249,6 +266,35 @@
+   return keepsRowMajor(op);
+ }
+ 
++// Whether `value`, through the reshapes that view it, is the table a
++// rows_scatter wrote over a row-major argument of a public function (one that
++// only the rows ops read, shouldForceInputRowMajor): the argument it updates,
++// so it returns row-major too. Tiled, every call would tilize the whole table
++// on the way out and the caller untilize it on the way back in (Qwen4's
++// [9, 8192, 9] short-convolution state: 0.33 ms a decode step).
++static bool updatesRowMajorArgument(Value value) {
++  Operation *op = value.getDefiningOp();
++  while (mlir::isa_and_present<ttir::ReshapeOp>(op)) {
++    op = op->getOperand(0).getDefiningOp();
++  }
++  auto scatter = mlir::dyn_cast_if_present<ttir::RowsScatterOp>(op);
++  if (!scatter) {
++    return false;
++  }
++  Value table = scatter.getTable();
++  while (auto reshape = table.getDefiningOp<ttir::ReshapeOp>()) {
++    table = reshape.getInput();
++  }
++  auto argument = mlir::dyn_cast<BlockArgument>(table);
++  if (!argument) {
++    return false;
++  }
++  auto funcOp = mlir::dyn_cast<func::FuncOp>(argument.getOwner()->getParentOp());
++  auto layout = mlir::dyn_cast_if_present<TTNNLayoutAttr>(
++      mlir::cast<RankedTensorType>(argument.getType()).getEncoding());
++  return funcOp && funcOp.isPublic() && layout && !layout.isTiled();
++}
++
+ class TTNNLayoutRewriter : public OpInterfaceRewritePattern<ttir::TTIROp> {
+ public:
+   TTNNLayoutRewriter(MLIRContext *ctx)
+@@ -692,6 +738,15 @@
+     funcOp.walk([&](mlir::func::ReturnOp returnOp) {
+       for (auto [type, operand] :
+            llvm::zip_equal(funcOp.getResultTypes(), returnOp->getOperands())) {
++        if (mlir::isa<RankedTensorType>(type) &&
++            updatesRowMajorArgument(operand)) {
++          RankedTensorType tensorType = mlir::cast<RankedTensorType>(type);
++          RankedTensorType newType =
++              toRowMajorType(funcOp.getContext(), tensorType);
++          outputTypes.push_back(newType);
++          modified |= (tensorType != newType);
++          continue;
++        }
+         if (!mlir::isa<RankedTensorType>(type) ||
+             !mlir::isa_and_present<ttir::MeshShardOp>(
+                 operand.getDefiningOp())) {
+@@ -856,6 +911,11 @@
+ 
+       Location newLoc =
+           appendInputSuffix(op.getLoc(), operand.getOperandNumber());
++      // libtt: a table that updates a row-major argument returns row-major
++      // (updatesRowMajorArgument).
++      if (updatesRowMajorArgument(operand.get())) {
++        isTiled = false;
++      }
+       std::optional<Value> updatedLayout = createToLayoutOp(
+           rewriter, newLoc, operand.get(), desiredBufferType, isTiled);
+       if (updatedLayout.has_value()) {
