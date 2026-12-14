@@ -208,7 +208,7 @@ diff --git a/lib/Dialect/TTIR/Transforms/TTIRFusing.cpp b/lib/Dialect/TTIR/Trans
      auto gammaType = mlir::cast<RankedTensorType>(gamma.getType());
      // Gamma must be [D] or [1, ..., 1, D]. Validate before creating any ops.
      auto gammaShape = gammaType.getShape();
-@@ -4139,6 +4234,342 @@ public:
+@@ -4139,6 +4234,423 @@ public:
    }
  };
  
@@ -548,10 +548,91 @@ diff --git a/lib/Dialect/TTIR/Transforms/TTIRFusing.cpp b/lib/Dialect/TTIR/Trans
 +  }
 +};
 +
++// slice(reshape(x)) -> reshape(slice(x)) when the reshape only inserts or
++// removes size-1 dims: the slice then runs on x's tiles. Qwen4's partial RoPE
++// splits a key head [1, 256] through its rank-1 view [256], whose slices take
++// a slow path (9 us each, against a tile-aligned slice of [1, 256]); the
++// reshape back afterwards folds with the ones that follow.
++class SliceThroughUnitReshapePattern
++    : public mlir::OpRewritePattern<SliceStaticOp> {
++  using mlir::OpRewritePattern<SliceStaticOp>::OpRewritePattern;
++
++public:
++  mlir::LogicalResult
++  matchAndRewrite(SliceStaticOp slice,
++                  mlir::PatternRewriter &rewriter) const final {
++    // The reshape may feed several slices (a head split in two): each
++    // takes its part of x.
++    auto reshape = slice.getInput().getDefiningOp<ReshapeOp>();
++    if (!reshape) {
++      return mlir::failure();
++    }
++    auto inputType = mlir::cast<RankedTensorType>(reshape.getInput().getType());
++    auto viewType = mlir::cast<RankedTensorType>(reshape.getType());
++    // The non-unit dims, in order, must be the same on both sides; map each
++    // view dim to its input dim (unit view dims map to none).
++    SmallVector<int64_t> inputDims, viewDims;
++    for (int64_t d = 0; d < inputType.getRank(); ++d) {
++      if (inputType.getDimSize(d) != 1) {
++        inputDims.push_back(d);
++      }
++    }
++    for (int64_t d = 0; d < viewType.getRank(); ++d) {
++      if (viewType.getDimSize(d) != 1) {
++        viewDims.push_back(d);
++      }
++    }
++    if (inputDims.size() != viewDims.size()) {
++      return mlir::failure();
++    }
++    for (auto [i, v] : llvm::zip_equal(inputDims, viewDims)) {
++      if (inputType.getDimSize(i) != viewType.getDimSize(v)) {
++        return mlir::failure();
++      }
++    }
++    auto begins = slice.getBegins().getValue();
++    auto ends = slice.getEnds().getValue();
++    auto steps = slice.getStep().getValue();
++    SmallVector<int32_t> newBegins(inputType.getRank(), 0);
++    SmallVector<int32_t> newEnds(inputType.getShape().begin(),
++                                 inputType.getShape().end());
++    SmallVector<int32_t> newSteps(inputType.getRank(), 1);
++    SmallVector<int64_t> newShape(inputType.getShape());
++    for (int64_t v = 0; v < viewType.getRank(); ++v) {
++      auto begin = mlir::cast<IntegerAttr>(begins[v]).getInt();
++      auto end = mlir::cast<IntegerAttr>(ends[v]).getInt();
++      auto step = mlir::cast<IntegerAttr>(steps[v]).getInt();
++      auto it = llvm::find(viewDims, v);
++      if (it == viewDims.end()) {
++        if (begin != 0 || end != 1 || step != 1) {
++          return mlir::failure();
++        }
++        continue;
++      }
++      int64_t d = inputDims[it - viewDims.begin()];
++      newBegins[d] = static_cast<int32_t>(begin);
++      newEnds[d] = static_cast<int32_t>(end);
++      newSteps[d] = static_cast<int32_t>(step);
++      newShape[d] = mlir::cast<RankedTensorType>(slice.getType()).getDimSize(v);
++    }
++    auto newType = RankedTensorType::get(
++        newShape, mlir::cast<RankedTensorType>(slice.getType()).getElementType());
++    Value sliced = rewriter.create<SliceStaticOp>(
++        slice.getLoc(), newType, reshape.getInput(),
++        rewriter.getI32ArrayAttr(newBegins), rewriter.getI32ArrayAttr(newEnds),
++        rewriter.getI32ArrayAttr(newSteps));
++    rewriter.replaceOp(slice, utils::createReshapeOp(
++                                  rewriter, slice.getLoc(), sliced,
++                                  mlir::cast<RankedTensorType>(slice.getType())
++                                      .getShape()));
++    return mlir::success();
++  }
++};
++
  class TTIRFusingPass : public impl::TTIRFusingBase<TTIRFusingPass> {
  public:
    using impl::TTIRFusingBase<TTIRFusingPass>::TTIRFusingBase;
-@@ -4188,7 +4572,8 @@ public:
+@@ -4188,7 +4653,8 @@ public:
        }
        patterns.add<RepVGGConvSumFusionPattern>(&getContext());
        patterns.add<ConcatenateHeadsUpdatePattern>(&getContext());
@@ -561,7 +642,7 @@ diff --git a/lib/Dialect/TTIR/Transforms/TTIRFusing.cpp b/lib/Dialect/TTIR/Trans
        patterns.add<SpatialMeanOptimizationPattern>(&getContext());
        patterns.add<SharedLHSMatmulFusion<MatmulOp>>(&getContext());
        patterns.add<SharedLHSMatmulFusion<LinearOp>>(&getContext());
-@@ -4203,6 +4588,7 @@ public:
+@@ -4203,6 +4669,7 @@ public:
        patterns.add<GeluFusionPattern>(&getContext());
        patterns.add<Relu6FusionPattern>(&getContext());
        patterns.add<SiluFusionPattern>(&getContext());
@@ -569,14 +650,15 @@ diff --git a/lib/Dialect/TTIR/Transforms/TTIRFusing.cpp b/lib/Dialect/TTIR/Trans
        patterns.add<HardsigmoidFusionPattern>(&getContext());
        patterns.add<MishFusingPattern>(&getContext());
        patterns.add<ReshapeBroadcastReshapeToRepeatPattern>(&getContext());
-@@ -4221,6 +4607,19 @@ public:
+@@ -4221,6 +4688,20 @@ public:
        config.setUseTopDownTraversal(true);
        (void)applyPatternsGreedily(getOperation(), std::move(patterns), config);
      }
 +    {
-+      // An elementwise op between two inverse reshapes, after the fusions.
++      // Reshapes around elementwise ops and slices, after the fusions.
 +      RewritePatternSet patterns(&getContext());
-+      patterns.add<ElementwiseBetweenInverseReshapesPattern>(&getContext());
++      patterns.add<ElementwiseBetweenInverseReshapesPattern,
++                   SliceThroughUnitReshapePattern>(&getContext());
 +      (void)applyPatternsGreedily(getOperation(), std::move(patterns));
 +    }
 +    {
