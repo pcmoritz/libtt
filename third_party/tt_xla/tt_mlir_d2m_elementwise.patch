@@ -1466,26 +1466,27 @@ diff --git a/lib/Conversion/D2MToTTKernel/D2MToTTKernelPass.cpp b/lib/Conversion
      mlir::ConversionTarget target(getContext());
      target.addLegalDialect<BuiltinDialect>();
      target.addLegalDialect<arith::ArithDialect>();
-@@ -217,6 +237,43 @@
+@@ -217,6 +237,44 @@
        return;
      }
  
 +    // libtt: one hardware startup per compute kernel. Each pattern emits one
-+    // for the CBs its op touches, all hoisted to the top, and every one
-+    // reprograms the unpack, math and pack configuration and resets the DST
-+    // synchronization (tt-metal: it "must run exactly ONCE, at the top of the
-+    // kernel"); Qwen4 decode's fused kernels ran up to seven. Copies, packs,
-+    // FPU binaries and broadcasts reconfigure the formats they use, so only
-+    // kernels with ops that read the configuration a startup left behind -
-+    // reductions, tilize, untilize, matmul, fills and random tiles - keep
-+    // them all.
++    // for the CBs its op touches, all hoisted to the top - SFPU ops as
++    // init_sfpu, a startup and a copy init - and every one reprograms the
++    // unpack, math and pack configuration and resets the DST synchronization
++    // (tt-metal: it "must run exactly ONCE, at the top of the kernel"); Qwen4
++    // decode's fused kernels ran up to seven. Copies, packs, FPU binaries and
++    // broadcasts reconfigure the formats they use, so only kernels with ops
++    // that read the configuration a startup left behind - reductions, tilize,
++    // untilize, transpose, top-k, matmul, fills and random tiles - keep them
++    // all.
 +    {
-+      SmallVector<ttkernel::ComputeKernelHWStartupOp> startups;
++      SmallVector<Operation *> startups;
 +      bool readsStartupConfig = false;
 +      funcOp.walk([&](Operation *op) {
-+        if (auto startup =
-+                mlir::dyn_cast<ttkernel::ComputeKernelHWStartupOp>(op)) {
-+          startups.push_back(startup);
++        if (mlir::isa<ttkernel::ComputeKernelHWStartupOp, ttkernel::InitSFPUOp>(
++                op)) {
++          startups.push_back(op);
 +        }
 +        readsStartupConfig |= mlir::isa<
 +            ttkernel::ReduceInitOp, ttkernel::SFPUReduceInitOp,
@@ -1497,12 +1498,12 @@ diff --git a/lib/Conversion/D2MToTTKernel/D2MToTTKernelPass.cpp b/lib/Conversion
 +            ttkernel::ExperimentalPackUntilizeBlockOp,
 +            ttkernel::MatmulInitOp, ttkernel::MatmulBlockInitOp,
 +            ttkernel::ExperimentalMatmulBlockOp, ttkernel::FillTileInitOp,
-+            ttkernel::RandTileInitOp, ttkernel::ExperimentalFillArangeTileOp>(
-+            op);
++            ttkernel::RandTileInitOp, ttkernel::ExperimentalFillArangeTileOp,
++            ttkernel::TransposeInitOp, ttkernel::TopkTileInitOp>(op);
 +      });
 +      if (!readsStartupConfig) {
 +        for (size_t i = 1; i < startups.size(); ++i) {
-+          startups[i].erase();
++          startups[i]->erase();
 +        }
 +      }
 +    }
