@@ -997,31 +997,36 @@ void lowerLowWord(Operation *op) {
   }
 }
 
-void lowerUnsigned(Operation *op) {
+// A loop with only 32-bit state can still use uint64 internally (e.g. JAX
+// random counters). Descend unless the op itself handles its regions below.
+WalkResult lowerUnsigned(Operation *op) {
   if (!isa_and_nonnull<shlo::StablehloDialect>(op->getDialect())) {
-    return;
+    return WalkResult::advance();
   }
   if (auto rng = dyn_cast<shlo::RngBitGeneratorOp>(op)) {
-    return lowerRng(rng);
+    lowerRng(rng);
+    return WalkResult::skip();
   }
   if (!llvm::any_of(op->getOperandTypes(), isU64) &&
       !llvm::any_of(op->getResultTypes(), isU64)) {
-    return;
+    return WalkResult::advance();
   }
   if (auto composite = dyn_cast<shlo::CompositeOp>(op)) {
-    return lowerComposite(composite);
+    lowerComposite(composite);
+    return WalkResult::skip();
   }
   if (op->getNumResults() == 1) {
     if (Value result =
             lowerWide(op, op->getResult(0).getType(), /*isSigned=*/false)) {
       op->getResult(0).replaceAllUsesWith(result);
       op->erase();
-      return;
+      return WalkResult::skip();
     }
   }
   if (!isa<shlo::ConstantOp>(op)) {
     lowerLowWord(op);
   }
+  return WalkResult::skip();
 }
 
 // A wide_int reader already understands strided inputs. Fold single-use
@@ -1123,7 +1128,7 @@ public:
       if (wideSigned) {
         WideIntegers(func).run();
       }
-      walkInScope(func, lowerUnsigned);
+      func.walk<WalkOrder::PreOrder>(lowerUnsigned);
       foldViews(func);
     }
     // LIBTT_WIDE_INTEGERS_REPORT=1 prints, per function, the ops that run on
