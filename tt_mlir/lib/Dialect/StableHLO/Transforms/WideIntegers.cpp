@@ -26,8 +26,9 @@
 // Ops that produce such values, or consume them, run as ttir.wide_int when
 // wide_int implements them (element-wise arithmetic, bitwise ops, shifts,
 // compares, select, converts, reshape, broadcast_in_dim, transpose, slice);
-// narrow consumers get the low 32 bits through a ttir.wide_int copy. Entry
-// function arguments and results that need 64 bits become si64.
+// narrow consumers get the low 32 bits through a ttir.wide_int copy. Min/max
+// scatters of such values run natively on uint64. Entry function arguments and
+// results that need 64 bits become si64.
 
 #include <algorithm>
 #include <cstdint>
@@ -375,6 +376,19 @@ bool movesData(Operation *op) {
               op));
 }
 
+// A 64-bit scatter that keeps the smaller or the larger integer. It compares
+// whole values, so it can't move their words separately.
+bool isMinMaxScatter(Operation *op) {
+  if (!isa<shlo::ScatterOp>(op) || op->getNumResults() != 1 ||
+      !llvm::all_of(op->getOperandTypes(), kernelType)) {
+    return false;
+  }
+  Type type = op->getResult(0).getType();
+  Block &body = op->getRegion(0).front();
+  return (isNarrowI64(type) || isU64(type)) && llvm::hasNItems(body, 2) &&
+         isa<shlo::MinOp, shlo::MaxOp>(body.front());
+}
+
 bool isIndexOperand(Operation *op, unsigned i) {
   if (isa<shlo::GatherOp, shlo::ScatterOp>(op)) {
     return i == 1;
@@ -385,6 +399,9 @@ bool isIndexOperand(Operation *op, unsigned i) {
 
 // What the op needs of operand `index`'s bits, given what its results need.
 Demand operandDemand(Operation *op, unsigned index, Demand resultDemand) {
+  if (isIndexOperand(op, index)) {
+    return kSaturate;
+  }
   if (isa<shlo::AddOp, shlo::SubtractOp, shlo::MulOp, shlo::AndOp, shlo::OrOp,
           shlo::XorOp, shlo::NotOp, shlo::NegOp, shlo::ShiftLeftOp>(op)) {
     if (isa<shlo::ShiftLeftOp>(op) && index == 1) {
@@ -393,7 +410,7 @@ Demand operandDemand(Operation *op, unsigned index, Demand resultDemand) {
     return resultDemand == kSaturate ? kWrap : resultDemand;
   }
   if (isView(op) || isa<shlo::SelectOp>(op) || movesData(op)) {
-    return isIndexOperand(op, index) ? kSaturate : resultDemand;
+    return resultDemand;
   }
   if (auto convert = dyn_cast<shlo::ConvertOp>(op)) {
     auto resultType = cast<RankedTensorType>(convert.getType());
@@ -464,6 +481,38 @@ SmallVector<Value> moveHalves(Operation *op, TypeRange resultTypes,
   return results;
 }
 
+// rows_scatter compares unsigned 64-bit integers. Flipping the sign bit maps
+// the signed order to the unsigned one, and back.
+Value lowerSignedMinMaxScatter(Operation *op, Type type) {
+  OpBuilder builder(op);
+  Location loc = op->getLoc();
+  Type u64 = IntegerType::get(op->getContext(), 64, IntegerType::Unsigned);
+  auto scalar = RankedTensorType::get({}, builder.getI64Type());
+  auto minimum = builder.create<shlo::ConstantOp>(
+      loc, DenseElementsAttr::get(scalar, std::numeric_limits<int64_t>::min()));
+  Value signBit = lowerConstant(minimum, toWide(scalar), /*isSigned=*/true);
+  minimum.erase();
+  auto flip = [&](Value v, Type resultType) {
+    return elementwise(builder, loc, resultType, {v, signBit},
+                       Opcode::BitwiseXor, /*isSigned=*/true);
+  };
+  auto flipOperand = [&](unsigned i) {
+    Value v = op->getOperand(i);
+    return flip(v, withElement(v.getType(), u64));
+  };
+  Value table = flipOperand(0);
+  Value updates = flipOperand(2);
+  Operation *scatter = builder.clone(*op);
+  scatter->setOperand(0, table);
+  scatter->setOperand(2, updates);
+  auto retype = [&](Value v) { v.setType(withElement(v.getType(), u64)); };
+  Block &body = scatter->getRegion(0).front();
+  llvm::for_each(body.getArguments(), retype);
+  retype(body.front().getResult(0));
+  retype(scatter->getResult(0));
+  return flip(scatter->getResult(0), type);
+}
+
 // uint64 <-> two 32-bit words, low word first.
 Value lowerBitcast(shlo::BitcastConvertOp op) {
   auto in = cast<RankedTensorType>(op.getOperand().getType());
@@ -506,6 +555,8 @@ Value lowerWide(Operation *op, Type type, bool isSigned) {
     if (isa<DenseIntElementsAttr>(constant.getValue())) {
       return lowerConstant(constant, type, isSigned);
     }
+  } else if (isSigned && isMinMaxScatter(op)) {
+    return lowerSignedMinMaxScatter(op, type);
   } else if (movesData(op) && is64BitInteger(type)) {
     return moveHalves(op, TypeRange{type}, isSigned).front();
   } else if (auto opcode = elementwiseOpcode(op)) {
@@ -676,7 +727,7 @@ private:
     if (isView(op) || isa<shlo::ShiftRightArithmeticOp>(op)) {
       return fits32(op->getOperand(0));
     }
-    if (movesData(op) ||
+    if (movesData(op) || isMinMaxScatter(op) ||
         isa<shlo::AndOp, shlo::OrOp, shlo::XorOp, shlo::NotOp, shlo::MinOp,
             shlo::MaxOp, shlo::ClampOp, shlo::SelectOp>(op)) {
       return llvm::all_of(op->getOpOperands(), [&](OpOperand &operand) {
@@ -690,9 +741,10 @@ private:
     return isa<shlo::SignOp>(op);
   }
 
-  // Whether wide_int computes `op` (its operand and result types allowing).
+  // Whether `op` can run on 64-bit values (its operand and result types
+  // allowing).
   bool capable(Operation *op) const {
-    return elementwiseOpcode(op) ||
+    return elementwiseOpcode(op) || isMinMaxScatter(op) ||
            (movesData(op) && kernelType(op->getResult(0).getType()) &&
             llvm::all_of(op->getOperandTypes(), kernelType));
   }
@@ -750,13 +802,14 @@ private:
     }
   }
 
-  // Comparisons and remainders can read wide inputs but return narrow results.
+  // Comparisons, remainders and min/max scatters can read wide inputs but
+  // return narrow results.
   bool needsWideOp(Operation *op) const {
     if (!op || op->getNumResults() != 1 || isManualComputation(op)) {
       return false;
     }
     return wideValues.contains(op->getResult(0)) ||
-           (elementwiseOpcode(op) &&
+           ((elementwiseOpcode(op) || isMinMaxScatter(op)) &&
             llvm::any_of(op->getOperands(),
                          [&](Value v) { return wideValues.contains(v); }));
   }
@@ -1013,6 +1066,19 @@ WalkResult lowerUnsigned(Operation *op) {
   }
   if (auto composite = dyn_cast<shlo::CompositeOp>(op)) {
     lowerComposite(composite);
+    return WalkResult::skip();
+  }
+  if (isMinMaxScatter(op)) {
+    // Runs natively, with 32-bit indices.
+    Value indices = op->getOperand(1);
+    if (isU64(indices.getType())) {
+      OpBuilder builder(op);
+      op->setOperand(1, elementwise(builder, op->getLoc(),
+                                    withElement(indices.getType(),
+                                                u32Type(op->getContext())),
+                                    {indices}, Opcode::Copy,
+                                    /*isSigned=*/false));
+    }
     return WalkResult::skip();
   }
   if (op->getNumResults() == 1) {
