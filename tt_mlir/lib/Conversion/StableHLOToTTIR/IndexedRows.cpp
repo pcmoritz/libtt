@@ -100,39 +100,30 @@ struct Canonical {
   SmallVector<OperandDim> dims;
   int64_t B = 1, N = 1, W = 1; // W: over the row components
   int64_t columnWindow = 1;
+  bool unbatched = false;
 
-  // The table's shape: [B, N, row dims...], or [B, N, R] with a column
-  // component (R the last dimension's extent).
-  SmallVector<int64_t> tableShape() const {
-    SmallVector<int64_t> shape{B, N};
-    if (column) {
-      shape.push_back(sizes.back());
-    } else {
-      for (int64_t d : rowDims) {
-        shape.push_back(dims[d].size);
-      }
-      if (rowDims.empty()) {
-        shape.push_back(1);
-      }
+  // Table and updates share all dimensions except the number of rows.
+  SmallVector<int64_t> rowsShape(int64_t rows) const {
+    if (unbatched) {
+      return {rows, dims.back().size};
+    }
+    SmallVector<int64_t> shape{B, rows};
+    for (int64_t d : rowDims) {
+      shape.push_back(dims[d].size);
+    }
+    if (rowDims.empty()) {
+      shape.push_back(1);
     }
     return shape;
   }
 
-  // The shape of `positions` gathered rows: [B, positions * W, row dims...],
-  // or [B, positions * W * columnWindow] with a column component.
+  SmallVector<int64_t> tableShape() const {
+    return column ? SmallVector<int64_t>{B, N, sizes.back()} : rowsShape(N);
+  }
+
   SmallVector<int64_t> gatheredShape(int64_t positions) const {
-    SmallVector<int64_t> shape{B, positions * W};
-    if (column) {
-      shape.back() *= columnWindow;
-    } else {
-      for (int64_t d : rowDims) {
-        shape.push_back(dims[d].size);
-      }
-      if (rowDims.empty()) {
-        shape.push_back(1);
-      }
-    }
-    return shape;
+    return column ? SmallVector<int64_t>{B, positions * W * columnWindow}
+                  : rowsShape(positions * W);
   }
 };
 
@@ -686,31 +677,14 @@ struct UpdateComputation {
   UnaryApply unary = UnaryApply::None;
 };
 
-template <typename BinaryOp>
-bool matchesBinary(Block &block) {
-  if (block.getNumArguments() != 2 || block.getOperations().size() != 2) {
-    return false;
-  }
-  auto binary = mlir::dyn_cast<BinaryOp>(block.front());
-  auto returnOp =
-      mlir::dyn_cast<mlir::stablehlo::ReturnOp>(block.getTerminator());
-  return binary && returnOp && returnOp.getNumOperands() == 1 &&
-         binary.getLhs() == block.getArgument(0) &&
-         binary.getRhs() == block.getArgument(1) &&
-         returnOp.getOperand(0) == binary.getResult();
-}
-
-template <typename UnaryOp>
-bool matchesUnary(Block &block) {
-  if (block.getNumArguments() != 2 || block.getOperations().size() != 2) {
-    return false;
-  }
-  auto unary = mlir::dyn_cast<UnaryOp>(block.front());
-  auto returnOp =
-      mlir::dyn_cast<mlir::stablehlo::ReturnOp>(block.getTerminator());
-  return unary && returnOp && returnOp.getNumOperands() == 1 &&
-         unary.getOperand() == block.getArgument(0) &&
-         returnOp.getOperand(0) == unary.getResult();
+// A simple update returns op(old) or op(old, update).
+template <typename Op>
+bool matchesUpdate(Block &block) {
+  auto op = dyn_cast<Op>(block.front());
+  return op && block.getOperations().size() == 2 &&
+         llvm::equal(op->getOperands(),
+                     block.getArguments().take_front(op->getNumOperands())) &&
+         block.getTerminator()->getOperand(0) == op.getResult();
 }
 
 std::optional<UpdateComputation> classifyUpdateComputation(Region &region) {
@@ -734,28 +708,28 @@ std::optional<UpdateComputation> classifyUpdateComputation(Region &region) {
     }
     return std::nullopt;
   }
-  if (matchesBinary<mlir::stablehlo::AddOp>(block)) {
+  if (matchesUpdate<mlir::stablehlo::AddOp>(block)) {
     computation.reduce = ttcore::ReduceType::Sum;
-  } else if (matchesBinary<mlir::stablehlo::MulOp>(block)) {
+  } else if (matchesUpdate<mlir::stablehlo::MulOp>(block)) {
     computation.reduce = ttcore::ReduceType::Prod;
-  } else if (matchesBinary<mlir::stablehlo::MaxOp>(block)) {
+  } else if (matchesUpdate<mlir::stablehlo::MaxOp>(block)) {
     computation.reduce = ttcore::ReduceType::Max;
-  } else if (matchesBinary<mlir::stablehlo::MinOp>(block)) {
+  } else if (matchesUpdate<mlir::stablehlo::MinOp>(block)) {
     computation.reduce = ttcore::ReduceType::Min;
-  } else if (matchesBinary<mlir::stablehlo::SubtractOp>(block)) {
+  } else if (matchesUpdate<mlir::stablehlo::SubtractOp>(block)) {
     computation.reduce = ttcore::ReduceType::Sum;
     computation.negateUpdates = true;
-  } else if (matchesUnary<mlir::stablehlo::NegOp>(block)) {
+  } else if (matchesUpdate<mlir::stablehlo::NegOp>(block)) {
     computation.unary = UnaryApply::Negate;
-  } else if (matchesUnary<mlir::stablehlo::SineOp>(block)) {
+  } else if (matchesUpdate<mlir::stablehlo::SineOp>(block)) {
     computation.unary = UnaryApply::Sine;
-  } else if (matchesUnary<mlir::stablehlo::CosineOp>(block)) {
+  } else if (matchesUpdate<mlir::stablehlo::CosineOp>(block)) {
     computation.unary = UnaryApply::Cosine;
-  } else if (matchesUnary<mlir::stablehlo::SqrtOp>(block)) {
+  } else if (matchesUpdate<mlir::stablehlo::SqrtOp>(block)) {
     computation.unary = UnaryApply::Sqrt;
-  } else if (matchesUnary<mlir::stablehlo::LogOp>(block)) {
+  } else if (matchesUpdate<mlir::stablehlo::LogOp>(block)) {
     computation.unary = UnaryApply::Log;
-  } else if (matchesUnary<mlir::stablehlo::ExpOp>(block)) {
+  } else if (matchesUpdate<mlir::stablehlo::ExpOp>(block)) {
     computation.unary = UnaryApply::Exp;
   } else {
     Operation *result = returnOp.getOperand(0).getDefiningOp();
@@ -956,6 +930,9 @@ public:
       }
     }
     Canonical c = canonicalize(dims);
+    // Avoid copying whole matrices to add a unit batch in the wide pass.
+    c.unbatched = !getTypeConverter() && originalRank == 2 && !c.column &&
+                  c.componentDims == ArrayRef<int64_t>{0};
     SmallVector<int64_t> indexBatchingDims;
     for (int64_t d = 0; d < originalRank; ++d) {
       if (auto *it = llvm::find(inputBatchingDims, d);
@@ -1327,6 +1304,27 @@ public:
 };
 
 } // namespace
+
+namespace stablehlo {
+
+// Expose integer scatter reductions before the wide integer pass so that
+// their inputs, views and results all participate in its range analysis.
+LogicalResult lowerIntegerScatters(ArrayRef<Operation *> scatters) {
+  MLIRContext *ctx = scatters.front()->getContext();
+  ConversionTarget target(*ctx);
+  using Scatter = mlir::stablehlo::ScatterOp;
+  target.addDynamicallyLegalOp<Scatter>([](Scatter op) {
+    auto update = classifyUpdateComputation(op.getUpdateComputation());
+    return !update || (update->reduce != ttcore::ReduceType::Min &&
+                       update->reduce != ttcore::ReduceType::Max);
+  });
+  target.addLegalDialect<ttir::TTIRDialect>();
+  RewritePatternSet patterns(ctx);
+  patterns.add<ScatterConversionPattern>(ctx);
+  return applyPartialConversion(scatters, target, std::move(patterns));
+}
+
+} // namespace stablehlo
 
 void populateIndexedRowsToTTIRPatterns(MLIRContext *ctx,
                                        RewritePatternSet &patterns,

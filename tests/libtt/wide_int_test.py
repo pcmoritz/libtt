@@ -288,21 +288,22 @@ def test_scatter_set(dtype):
 
 
 @pytest.mark.parametrize("minimum", [True, False])
-def test_scatter_extrema(minimum, tmp_path):
+@pytest.mark.parametrize("start", [0, 1])
+def test_scatter_extrema(minimum, start, tmp_path):
     # Empty bags keep the identity, even when it is also used to mask updates.
     identity = np.iinfo(np.int64).max if minimum else np.iinfo(np.int64).min
     rows = np.array([1, 1, 2], np.int64)
     updates = np.array(
         [[2**32, -1, 2**31 - 1], [1, -(2**32), 2**31], [identity, 2**40, -2**40]], np.int64
-    )
+    )[:, start:]
 
     def f(i, x):
-        dest = jnp.full((3, 3), identity, dtype=jnp.int64).at[i]
+        dest = jnp.full((3, 3), identity, dtype=jnp.int64).at[i, start:]
         values = dest.min(x) if minimum else dest.max(x)
         return values, jnp.where(values == identity, 0, values)
 
     expected = np.full((3, 3), identity, np.int64)
-    (np.minimum if minimum else np.maximum).at(expected, rows, updates)
+    (np.minimum if minimum else np.maximum).at(expected, (rows, slice(start, None)), updates)
     with jax.enable_x64(True):
         compiled = jax.jit(f, compiler_options={"export_path": str(tmp_path)})
         values, masked = compiled(*jax.device_put((rows, updates), jax.devices("tt")[0]))
