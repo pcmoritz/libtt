@@ -321,6 +321,11 @@ def test_scatter_min_max(dtype, minimum, key):
         assert_same(g, w)
 
 
+def test_scatter_min_scalar():
+    x, update = np.array(1 << 40, np.int64), np.array(-(1 << 40), np.int64)
+    assert_same(run(lambda a, u: a.at[()].min(u), x, update), update)
+
+
 @pytest.mark.parametrize("index_dtype", [np.int64, np.uint64])
 def test_scatter_min_permutes(index_dtype):
     # A batch dimension in the middle and leading update windows: both are permuted to whole rows and back.

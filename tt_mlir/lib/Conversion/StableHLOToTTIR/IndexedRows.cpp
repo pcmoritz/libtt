@@ -252,8 +252,10 @@ Value reshape(ConversionPatternRewriter &rewriter, Location loc, Value value,
               ArrayRef<int64_t> shape) {
   auto type = mlir::cast<RankedTensorType>(value.getType());
   if (type.getElementType().isUnsignedInteger(64) && type.getShape() != shape) {
+    // calculateStrides needs at least one dimension, a scalar has none.
     return copyUint64(rewriter, loc, value, shape,
-                      ttmlir::utils::calculateStrides(shape));
+                      shape.empty() ? SmallVector<int64_t>{}
+                                    : ttmlir::utils::calculateStrides(shape));
   }
   return ttir::utils::createReshapeOp(rewriter, loc, value, shape);
 }
