@@ -35,9 +35,9 @@ def weight(w):
     )
 
 
-def problem(rng, tokens, experts, padding):
-    w1, w3 = ((rng.standard_normal((experts, HIDDEN, INTERMEDIATE)) * HIDDEN**-0.5) for _ in range(2))
-    w2 = rng.standard_normal((experts, INTERMEDIATE, HIDDEN)) * INTERMEDIATE**-0.5
+def problem(rng, tokens, experts, padding, intermediate=INTERMEDIATE):
+    w1, w3 = ((rng.standard_normal((experts, HIDDEN, intermediate)) * HIDDEN**-0.5) for _ in range(2))
+    w2 = rng.standard_normal((experts, intermediate, HIDDEN)) * intermediate**-0.5
     x = rng.standard_normal((tokens, HIDDEN))
     ids = np.stack([rng.choice(experts, K, replace=False) for _ in range(tokens)]).astype(np.int32)
     # Any negative id is padding, also one whose low 16 bits are an expert's.
@@ -111,6 +111,51 @@ def test_mesh(tokens, padding, weight_dtype):
         # BF16 experts as they are: the intermediate activations and the
         # outputs are rounded to BF16.
         check(out, reference(*args, stored=lambda w: np.asarray(w).astype(np.float64)), padding, 0.01)
+
+
+@pytest.mark.parametrize("intermediate", [512, 768])
+def test_decode_routing(intermediate):
+    """Change the busiest device and its expert count between trace replays."""
+    devices = jax.local_devices(backend="tt")
+    if len(devices) not in (2, 4):
+        pytest.skip("Requires two or four local TT devices")
+    mesh = Mesh(np.array(devices).reshape(1, -1), ("data", "tensor"))
+    axes = ("data", "tensor")
+    routes = np.array(
+        [
+            [0, 1, 2, 3, 4, 5, 6, 7],  # All eight on the first device.
+            [24, 25, 26, 27, 10, 11, 12, 13],
+            [7, 0, 9, 11, 17, 19, 25, 29],
+            [16, 17, 18, 19, 20, 21, 22, -1],
+            [30, 30, 30, 28, 7, 2, -65536, -1],  # Repeated slots need multiple copies of the row.
+            [-1] * K,
+        ],
+        dtype=np.int32,
+    )
+    x, weights, _, *experts = problem(np.random.default_rng(42), len(routes), 32, 0, intermediate)
+    want = reference(x, weights, routes, *experts)
+
+    def layer(x, weights, ids, w1, w3, w2):
+        return jax.lax.psum(fused_moe_ep(x, weights, ids, w1, w3, w2), axes)
+
+    split = P(axes, None, None)
+    sharded = jax.shard_map(
+        layer, mesh=mesh, in_specs=(P(),) * 3 + (split,) * 3, out_specs=P(), check_vma=False
+    )
+    run = jax.jit(
+        lambda x, w, i, a, b, c: sharded(x, w, i, weight(a), weight(b), weight(c)),
+        compiler_options={"optimization_level": "O1", "enable_trace": "true"},
+    )
+    placed = [jax.device_put(a, NamedSharding(mesh, split)) for a in experts]
+    replicated = NamedSharding(mesh, P())
+    for i in [*range(len(routes)), 0]:
+        inputs = [jax.device_put(a[i : i + 1], replicated) for a in (x, weights, routes)]
+        out = run(*inputs, *placed)
+        for shard in out.addressable_shards:
+            if np.all(routes[i] < 0):
+                assert not np.asarray(shard.data).any()
+            else:
+                check(shard.data, want[i : i + 1], 0, 0.03)
 
 
 def fp8_channelwise(w):
