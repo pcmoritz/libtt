@@ -623,7 +623,7 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/ker
 new file mode 100644
 --- /dev/null
 +++ ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/kernels/dataflow/dram_reader.cpp
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,58 @@
 +// SPDX-License-Identifier: Apache-2.0
 +#include "ttnn/operations/ccl/shared_with_host/ccl_runtime_args.hpp"
 +#include "api/dataflow/dataflow_api.h"
@@ -644,33 +644,32 @@ new file mode 100644
 +    constexpr uint32_t packed_face_bytes = PACKED_TILE_BYTES / 2;
 +    const uint32_t tile_face_bytes = page / 4;
 +    const uint32_t packed_cb_pages = (total * PACKED_TILE_BYTES + page - 1) / page;
-+    // Start fabric transfers while the last DRAM reads are in flight. On
-+    // Blackhole a 5120-wide decode vector uses five pages per link. Publishing
-+    // three first hides the last two reads behind the initial sends. For
-+    // short reads the extra barrier costs more than the overlap saves.
-+    auto read_pages = [&](uint32_t first, uint32_t count, uint32_t pages) {
-+        cb_reserve_back(cb, pages);
-+        const uint32_t dst = get_write_ptr(cb);
-+        for (uint32_t t = 0; t < count; ++t) {
-+            const uint32_t tile = start + first + t;
-+            noc_async_read(src.get_noc_addr(tile), dst + 2 * t * packed_face_bytes, packed_face_bytes);
++    // One contiguous reservation. Publish a whole-page prefix while
++    // the fabric sender and reader can still run in parallel. Three
++    // of five pages on each link work well for 5120-wide BF16 decode.
++    cb_reserve_back(cb, packed_cb_pages);
++    const uint32_t dst = get_write_ptr(cb);
++    // Split only between whole packed tiles. A short transfer does
++    // not hide the extra read barrier.
++    const uint32_t prefix_pages =
++        page % PACKED_TILE_BYTES == 0 && packed_cb_pages >= 4 ? packed_cb_pages * 3 / 4 : 0;
++    const uint32_t prefix_tiles = prefix_pages * (page / PACKED_TILE_BYTES);
++    if (prefix_pages != 0) {
++        for (uint32_t t = 0; t < prefix_tiles; ++t) {
++            noc_async_read(src.get_noc_addr(start + t), dst + 2 * t * packed_face_bytes, packed_face_bytes);
 +            noc_async_read(
-+                src.get_noc_addr(tile, tile_face_bytes), dst + (2 * t + 1) * packed_face_bytes, packed_face_bytes);
++                src.get_noc_addr(start + t, tile_face_bytes), dst + (2 * t + 1) * packed_face_bytes, packed_face_bytes);
 +        }
 +        noc_async_read_barrier();
-+        cb_push_back(cb, pages);
-+    };
-+    // Split only at a boundary between whole packed tiles and whole CB pages.
-+    if constexpr (page % PACKED_TILE_BYTES == 0) {
-+        if (packed_cb_pages >= 4) {
-+            const uint32_t first_pages = packed_cb_pages * 3 / 4;
-+            const uint32_t first_tiles = first_pages * (page / PACKED_TILE_BYTES);
-+            read_pages(0, first_tiles, first_pages);
-+            read_pages(first_tiles, total - first_tiles, packed_cb_pages - first_pages);
-+            return;
-+        }
++        cb_push_back(cb, prefix_pages);
 +    }
-+    read_pages(0, total, packed_cb_pages);
++    for (uint32_t t = prefix_tiles; t < total; ++t) {
++        noc_async_read(src.get_noc_addr(start + t), dst + 2 * t * packed_face_bytes, packed_face_bytes);
++        noc_async_read(
++            src.get_noc_addr(start + t, tile_face_bytes), dst + (2 * t + 1) * packed_face_bytes, packed_face_bytes);
++    }
++    noc_async_read_barrier();
++    cb_push_back(cb, packed_cb_pages - prefix_pages);
 +    return;
 +#endif
 +    for (uint32_t i = 0; i < total;) {
@@ -792,8 +791,8 @@ diff --git ttnn/cpp/ttnn/operations/experimental/ccl/all_reduce_async/device/ker
          cb0.wait_front(num_tiles_to_read_this_core);
          size_t l1_read_addr = cb0.get_read_ptr();
 +#else
-+        // The reader can publish a prefix. Wait cumulatively through the end
-+        // of this packet, including a partial page. Pop only after all sends.
++        // Wait cumulatively through the end of this packet, including
++        // a partial final page. Pop once, after sending every packet.
 +        const uint32_t end_bytes = (tiles_read + num_tiles_to_read_this_core) * payload_bytes_per_tile;
 +        cb0.wait_front((end_bytes + tensor0_page_size - 1) / tensor0_page_size);
 +        size_t l1_read_addr = cb0.get_read_ptr() + tiles_read * payload_bytes_per_tile;
