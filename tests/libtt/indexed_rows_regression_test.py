@@ -530,6 +530,31 @@ def _compile_ir(tmp_path, fn, *args, trace=False):
     return result, ir.read_text()
 
 
+@pytest.mark.parametrize("tokens,heads", [(1, 6), (1, 1), (32, 12)])
+def test_full_prefix_overwrite_forwards_source(tmp_path, tokens, heads):
+    # The active prefix in Qwen's partial RoPE covers the whole tensor.
+    # A scatter would round-trip the heads through row-major storage.
+    shape = (tokens, heads, 256)
+    x = np.ones(shape, jnp.bfloat16)
+    y = np.random.default_rng(0).normal(size=shape).astype(jnp.bfloat16)
+    result, ir = _compile_ir(tmp_path, lambda a, b: a.at[:tokens].set(b), x, y, trace=True)
+    assert_equal(result, y)
+    assert '"ttnn.rows_scatter"' not in ir
+
+
+def test_prefix_scatter_keeps_padding_and_reductions():
+    x = np.arange(4 * 3 * 32, dtype=np.float32).reshape(4, 3, 32)
+    y = np.full_like(x, -5)
+    assert_equal(run(lambda a, b: a.at[:2].set(b), x, y[:2]), np.concatenate((y[:2], x[2:])))
+    assert_equal(run(lambda a, b: a.at[:].add(b), x, y), x + y)
+
+
+def test_full_size_scatter_drops_out_of_bounds_index():
+    # The source has the table's shape but its single index is not zero.
+    x = np.arange(64, dtype=np.float32).reshape(1, 64)
+    assert_equal(run(lambda a, b: a.at[1].set(b), x, -x[0]), x)
+
+
 @pytest.mark.parametrize(
     "name,fn,args",
     [

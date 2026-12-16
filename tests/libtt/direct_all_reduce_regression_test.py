@@ -44,6 +44,9 @@ def full_mesh():
         (1, 5120, jnp.bfloat16),
         (1, 8224, jnp.bfloat16),
         (2, 5120, jnp.bfloat16),
+        # 132 tiles on two links give 66 tiles per link. Four full packed
+        # pages and two last tiles exercise the wait for a partial final page.
+        (1, 4224, jnp.bfloat16),
         (16, 5120, jnp.bfloat16),
         (17, 5120, jnp.bfloat16),
         (32, 5120, jnp.bfloat16),

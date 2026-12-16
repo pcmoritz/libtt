@@ -333,8 +333,30 @@ Value rewriteReduction(OpBuilder &b, Operation *op) {
               {b.getNamedAttr("dim_arg", i32Array(b, dims))});
 }
 
+// A single zero index overwriting all rows already has the result layout.
+// Forward the source before TTNN would convert both tensors to row major
+// for the scatter and then tile the result again. Doing this after TTIR
+// fusion preserves the rounding of the separate RMSNorm and RoPE kernels.
+Value forwardFullOverwrite(RowsScatterOp op) {
+  Value source = op.getSource();
+  if (op.getColumn() || op.getReduce() != ttcore::ReduceType::Invalid ||
+      source.getType() != op.getResult().getType() ||
+      op.getSizes() != op.getWindows()) {
+    return nullptr;
+  }
+  auto indices = op.getIndices().getDefiningOp<FullOp>();
+  if (!indices || typeOf(op.getIndices()).getDimSize(2) != 1) {
+    return nullptr;
+  }
+  auto fill = mlir::dyn_cast<IntegerAttr>(indices.getFillValue());
+  return fill && fill.getValue().isZero() ? source : Value();
+}
+
 // `op` rebuilt on compact operands, if a rule takes it: its compact result.
 Value rewrite(OpBuilder &b, Operation *op) {
+  if (auto scatter = mlir::dyn_cast<RowsScatterOp>(op)) {
+    return forwardFullOverwrite(scatter);
+  }
   if (mlir::isa<ElementwiseUnary, ElementwiseBinary, ElementwiseTernary>(op)) {
     return rewriteElementwise(b, op);
   }

@@ -1,0 +1,284 @@
+diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_compute_program_factory.cpp ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_compute_program_factory.cpp
+--- ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_compute_program_factory.cpp
++++ ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_compute_program_factory.cpp
+@@ -430,6 +430,11 @@
+     // the final output itself. ComputeOnly builds none and stops at the matmul output.
+     const bool combine_built = args.path == MoEComputePath::FullCcl || args.path == MoEComputePath::SingleDevice;
+     const bool local_output = args.path == MoEComputePath::SingleCluster;
++    // Each selected expert gets the same activation in one-token decode. Keep it in slot R of the
++    // R+1 shared input/output slots. With at most R^2 routes, each of the R rings owns at most R
++    // one-chunk experts (ChunkOwners distributes these round-robin), so its outputs never reach slot R.
++    const bool reuse_input = local_output && tokens == 1 && num_rings >= 3 &&
++                             selected_experts_k <= num_rings * num_rings;
+ 
+     // a2a_cb_pages = IN2_TILES_PER_STEP = moe_ring::a2a_exchange_tiles: the largest per-core gate/up column count
+     // (at least 2) for a compact shape, else the uniform even stride (at least the W2 A2A matmul width).
+@@ -1282,6 +1287,7 @@
+         // drain publishes the packed page before releasing the matmul cores, since dm1 reads it for its output
+         // rows. pairs_capacity_bytes sizes one RISC's pair list (a staging slot on the drain).
+         {"local_output", local_output ? 1u : 0u},
++        {"reuse_input", reuse_input ? 1u : 0u},
+         {"pairs_capacity_bytes", pairs_capacity_bytes}};
+ 
+     std::vector<uint32_t> tilize_compile_time_args = {};
+@@ -1560,7 +1566,9 @@
+         uint32_t core_token_start = i * tokens_per_tilize_core;
+         uint32_t core_token_end = (i == tilize_num_cores - 1) ? tokens : (i + 1) * tokens_per_tilize_core;
+         tilize_runtime_args[core_token_start_idx] = core_token_start;
+-        tilize_runtime_args[core_token_end_idx] = core_token_end;
++        // In decode the drain already holds the sole row of ids. Route it there instead of
++        // copying it to the last core and collecting its pair list and counts back on the drain.
++        tilize_runtime_args[core_token_end_idx] = reuse_input ? static_cast<uint32_t>(i == 0) : core_token_end;
+         tilize_runtime_args[tilize_core_idx] = i;
+ 
+         // Set compute kernel runtime args
+@@ -1745,6 +1753,7 @@
+         // LOCAL_OUTPUT (dm1): write each token row slice straight into the final [k, T, H] output,
+         // page k * total_tokens + t from the expert's packed token-list entries.
+         {"local_output", local_output ? 1u : 0u},
++        {"reuse_input", reuse_input ? 1u : 0u},
+         {"total_tokens", tokens},
+         {"e_t_entry_size", l1_alignment},
+         {"dram_alignment", dram_alignment},
+diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/tilize_reader.cpp ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/tilize_reader.cpp
+--- ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/tilize_reader.cpp
++++ ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/tilize_reader.cpp
+@@ -302,6 +302,7 @@
+     // General info
+     constexpr uint32_t tokens = get_named_compile_time_arg_val("tokens");
+     constexpr uint32_t remote_counts_entry_size = get_named_compile_time_arg_val("remote_counts_entry_size");
++    constexpr bool reuse_input = get_named_compile_time_arg_val("reuse_input") != 0;
+     constexpr uint32_t experts = get_named_compile_time_arg_val("experts");
+     constexpr uint32_t experts_per_device = get_named_compile_time_arg_val("experts_per_device");
+ 
+@@ -479,7 +480,11 @@
+     // This gives us the expert -> device mapping from this device's perspective
+     // Reserve all pages (tokens)
+     cb_mapping_tensor.reserve_back(mapping_pages);
++    // Single-cluster decode consults only the local mapping row, on the drain.
+     for (uint32_t i = 0; i < mapping_pages; i++) {
++        if (reuse_input && (!is_drain_tilize_core || i != linearized_mesh_coord)) {
++            continue;
++        }
+         noc_obj.async_read(
+             mapping_tensor_addr_gen,
+             cb_mapping_tensor,
+@@ -552,7 +557,8 @@
+         cb_mapping_tensor.get_read_ptr() + linearized_mesh_coord * aligned_mapping_page_size);
+     uint16_t local_expert_ids[experts_per_device];
+     uint32_t local_expert_count = 0;
+-    for (uint32_t i = 0; i < experts; i++) {
++    // With one token the BRISC processes the entire row.
++    for (uint32_t i = 0; !reuse_input && i < experts; i++) {
+         uint16_t expert_mesh_coord = expert_to_device_map[i];
+         if (expert_mesh_coord == linearized_mesh_coord) {
+             if (local_expert_count >= experts_per_device) {
+@@ -788,7 +794,7 @@
+             // Indexed by tilize core (entry 0, this core, unused).
+             uint32_t remote_ncrisc_pairs[num_tilize_cores];
+             uint32_t remote_brisc_pairs[num_tilize_cores];
+-            if (num_tilize_cores > 1) {
++            if (num_tilize_cores > 1 && !reuse_input) {
+                 partial_metadata_ready_sem.wait(num_tilize_cores - 1);
+                 const uint32_t remote_counts_base = cb_remote_counts.get_read_ptr();
+                 for (uint32_t core_idx = 1; core_idx < num_tilize_cores; core_idx++) {
+@@ -823,7 +829,7 @@
+             // non-drain core's two halves in core order. Each list is in ascending token order, so every segment is.
+             scatter_pairs(ncrisc_pairs_base, ncrisc_num_pairs);
+             scatter_pairs(brisc_e_t_buffer_base, brisc_num_pairs);
+-            if (num_tilize_cores > 1) {
++            if (num_tilize_cores > 1 && !reuse_input) {
+                 // the staging CB exists only with non-drain cores
+                 const uint32_t staging_base = cb_brisc_expert_activation.get_write_ptr();
+                 for (uint32_t core_idx = 1; core_idx < num_tilize_cores; core_idx++) {
+@@ -935,7 +941,7 @@
+         for (uint32_t e = 0; e < experts_per_device; e++) {
+             total_chunks += (num_activated_tokens_per_expert[e] + tokens_per_chunk - 1) / tokens_per_chunk;
+         }
+-        *reinterpret_cast<uint32_t*>(cb_total_chunks.get_write_ptr()) = total_chunks;
++        *reinterpret_cast<uint32_t*>(cb_total_chunks.get_write_ptr()) = reuse_input ? (total_chunks != 0) : total_chunks;
+         cb_total_chunks.push_back(one_page);
+ 
+         if constexpr (!local_output) {
+@@ -1105,20 +1111,20 @@
+         }
+ 
+         // Write counts to drain core's remote_counts_cb
+-        noc_obj.async_write(
+-            CoreLocalMem<uint32_t>(local_counts_addr),
+-            UnicastEndpoint{},
+-            remote_counts_entry_size,
+-            {},
+-            {.noc_x = drain_core_noc_x, .noc_y = drain_core_noc_y, .addr = local_counts_addr + remote_counts_offset});
+-        noc_obj.async_write_barrier();
++        if constexpr (!reuse_input) {
++            noc_obj.async_write(
++                CoreLocalMem<uint32_t>(local_counts_addr),
++                UnicastEndpoint{},
++                remote_counts_entry_size,
++                {},
++                {.noc_x = drain_core_noc_x, .noc_y = drain_core_noc_y, .addr = local_counts_addr + remote_counts_offset});
++            noc_obj.async_write_barrier();
++            partial_metadata_ready_sem.up(noc_obj, drain_core_noc_x, drain_core_noc_y, 1);
++        }
+         if constexpr (local_output) {
+             cb_brisc_expert_counts.pop_front(one_page);
+             cb_brisc_e_t.pop_front(one_page);
+         }
+-
+-        // Signal drain core via semaphore increment
+-        partial_metadata_ready_sem.up(noc_obj, drain_core_noc_x, drain_core_noc_y, 1);
+ 
+         // ========== NON-DRAIN tilize CORE: Wait for drain core to multicast data ==========
+         // Wait for the semaphore signal from drain core
+@@ -1170,6 +1176,25 @@
+     // ========== ALL CORES: Read activated tokens from sparse buffer and pack into tilize input CB ==========
+     // The e_t buffer contains sparse token IDs for each expert, with 16B aligned entries; under local_output it is
+     // the packed page (segment starts, then 4-B entries whose low bits are the token id).
++    if constexpr (reuse_input) {
++        // Every entry names token zero. Repeat it only if the same expert occurs in multiple slots.
++        uint32_t rows = 0;
++        for (uint32_t e = 0; e < experts_per_device; ++e) {
++            rows = std::max(rows, num_activated_tokens_per_expert[e]);
++        }
++        if (rows != 0) {
++            cb_tilize_input.reserve_back(tokens_per_chunk);
++            for (uint32_t i = 0; i < rows; ++i) {
++                noc_rows_obj.async_read(
++                    input_tensor_addr_gen, cb_tilize_input, subtoken_size,
++                    {.page_id = 0, .offset_bytes = global_subtoken_offset},
++                    {.offset_bytes = i * subtoken_size});
++            }
++            noc_rows_obj.async_read_barrier();
++            cb_tilize_input.push_back(tokens_per_chunk);
++        }
++        return;
++    }
+     const uint32_t* packed_segment_start = reinterpret_cast<const uint32_t*>(e_t_buffer_base);
+     const uint32_t* packed_entries = packed_segment_start + token_list_header_words;
+     uint32_t num_chunks_sent = 0;
+diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/tilize_writer.cpp ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/tilize_writer.cpp
+--- ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/tilize_writer.cpp
++++ ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/tilize_writer.cpp
+@@ -132,6 +132,7 @@
+     constexpr uint32_t aligned_scores_page_size = get_named_compile_time_arg_val("aligned_scores_page_size");
+ 
+     // General info
++    constexpr bool reuse_input = get_named_compile_time_arg_val("reuse_input") != 0;
+     constexpr uint32_t tokens = get_named_compile_time_arg_val("tokens");
+     constexpr uint32_t hidden_size = get_named_compile_time_arg_val("hidden_size");
+     constexpr uint32_t experts = get_named_compile_time_arg_val("experts");
+@@ -315,7 +316,7 @@
+         reinterpret_cast<uint16_t*>(mapping_base + linearized_mesh_coord * aligned_mapping_page_size);
+     uint16_t local_expert_ids[experts_per_device];
+     uint32_t local_expert_count = 0;
+-    for (uint32_t i = 0; i < experts; i++) {
++    for (uint32_t i = 0; tokens_this_core != 0 && i < experts; i++) {
+         uint16_t expert_mesh_coord = expert_to_device_map[i];
+         if (expert_mesh_coord == linearized_mesh_coord) {
+             if (local_expert_count < experts_per_device) {
+@@ -551,6 +552,11 @@
+     // Process each expert's chunks
+     // Order matches reader: all chunks for expert 0, then expert 1, etc.
+     for (uint32_t e = 0; e < experts_per_device; e++) {
++        if constexpr (reuse_input) {
++            if (num_chunks_sent != 0) {
++                break;
++            }
++        }
+         uint32_t num_expert_tokens = num_tokens_per_expert[e];
+         uint32_t num_expert_chunks = (num_expert_tokens + tokens_per_chunk - 1) / tokens_per_chunk;
+ 
+@@ -628,7 +634,7 @@
+                     noc_async_write_linked_multicast(
+                         mcast_noc_obj,
+                         l1_read_addr,
+-                        mcast_dest_addr[chunk_half],
++                        mcast_dest_addr[reuse_input ? chunk_halves - 1 : chunk_half],
+                         bytes_to_mcast,
+                         matmul_bounding_box_num_cores);
+                 }
+@@ -736,7 +742,7 @@
+         }
+     }
+ 
+-    if (is_drain_tilize_core) {
++    if (is_drain_tilize_core && !reuse_input) {
+         // Trailing waits: every ring core's credit has landed before this kernel exits, so no increment of this
+         // launch can reach the semaphores of the next one.
+         for (uint32_t h = 0; h < chunk_halves; ++h) {
+diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/compute.cpp ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/compute.cpp
+--- ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/compute.cpp
++++ ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/compute.cpp
+@@ -182,6 +182,7 @@
+     // For synchronization with tilize cores
+     constexpr uint32_t tokens_per_chunk = get_named_compile_time_arg_val("tokens_per_chunk");
+     // Chunk g arrives in half g % chunk_halves of cb_s2c_in (2 halves today, R + 1 with R prefill rings)
++    constexpr bool reuse_input = get_named_compile_time_arg_val("reuse_input") != 0;
+     constexpr uint32_t chunk_halves = get_named_compile_time_arg_val("chunk_halves");
+     // Chunk ownership over the prefill rings: every role derives the same table from the per-expert counts
+     // (moe_ring::rings::ChunkOwners); one ring today, so every chunk is this core's.
+@@ -495,6 +496,10 @@
+         for (uint32_t chunk = 0; chunk < num_expert_chunks; ++chunk) {
+             const uint32_t chunk_g = chunk_index++;
+             if (owners.owner(chunk) != ring_index) {
++                if constexpr (reuse_input) {
++                    // Advance the aliased output CB only for owned chunks, keeping the last slot intact.
++                    continue;
++                }
+                 // Another ring's chunk: it lands in this core's buffer too, but nothing here reads it. The W2 output
+                 // staging (cb_c2s_out) is the same L1 as the input halves, so its pointer must stay in step with the
+                 // input half g % chunk_halves: an empty push here, matched by dm1's empty pop, keeps every chunk's
+@@ -503,7 +508,7 @@
+                 cb_c2s_out.push_back(num_w0_w1_tiles_h);
+                 continue;
+             }
+-            const uint32_t chunk_half = chunk_g % chunk_halves;
++            const uint32_t chunk_half = reuse_input ? chunk_halves - 1 : chunk_g % chunk_halves;
+             // GELU re-inits its SFPU LUT inside PackActivation on every iteration (the
+             // trailing MUL there clobbers it), so it's its own initializer — skip the per-chunk
+             // init for GELU to avoid a redundant gelu_init. SILU/SWIGLU init once here.
+@@ -522,7 +527,7 @@
+             {
+                 MOE_ZONE_IF(zone_on, "mz_m_wait_chunk");
+                 ::detail::noc_semaphore_wait_min(
+-                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(matmul_chunk_ready_semaphore_addr), chunk_g + 1);
++                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(matmul_chunk_ready_semaphore_addr), reuse_input ? 1 : chunk_g + 1);
+             }
+             const uint32_t in2_base = (owned_ordinal++ & 1u) * in2_parity_tiles;
+             MOE_ZONE_IF(zone_on, "mz_m_body");
+diff --git ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/dm1.cpp ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/dm1.cpp
+--- ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/dm1.cpp
++++ ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/dm1.cpp
+@@ -45,6 +45,7 @@
+     constexpr uint32_t a2a_free_semaphore_id = get_named_compile_time_arg_val("a2a_free_semaphore_id");
+     // The chunk halves of the input buffer (2 today, R + 1 with R prefill rings) and the drain's credit semaphore per
+     // half: chunk g sits in half g % chunk_halves and frees it once consumed.
++    constexpr bool reuse_input = get_named_compile_time_arg_val("reuse_input") != 0;
+     constexpr uint32_t chunk_halves = get_named_compile_time_arg_val("chunk_halves");
+     static_assert(chunk_halves >= 2 && chunk_halves <= moe_ring::rings::MAX_CHUNK_HALVES, "chunk_halves out of range");
+     constexpr uint32_t half_free_semaphore_ids[moe_ring::rings::MAX_CHUNK_HALVES] = {
+@@ -547,8 +548,10 @@
+         // Device 2.0 migration: legacy primitive retained: a precomposed uint64_t NoC address cannot be wrapped by
+         // Semaphore<>::inc
+         MOE_STUDY_DELAY(O_BEFORE_CREDIT);
+-        noc_semaphore_inc</*posted=*/true>(
+-            half_free_semaphore_noc_addr[chunk_g % chunk_halves], /*incr=*/1, /*noc_id=*/1, /*vc=*/vchannel);
++        if constexpr (!reuse_input) {
++            noc_semaphore_inc</*posted=*/true>(
++                half_free_semaphore_noc_addr[chunk_g % chunk_halves], /*incr=*/1, /*noc_id=*/1, /*vc=*/vchannel);
++        }
+         for (uint32_t k = 0; k < p.epilogues; ++k) {
+             if constexpr (has_combine) {
+                 combine_semaphore_inc();
+@@ -580,6 +583,10 @@
+         for (uint32_t chunk = 0; chunk < num_expert_chunks; ++chunk) {
+             const uint32_t chunk_g = chunk_index++;
+             if (owners.owner(chunk) != ring_index) {
++                if constexpr (reuse_input) {
++                    // No empty push by compute when only the owned chunks advance the output CB.
++                    continue;
++                }
+                 // Another ring's chunk: no a2a pass, no output rows, no credit from this core; the empty pop matches
+                 // compute's empty push so the output staging stays in step with the input halves (see compute.cpp).
+                 // (The combine and compute_only output walks below track rows per chunk; they are single-ring paths.)
