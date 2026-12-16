@@ -53,14 +53,25 @@ def reference(query, k_cache, v_cache, page_table, positions, window=None, sinks
     ids=lambda p: "-".join(map(str, p)),
 )
 def test_paged_decode_attention(positions, trace, kv_rows):
+    _check_decode(positions, trace, kv_rows, q_heads=8, kv_heads=2, block=BLOCK)
+
+
+def test_full_tile_decode_precision():
+    # Qwen3-8B fills a 32-row tile. Approximate exp doubles the relative
+    # error while still passing the per-element tolerance below.
+    out, expected = _check_decode([63], trace=True, kv_rows=True, q_heads=32, kv_heads=8, block=64)
+    relative_error = np.linalg.norm(out - expected) / np.linalg.norm(expected)
+    assert relative_error < 0.018, relative_error
+
+
+def _check_decode(positions, trace, kv_rows, q_heads, kv_heads, block):
     device = jax.devices("tt")[0]
     rng = np.random.default_rng(0)
     users = len(positions)
-    q_heads, kv_heads = 8, 2
     blocks = users * PAGES_PER_USER + 3
     query = rng.normal(size=(1, users, q_heads, HEAD_DIM)).astype(jnp.bfloat16)
-    k_cache = rng.normal(size=(blocks, kv_heads, BLOCK, HEAD_DIM)).astype(jnp.bfloat16)
-    v_cache = rng.normal(size=(blocks, kv_heads, BLOCK, HEAD_DIM)).astype(jnp.bfloat16)
+    k_cache = rng.normal(size=(blocks, kv_heads, block, HEAD_DIM)).astype(jnp.bfloat16)
+    v_cache = rng.normal(size=(blocks, kv_heads, block, HEAD_DIM)).astype(jnp.bfloat16)
     # Scatter each user's pages over the cache.
     page_table = rng.permutation(blocks)[: users * PAGES_PER_USER].reshape(users, -1).astype(np.int32)
     positions = np.asarray(positions, np.int32)
@@ -102,6 +113,7 @@ def test_paged_decode_attention(positions, trace, kv_rows):
         # The kernel computes softmax and accumulates in BF16; with one core
         # per head and 32-token chunks it deviates by up to 0.075 here too.
         np.testing.assert_allclose(out, expected, rtol=0, atol=0.1)
+    return out, expected
 
 
 @pytest.mark.parametrize("sinks", [False, True], ids=["no_sinks", "sinks"])

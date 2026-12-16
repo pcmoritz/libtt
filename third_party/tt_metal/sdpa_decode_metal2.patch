@@ -1,0 +1,232 @@
+diff --git ttnn/cpp/ttnn/operations/experimental/quasar/transformer/sdpa_decode/device/kernels/compute/compute_common.hpp ttnn/cpp/ttnn/operations/experimental/quasar/transformer/sdpa_decode/device/kernels/compute/compute_common.hpp
+--- ttnn/cpp/ttnn/operations/experimental/quasar/transformer/sdpa_decode/device/kernels/compute/compute_common.hpp
++++ ttnn/cpp/ttnn/operations/experimental/quasar/transformer/sdpa_decode/device/kernels/compute/compute_common.hpp
+@@ -414,3 +414,5 @@
+     // Enable packer ReLU to zero any negative values produced by the exponential approximation.
+-    exp_tile_init<true /* approx */, scale_fp32, InputClamping::None>();
++    if constexpr (EXP_APPROX_MODE || vector_mode != VectorMode::RC) {
++        exp_tile_init<true /* approx */, scale_fp32, InputClamping::None>();
++    }
+ #endif
+@@ -461,3 +463,10 @@
+                 constexpr VectorMode vector_mode_exp = (vector_mode == VectorMode::RC) ? VectorMode::None : vector_mode;
+-                exp_tile<true /* approx */, false /* scale_en */, InputClamping::None, iterations>(j, vector_mode_exp);
++                if constexpr (EXP_APPROX_MODE || vector_mode != VectorMode::RC) {
++                    exp_tile<true /* approx */, false /* scale_en */, InputClamping::None, iterations>(j, vector_mode_exp);
++                } else {
++                    binop_with_scalar_tile_init();
++                    mul_unary_tile(j, scale_fp32);
++                    exp_tile_init<false, 0x3F800000, InputClamping::ClampToNegative>();
++                    exp_tile<false, false, InputClamping::ClampToNegative, iterations>(j, vector_mode_exp);
++                }
+             }
+diff --git ttnn/cpp/ttnn/operations/experimental/quasar/transformer/sdpa_decode/device/kernels/compute/sdpa_flash_decode.cpp ttnn/cpp/ttnn/operations/experimental/quasar/transformer/sdpa_decode/device/kernels/compute/sdpa_flash_decode.cpp
+--- ttnn/cpp/ttnn/operations/experimental/quasar/transformer/sdpa_decode/device/kernels/compute/sdpa_flash_decode.cpp
++++ ttnn/cpp/ttnn/operations/experimental/quasar/transformer/sdpa_decode/device/kernels/compute/sdpa_flash_decode.cpp
+@@ -465,3 +465,4 @@
+             bool add_sliding_window_mask_fusion = k_chunk == window_start_chunk && window_start_unaligned > 0;
+-            bool add_mask_fusion = add_causal_mask_fusion || use_attention_mask || add_sliding_window_mask_fusion;
++            // The matmul can fuse only one mask. Apply both below if both boundaries fall in this chunk.
++            bool add_mask_fusion = use_attention_mask || (add_causal_mask_fusion != add_sliding_window_mask_fusion);
+ #else
+diff --git ttnn/cpp/ttnn/operations/experimental/quasar/transformer/sdpa_decode/device/kernels/dataflow/dataflow_common.hpp ttnn/cpp/ttnn/operations/experimental/quasar/transformer/sdpa_decode/device/kernels/dataflow/dataflow_common.hpp
+--- ttnn/cpp/ttnn/operations/experimental/quasar/transformer/sdpa_decode/device/kernels/dataflow/dataflow_common.hpp
++++ ttnn/cpp/ttnn/operations/experimental/quasar/transformer/sdpa_decode/device/kernels/dataflow/dataflow_common.hpp
+@@ -638,2 +638,5 @@
+                                                   capacity_t>(virtual_k_tile_row_num, cur_head, page_table_ptr_u32);
++#ifdef PACKED_KV
++                physical_k_tile_id *= 2;
++#endif
+                 for (uint32_t col = 0; col < DHt; ++col) {
+@@ -700,2 +703,5 @@
+                           virtual_k_tile_row_num, cur_head, page_table_ptr_u32);
++#ifdef PACKED_KV
++            physical_k_tile_id *= 2;
++#endif
+             for (uint32_t col = 0; col < DHt; ++col) {
+@@ -782,2 +788,5 @@
+                           virtual_v_tile_row_num, cur_head, page_table_ptr_u32);
++#ifdef PACKED_KV
++            physical_v_tile_id = 2 * physical_v_tile_id + vDHt;  // Skip K in this [K | V] row.
++#endif
+             for (uint32_t col = 0; col < vDHt; ++col) {
+diff --git ttnn/cpp/ttnn/operations/experimental/quasar/transformer/sdpa_decode/device/sdpa_decode_device_operation.hpp ttnn/cpp/ttnn/operations/experimental/quasar/transformer/sdpa_decode/device/sdpa_decode_device_operation.hpp
+--- ttnn/cpp/ttnn/operations/experimental/quasar/transformer/sdpa_decode/device/sdpa_decode_device_operation.hpp
++++ ttnn/cpp/ttnn/operations/experimental/quasar/transformer/sdpa_decode/device/sdpa_decode_device_operation.hpp
+@@ -14,2 +14,3 @@
+
++#include "ttnn/command_list_params.hpp"
+ #include "ttnn/device_operation.hpp"
+@@ -18,3 +19,4 @@
+
+-#include "sdpa_decode_device_operation_types.hpp"
++// Share validation, output specs and program-cache keys with standard decode.
++#include "ttnn/operations/transformer/sdpa_decode/device/sdpa_decode_device_operation_types.hpp"
+
+@@ -103,2 +105,17 @@
+             tensor_return_value_t& tensor_return_value);
++
++        static ttnn::command_list::CmdListBindings map_cmd_list_parameters(
++            const operation_attributes_t&, const tensor_args_t& inputs,
++            const tt::tt_metal::ProgramSpec& spec, const tt::tt_metal::ProgramRunArgs& args) {
++            using tt::tt_metal::TensorParamName;
++            ttnn::command_list::CmdListBinder binder{spec, args};
++            binder.tensor("input_tensor_q", TensorParamName{"q"});
++            binder.tensor("input_tensor_k", TensorParamName{"k"});
++            if (inputs.v) binder.tensor("input_tensor_v", TensorParamName{"v"});
++            if (inputs.cur_pos_tensor) binder.tensor("cur_pos_tensor", TensorParamName{"cur_pos"});
++            if (inputs.page_table_tensor) binder.tensor("page_table_tensor", TensorParamName{"page_table"});
++            if (inputs.attn_mask) binder.tensor("attn_mask", TensorParamName{"attn_mask"});
++            if (inputs.attention_sink) binder.tensor("attention_sink", TensorParamName{"attn_sink"});
++            return binder.finish();
++        }
+     };
+diff --git ttnn/cpp/ttnn/operations/experimental/quasar/transformer/sdpa_decode/device/sdpa_decode_program_factory.cpp ttnn/cpp/ttnn/operations/experimental/quasar/transformer/sdpa_decode/device/sdpa_decode_program_factory.cpp
+--- ttnn/cpp/ttnn/operations/experimental/quasar/transformer/sdpa_decode/device/sdpa_decode_program_factory.cpp
++++ ttnn/cpp/ttnn/operations/experimental/quasar/transformer/sdpa_decode/device/sdpa_decode_program_factory.cpp
+@@ -90,12 +90,3 @@
+     const auto& k_shape = input_tensor_k.padded_shape();
+-    const auto& v_shape = input_tensor_v.padded_shape();
+-
+-    // ========== Core Dimensions ==========
+-    // B = batch size, PNH = padded num Q heads, S = sequence length, DH = head dim
+-    //
+-    // With an active PagedCacheGeometryOverride, this call reads a K/V cache allocated
+-    // for a different layer's shape; Q's last dim drives DH. Without it, k_shape[3] is used
+-    // and the strict q.head_dim == k.head_dim check in validate keeps legacy callers
+-    // byte-identical. Overrides are rejected under MLA in validate; do not apply them when
+-    // use_mla is true (same asymmetry fix as chunked prefill).
++    // Q sets the compute width for separate K/V, packed [K | V] and shared-cache views.
+     const auto& geo = operation_attributes.paged_cache_geometry;
+@@ -105,4 +96,4 @@
+     uint32_t S = k_shape[2];
+-    uint32_t DH = apply_geometry_override ? q_shape[3] : k_shape[3];
+-    uint32_t vDH = use_mla ? head_dim_v : (apply_geometry_override ? q_shape[3] : v_shape[3]);
++    const uint32_t DH = q_shape[3];
++    const uint32_t vDH = use_mla ? head_dim_v : DH;
+     uint32_t Bkv = k_shape[0];
+@@ -135,4 +126,5 @@
+         has_block_padding = original_block_size < TILE_HEIGHT;
+     }
++    TT_FATAL(B > 0, "SDPA decode batch size must be > 0");
+
+     // ========== Q Sharding & MLA Parallelization ==========
+@@ -1005,2 +997,3 @@
+     set_flag(reader_defines, "IS_PAGED_ATTENTION", is_paged_attention);
++    set_flag(reader_defines, "PACKED_KV", is_paged_attention && !apply_geometry_override && k_shape[3] == 2 * DH);
+     set_flag(reader_defines, "USE_CUR_POS_TENSOR", use_cur_pos_tensor);
+diff --git ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/compute/sdpa_flash_decode.cpp ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/compute/sdpa_flash_decode.cpp
+--- ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/compute/sdpa_flash_decode.cpp
++++ ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/compute/sdpa_flash_decode.cpp
+@@ -401,3 +401,4 @@
+                 sliding_window_size > 0 && k_chunk == window_start_chunk && window_start_unaligned > 0;
+-            bool add_mask_fusion = add_causal_mask_fusion || use_attention_mask || add_sliding_window_mask_fusion;
++            // The matmul can fuse only one mask. Apply both below if both boundaries fall in this chunk.
++            bool add_mask_fusion = use_attention_mask || (add_causal_mask_fusion != add_sliding_window_mask_fusion);
+ #else
+diff --git ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/dataflow/dataflow_common.hpp ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/dataflow/dataflow_common.hpp
+--- ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/dataflow/dataflow_common.hpp
++++ ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/dataflow/dataflow_common.hpp
+@@ -700,2 +700,5 @@
+                                                   capacity_t>(virtual_k_tile_row_num, cur_head, page_table_ptr_u32);
++#ifdef PACKED_KV
++                physical_k_tile_id *= 2;
++#endif
+                 for (uint32_t col = 0; col < DHt; ++col) {
+@@ -762,2 +765,5 @@
+                           virtual_k_tile_row_num, cur_head, page_table_ptr_u32);
++#ifdef PACKED_KV
++            physical_k_tile_id *= 2;
++#endif
+             for (uint32_t col = 0; col < DHt; ++col) {
+@@ -844,2 +850,5 @@
+                           virtual_v_tile_row_num, cur_head, page_table_ptr_u32);
++#ifdef PACKED_KV
++            physical_v_tile_id = 2 * physical_v_tile_id + vDHt;  // Skip K in this [K | V] row.
++#endif
+             for (uint32_t col = 0; col < vDHt; ++col) {
+diff --git ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/sdpa_decode_device_operation.cpp ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/sdpa_decode_device_operation.cpp
+--- ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/sdpa_decode_device_operation.cpp
++++ ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/sdpa_decode_device_operation.cpp
+@@ -166,15 +166,7 @@
+
+-    // Input 0 must be sharded by height or DRAM interleaved. All other inputs must be in DRAM.
+-    const auto Q_memcfg = input_tensors.at(0).memory_config();
+-    if (input_tensors.at(0).is_sharded()) {
+-        TT_FATAL(
+-            Q_memcfg.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED,
+-            "Q tensor memory layout must be HEIGHT_SHARDED when sharded but got {}",
+-            Q_memcfg.memory_layout());
+-    } else {
+-        TT_FATAL(
+-            Q_memcfg.buffer_type() == tt::tt_metal::BufferType::DRAM,
+-            "Q tensor buffer type must be DRAM when not sharded but got {}",
+-            Q_memcfg.buffer_type());
+-    }
++    // The tiled reader supports interleaved queries in L1 as well as DRAM.
++    const auto layout = tensor_args.q.memory_config().memory_layout();
++    TT_FATAL(
++        layout == TensorMemoryLayout::HEIGHT_SHARDED || layout == TensorMemoryLayout::INTERLEAVED,
++        "Expected a height-sharded or interleaved query, got {}", layout);
+
+@@ -480,3 +472,6 @@
+         } else {
+-            TT_FATAL(k_shape[3] == v_shape[3] && k_shape[3] == q_shape[3], "Q, K, V must have same hidden size");
++            TT_FATAL(
++                k_shape[3] == v_shape[3] && (k_shape[3] == q_shape[3] || k_shape[3] == 2 * q_shape[3]),
++                "Expected separate K and V or packed [K | V] rows, got widths Q {}, K {}, V {}",
++                q_shape[3], k_shape[3], v_shape[3]);
+         }
+diff --git ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/sdpa_decode_device_operation.hpp ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/sdpa_decode_device_operation.hpp
+--- ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/sdpa_decode_device_operation.hpp
++++ ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/sdpa_decode_device_operation.hpp
+@@ -17,2 +17,3 @@
+ #include "sdpa_decode_device_operation_types.hpp"
++#include "ttnn/operations/experimental/quasar/transformer/sdpa_decode/device/sdpa_decode_device_operation.hpp"
+
+@@ -88,2 +89,13 @@
+
++    // Use the Metal 2.0 factory for command-list capture. Keep the descriptor
++    // factory for MLA and speculative decode, which have different kernels.
++    using Metal2Factory = qsr::SdpaDecodeDeviceOperation::SdpaDecodeProgramFactory;
++    using program_factory_t = std::variant<Metal2Factory, SdpaDecodeDeviceOperation>;
++    static program_factory_t select_program_factory(const operation_attributes_t& attrs, const tensor_args_t&) {
++        if (attrs.use_mla.value_or(false) || attrs.spec_multi_pos_tiles) {
++            return SdpaDecodeDeviceOperation{};
++        }
++        return Metal2Factory{};
++    }
++
+     static tt::tt_metal::ProgramDescriptor create_descriptor(
+diff --git ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/sdpa_decode_program_factory.cpp ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/sdpa_decode_program_factory.cpp
+--- ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/sdpa_decode_program_factory.cpp
++++ ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/sdpa_decode_program_factory.cpp
+@@ -97,12 +97,3 @@
+     const auto& k_shape = input_tensor_k.padded_shape();
+-    const auto& v_shape = input_tensor_v.padded_shape();
+-
+-    // ========== Core Dimensions ==========
+-    // B = batch size, PNH = padded num Q heads, S = sequence length, DH = head dim
+-    //
+-    // With an active PagedCacheGeometryOverride, this call reads a K/V cache allocated
+-    // for a different layer's shape; Q's last dim drives DH. Without it, k_shape[3] is used
+-    // and the strict q.head_dim == k.head_dim check in validate keeps legacy callers
+-    // byte-identical. Overrides are rejected under MLA in validate; do not apply them when
+-    // use_mla is true (same asymmetry fix as chunked prefill).
++    // Q sets the compute width for separate K/V, packed [K | V] and shared-cache views.
+     const auto& geo = operation_attributes.paged_cache_geometry;
+@@ -112,4 +103,4 @@
+     uint32_t S = k_shape[2];
+-    uint32_t DH = apply_geometry_override ? q_shape[3] : k_shape[3];
+-    uint32_t vDH = use_mla ? head_dim_v : (apply_geometry_override ? q_shape[3] : v_shape[3]);
++    const uint32_t DH = q_shape[3];
++    const uint32_t vDH = use_mla ? head_dim_v : DH;
+     uint32_t Bkv = k_shape[0];
+@@ -962,4 +953,7 @@
+         writer_desc.defines = pack_defines;
+     }
++    if (is_paged_attention && !apply_geometry_override && k_shape[3] == 2 * DH) {
++        reader_desc.defines.emplace_back("PACKED_KV", "1");
++    }
+
+     KernelDescriptor compute_desc;
