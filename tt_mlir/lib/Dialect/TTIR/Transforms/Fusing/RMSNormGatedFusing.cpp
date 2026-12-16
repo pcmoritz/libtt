@@ -151,25 +151,29 @@ mlir::LogicalResult
 RMSNormGatedFusing::matchAndRewrite(MultiplyOp op,
                                     mlir::PatternRewriter &rewriter) const {
   RankedTensorType type = typeOf(op.getResult());
-  if (type.getRank() == 0) {
+  if (type.getRank() == 0 || type.getShape().back() <= 0 ||
+      type.getShape().back() % 32 != 0) {
     return failure();
   }
-  const int64_t group = type.getShape().back();
-  if (group % 32 != 0 || group > maxGroup) {
-    return failure();
-  }
+  const int64_t productWidth = type.getShape().back();
   for (auto [normed, gated] : {std::pair(op.getLhs(), op.getRhs()),
                                std::pair(op.getRhs(), op.getLhs())}) {
     auto norm = dyn_cast_or_null<RMSNormOp>(producerOf(normed));
     auto silu = dyn_cast_or_null<SiluOp>(producerOf(gated));
     if (!norm || !silu || !norm.getWeight() || norm.getBias() ||
         !norm.getResult().hasOneUse() || !silu.getResult().hasOneUse() ||
-        norm.getNormalizedShape().size() != 1 ||
-        norm.getNormalizedShape()[0] != group ||
+        norm.getNormalizedShape().size() != 1) {
+      continue;
+    }
+    // SGLang-JAX flattens the heads before applying the gate. Use the
+    // original normalization width for each independent sum of squares.
+    const int64_t group = norm.getNormalizedShape()[0];
+    if (group <= 0 || group % 32 != 0 || group > maxGroup ||
+        productWidth % group != 0 ||
         typeOf(norm.getResult()).getRank() == 0 ||
         typeOf(norm.getResult()).getShape().back() != group ||
         typeOf(silu.getResult()).getRank() == 0 ||
-        typeOf(silu.getResult()).getShape().back() != group) {
+        typeOf(silu.getResult()).getShape().back() != productWidth) {
       continue;
     }
     Value input = sourceOf(norm.getInput());
