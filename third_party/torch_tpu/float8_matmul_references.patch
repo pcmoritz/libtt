@@ -1,10 +1,9 @@
 diff --git a/tests/ops_unit_test.py b/tests/ops_unit_test.py
 --- a/tests/ops_unit_test.py
 +++ b/tests/ops_unit_test.py
-@@ -62,6 +62,14 @@
- CheckValueMode = utils.CheckValueMode
- 
- 
+@@ -71,4 +71,29 @@
+
+
 +def _matrix_unit_float8_values(x):
 +  """float8 values as libtt's matrix unit reads them: subnormals as zero."""
 +  values = x.float()
@@ -13,11 +12,30 @@ diff --git a/tests/ops_unit_test.py b/tests/ops_unit_test.py
 +  )
 +
 +
++def _check_scaled_mm(test, compute, lhs, rhs, scale):
++  # A small accumulation error can cross a float8 rounding boundary.
++  # Check the unrounded result against the same matrix unit error bound
++  # as libtt's test_native_float8_matmul, then check float8 rounding exactly.
++  a = _matrix_unit_float8_values(lhs)
++  b = _matrix_unit_float8_values(rhs)
++  magnitude = (a.abs() @ b.abs()) * scale.abs()
++  expected = compute("cpu")
++  actual = compute("tpu", out_dtype=torch.float32).cpu()
++  test.assertEqual(actual.dtype, torch.float32)
++  error = (actual - expected).abs() / magnitude.clamp_min(1e-30)
++  test.assertLess(error.max().item(), 2.0**-9)
++  torch.testing.assert_close(
++      compute("tpu").cpu(), actual.to(lhs.dtype), rtol=0, atol=0
++  )
++
++
  class FakeSample:
    """A fake test sample for an op. Used for testing op_testing.to()."""
- 
-@@ -2843,8 +2851,8 @@
-     def compute(device):
+@@ -3611,11 +3636,11 @@
+     scale_b = torch.tensor([2.0], dtype=torch.float32)
+
+-    def compute(device):
++    def compute(device, out_dtype=None):
        if device == "cpu":
          # Simulate in F32 on CPU
 -        s_f32 = self_fp8.float()
@@ -25,10 +43,27 @@ diff --git a/tests/ops_unit_test.py b/tests/ops_unit_test.py
 +        s_f32 = _matrix_unit_float8_values(self_fp8)
 +        m_f32 = _matrix_unit_float8_values(mat2_fp8)
          out_f32 = torch.mm(s_f32, m_f32)
-         return (out_f32 * scale_a * scale_b).to(dtype)
+-        return (out_f32 * scale_a * scale_b).to(dtype)
++        return out_f32 * scale_a * scale_b
        else:
-@@ -3046,8 +3054,8 @@
-     def compute(device):
+         return torch._scaled_mm(
+@@ -3624,8 +3649,9 @@
+             scale_a.to(device),
+             scale_b.to(device),
++            out_dtype=out_dtype,
+         )
+
+-    self.assert_close_tpu_vs_cpu(
+-        compute,
++    _check_scaled_mm(
++        self, compute, self_fp8, mat2_fp8, scale_a * scale_b
+     )
+
+@@ -3848,12 +3874,12 @@
+     scale_result = torch.tensor([0.5], dtype=torch.float32)
+
+-    def compute(device):
++    def compute(device, out_dtype=None):
        if device == "cpu":
          # Simulate in F32 on CPU
 -        s_f32 = self_fp8.float()
@@ -37,9 +72,25 @@ diff --git a/tests/ops_unit_test.py b/tests/ops_unit_test.py
 +        m_f32 = _matrix_unit_float8_values(mat2_fp8)
          out_f32 = torch.mm(s_f32, m_f32)
          res = (out_f32 * scale_a * scale_b) + bias
-         return (res * scale_result).to(dtype)
-@@ -10686,7 +10694,9 @@
- 
+-        return (res * scale_result).to(dtype)
++        return res * scale_result
+       else:
+         return torch._scaled_mm(
+@@ -3862,10 +3888,11 @@
+             scale_a.to(device),
+             scale_b.to(device),
++            out_dtype=out_dtype,
+             bias=bias.to(device),
+             scale_result=scale_result.to(device),
+         )
+
+-    self.assert_close_tpu_vs_cpu(
+-        compute,
++    _check_scaled_mm(
++        self, compute, self_fp8, mat2_fp8, scale_a * scale_b * scale_result
+     )
+
+@@ -13266,5 +13293,7 @@
      a_cpu_fp8 = a_fp8.cpu()
      b_cpu_fp8 = b_fp8.cpu()
 -    expected_cpu = torch.matmul(a_cpu_fp8.float(), b_cpu_fp8.float()).to(
@@ -48,4 +99,3 @@ diff --git a/tests/ops_unit_test.py b/tests/ops_unit_test.py
 +    ).to(
          torch.bfloat16
      )
- 

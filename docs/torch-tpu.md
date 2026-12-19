@@ -31,7 +31,8 @@ and then loads `jax_plugins/libtt/tpu_compat.py`, which runs before torch_tpu:
   as its PJRT plugin.
 - `torch.accelerator.device_count()` and `torch.tpu.get_device_properties()`
   report the Tenstorrent chips and their topology before the runtime opens
-  a device.
+  a device. Blackhole has no TPU generation, so `version` is `None`. The
+  BF16 FLOPS fields report zero for unknown throughput.
 - torch_tpu's flash attention is a Pallas kernel that only TPUs run, so it is
   turned off and `scaled_dot_product_attention` runs torch_tpu's StableHLO
   implementation.
@@ -68,6 +69,12 @@ conversions to and from them round like PyTorch's. A matmul of two float8
 matrices of either format, as in `torch._scaled_mm`, reads them natively on
 the matrix unit, which treats subnormal operands as zero. A matmul of a float8
 matrix and a bfloat16 one computes on bfloat16 values.
+
+The `torch._scaled_mm` numerical tests check accumulation and rounding
+separately. They compare the float32 result to a CPU reference using the
+same error bound as libtt's native float8 matmul tests. They then check that
+the float8 output exactly matches rounding the device's float32 result on
+the CPU.
 
 ## Multi-process tensor parallelism
 
