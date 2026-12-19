@@ -29,7 +29,6 @@ import pathlib
 import sys
 
 _HARDWARE_MODULE = "torch_tpu._internal.utils.hardware"
-_DEVICE_MODULE = "torch_tpu._internal.device._device_module"
 # Each Blackhole chip has 32 GB of GDDR6.
 _BLACKHOLE_DRAM_BYTES = 32 * 1024**3
 
@@ -55,15 +54,6 @@ def _patch_hardware(module):
     import torch
 
     torch.backends.cuda.enable_flash_sdp(False)
-
-
-def _patch_device_module(module):
-    # Newer TorchTPU asks the device properties for the topology of `world_size` chips
-    # (SGLang-TorchTPU's single-host TP setup); torch_tpu 0.2.0's properties lack it.
-    if not hasattr(module._TpuDeviceProperties, "topology"):
-        module._TpuDeviceProperties.topology = lambda self, world_size=None: tuple(
-            int(d) for d in _tenstorrent_topology(world_size).split(",")
-        )
 
 
 class _PatchModules(importlib.abc.MetaPathFinder):
@@ -101,7 +91,6 @@ sys.meta_path.insert(
     _PatchModules(
         {
             _HARDWARE_MODULE: _patch_hardware,
-            _DEVICE_MODULE: _patch_device_module,
             **sglang_tpu_kernels.PATCHES,
             **torchtitan_tpu_kernels.PATCHES,
         }
