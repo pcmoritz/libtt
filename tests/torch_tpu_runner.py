@@ -38,10 +38,9 @@ SUMMARY = re.compile(r"^=+ (.*) in [0-9.]+s\b.*=+$")
 def _overlay_test_modules(root: Path, overlay: Path) -> None:
     """Mirrors the installed torch_tpu package and adds its test-only modules.
 
-    The wheel leaves out modules such as test_utils.py, and the __init__.py
-    files that would make the repository's packages shadow the wheel's compiled
-    modules, so the source tree can't go on the path as it is. The mirror is
-    complete, since the shared libraries load each other by relative paths.
+    The wheel leaves out helpers such as test_utils.py. Adding src to the
+    front of the path would shadow the wheel's compiled modules. Mirror the
+    whole wheel since the shared libraries load each other by relative paths.
     """
     installed = Path(importlib.util.find_spec("torch_tpu").origin).parent
     source = root / "src" / "torch_tpu"
@@ -194,7 +193,8 @@ def main() -> int:
     totals = collections.Counter()
     failed = []
     for index, (target, tests) in enumerate(targets.items(), 1):
-        name = re.sub(r"[^A-Za-z0-9_.-]", "_", target)
+        # Distinguish dynamism/model_test.py from dynamism_model_test.py.
+        name = re.sub(r"[^A-Za-z0-9_.-]", "_", target.lstrip("/").replace("/", "."))
         log_path = out / f"{name}.log"
         file_env = dict(env, TEST_TMPDIR=str(tmp / name))
         for item in args.env:
@@ -202,12 +202,21 @@ def main() -> int:
             if fnmatch.fnmatch(target, pattern):
                 variable, _, value = assignment.partition("=")
                 file_env[variable] = value
-        Path(file_env["TEST_TMPDIR"]).mkdir(parents=True, exist_ok=True)
+        test_dir = Path(file_env["TEST_TMPDIR"])
+        test_dir.mkdir(parents=True, exist_ok=True)
+        nodes = tests or [target]
+        if target.startswith("src/"):
+            # Run package tests as standalone modules, like upstream. Importing
+            # src/torch_tpu/__init__.py would shadow the wheel's extensions,
+            # and torch_tpu suppresses API warnings for calls within its package.
+            standalone = test_dir / Path(target).name
+            standalone.symlink_to(root / target)
+            nodes = [str(standalone) + node.removeprefix(target) for node in nodes]
         command = [
             sys.executable,
             "-m",
             "pytest",
-            *(tests or [target]),
+            *nodes,
             "-p",
             "torch_tpu_pytest_plugin",
             "-p",
@@ -215,10 +224,6 @@ def main() -> int:
             f"--junitxml={out / name}.xml",
             *pytest_args,
         ]
-        if target.startswith("src/"):
-            # Keep the test's directory off the path: modules there, such as
-            # torch_tpu's multiprocessing.py, would shadow the standard library.
-            command.append("--import-mode=importlib")
         start = time.monotonic()
         with open(log_path, "w") as log:
             process = subprocess.Popen(

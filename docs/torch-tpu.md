@@ -3,14 +3,14 @@
 [torch_tpu](https://github.com/google-pytorch/torch_tpu) is a PyTorch backend
 for TPUs that drives its device through the PJRT C API. It loads the plugin
 named by `TPU_LIBRARY_PATH`, so it runs on Tenstorrent devices with `libtt.so`.
-Validated with torch_tpu 0.2.0 and torch 2.14.1 on one Blackhole, and with
-one process per chip on a 4-chip QuietBox.
+The tests use torch_tpu 0.3.0 and torch 2.14.0. The four-chip QuietBox
+results below used torch_tpu 0.2.0 and torch 2.14.1.
 
 ## Setup
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
-pip install torch_tpu==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu
+pip install torch==2.14.0+cpu torch-tpu==0.3.0 --extra-index-url https://download.pytorch.org/whl/cpu
 pip install bazel-bin/jax_tt_plugin-0.2.2-py3-none-linux_x86_64.whl
 ```
 
@@ -29,8 +29,9 @@ and then loads `jax_plugins/libtt/tpu_compat.py`, which runs before torch_tpu:
 
 - `TPU_LIBRARY_PATH` defaults to the wheel's `libtt.so`, which torch_tpu loads
   as its PJRT plugin.
-- torch_tpu only opens a device when its PCI scan finds a Google TPU; its
-  device count reports the Tenstorrent chips instead.
+- `torch.accelerator.device_count()` and `torch.tpu.get_device_properties()`
+  report the Tenstorrent chips and their topology before the runtime opens
+  a device.
 - torch_tpu's flash attention is a Pallas kernel that only TPUs run, so it is
   turned off and `scaled_dot_product_attention` runs torch_tpu's StableHLO
   implementation.
@@ -44,9 +45,10 @@ Without the variable, nothing changes.
   With `cache_implementation="static"` it decodes at about 31 tokens/s once
   compiled. The first call of each shape compiles.
 - Training steps with SGD and AdamW, eager and compiled.
-- torch_tpu's op tests (`tests/ops_test.py`, CPU goldens, float32, bfloat16,
-  float16 and integer dtypes): 11,963 of 12,493 sampled cases pass. To run
-  torch_tpu's tests, see [torch_tpu tests](../README.md#torch_tpu-tests).
+- In torch_tpu 0.2.0, 11,963 of 12,493 sampled cases in `tests/ops_test.py`
+  passed against CPU references for float32, bfloat16, float16 and integer
+  dtypes. See [torch_tpu tests](../README.md#torch_tpu-tests) for the current
+  test commands.
 
 float32 matmuls use the matrix unit's TF32 precision by default, like TPUs.
 `torch.set_float32_matmul_precision("highest")` makes them exact (about 5e-7

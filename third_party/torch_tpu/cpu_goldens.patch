@@ -1,0 +1,63 @@
+diff --git a/tests/op_testing.py b/tests/op_testing.py
+--- a/tests/op_testing.py
++++ b/tests/op_testing.py
+@@ -130,2 +130,3 @@ class TestMode(enum.Enum):
+
++  TORCH_TPU_VS_CPU = "torch_tpu_vs_cpu"  # Compute reference results locally.
+   TORCH_TPU_VS_GPU = (  # Compare TorchTPU results to recorded GPU results.
+@@ -5417,2 +5418,6 @@ def _dump_dtype_exclusions_mode() -> bool:
+
++def _torch_tpu_vs_cpu_mode() -> bool:
++  return _TEST_MODE.value == TestMode.TORCH_TPU_VS_CPU
++
++
+ def _torch_tpu_vs_gpu_mode() -> bool:
+@@ -6466,5 +6471,6 @@ class TorchTpuTestBase(seed_test_utils.RepeatableTest, common_utils.TestCase):
+     # results are read from the golden file.
+-    self.golden_device = (
+-        torch.device("cuda") if _gen_gpu_golden_mode() else None
+-    )
++    self.golden_device = {
++        TestMode.TORCH_TPU_VS_CPU: torch.device("cpu"),
++        TestMode.GEN_GPU_GOLDEN: torch.device("cuda"),
++    }.get(_TEST_MODE.value)
+     self.symbolic_shapes_known_failures: Mapping[str, str] = {}
+@@ -6522,3 +6528,3 @@ class TorchTpuTestBase(seed_test_utils.RepeatableTest, common_utils.TestCase):
+     """Returns the name of the golden device for logging purposes."""
+-    return "GPU"
++    return "CPU" if _torch_tpu_vs_cpu_mode() else "GPU"
+
+@@ -6732,4 +6738,4 @@ class OpInfoTestBase(TorchTpuTestBase):
+
+-    In the gen_gpu_golden mode, the inputs are generated randomly using
+-    op.sample_inputs(), and the outputs are computed on GPU.
++    In gen_gpu_golden and torch_tpu_vs_cpu modes, generate inputs with
++    op.sample_inputs() and compute outputs on GPU and CPU respectively.
+
+@@ -6767,3 +6773,3 @@ class OpInfoTestBase(TorchTpuTestBase):
+       max_samples = _MAX_SAMPLES_PER_OP_DTYPE.value
+-    if _gen_gpu_golden_mode():
++    if _gen_gpu_golden_mode() or _torch_tpu_vs_cpu_mode():
+       return self._generate_golden_pairs(
+@@ -7030,2 +7036,6 @@ class OpInfoTestBase(TorchTpuTestBase):
+     op_func = _op_func(op, variant, target_device)
++    if target_device.type == "cpu" and op.name == "abs" and dtype == torch.bool:
++      # CPU has no abs(bool) kernel. Both possible inputs are nonnegative.
++      def op_func(x, *, out=None):
++        return x.clone() if out is None else out.resize_as_(x).copy_(x)
+
+@@ -8186,3 +8196,5 @@ class OpInfoTestBase(TorchTpuTestBase):
+     # We have available dtypes to check and not intentionally excluded, but every sample disappeared, which is not expected.
+-    if _torch_tpu_vs_gpu_mode() and not is_compiled_mode():
++    if (
++        _torch_tpu_vs_gpu_mode() or _torch_tpu_vs_cpu_mode()
++    ) and not is_compiled_mode():
+       if self._subtests_run == 0:
+@@ -8543,5 +8555,4 @@ def set_up_test_module() -> None:
+
+-  # The other modes read the recorded GPU golden inputs, so only golden
+-  # generation needs the sample generators below.
+-  if not _gen_gpu_golden_mode():
++  # Only modes that generate inputs need the sample generators below.
++  if not (_gen_gpu_golden_mode() or _torch_tpu_vs_cpu_mode()):
+     return

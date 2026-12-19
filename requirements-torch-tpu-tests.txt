@@ -34,8 +34,8 @@ idna==3.20
 immutabledict==4.3.1
 importlib-metadata==9.0.1
 iniconfig==2.3.1
-jax==0.9.2
-jaxlib==0.9.2
+jax==0.11.2
+jaxlib==0.11.2
 jinja2==3.1.6
 libtpu==0.0.50
 markdown==3.11.2
@@ -75,9 +75,9 @@ tensorboard==2.21.0
 tensorboard-data-server==0.7.2
 timm==1.0.30
 tokenizers==0.23.3
-torch==2.14.1+cpu
-torch-tpu==0.2.0
-torchvision==0.29.1+cpu
+torch==2.14.0+cpu
+torch-tpu==0.3.0
+torchvision==0.29.0+cpu
 tqdm==4.70.1
 transformers==5.20.2
 typer==0.27.3

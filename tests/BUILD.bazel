@@ -56,11 +56,11 @@ TORCH_TPU_TEST_ARGS = PLUGIN_TEST_ARGS + [
     # stack traces in the error messages.
     "--env=*errors_test.py:TORCH_TPU_ENABLE_DEBUG_CHECKS=1",
     "--env=*errors_test.py:TORCH_SHOW_CPP_STACKTRACES=0",
-    # torchcomms isn't on PyPI (torch_tpu's open source build leaves these out
-    # too), and the profiler tests import tsl's protos, which torch_tpu builds
-    # from the tsl repository and no package provides.
+    # Upstream's open source build omits the torchcomms and TorchTitan
+    # SimpleFSDP tests. The profiler tests need TSL protos built from source.
     "--exclude=tests/distributed/torchcomm_multi_tpu_test.py",
     "--exclude=tests/distributed/torchcomm_tpu_test.py",
+    "--exclude=tests/optimizers/distributed_single_trace_trainer_test.py",
     "--exclude=tests/profiler/profiler_api_test.py",
     "--exclude=tests/profiler/profiler_integration_test.py",
     # Seconds per test (pytest-timeout), so that a hang only fails its test.
@@ -147,6 +147,7 @@ py_test(
 
 TORCH_TPU_SMOKE_TEST_ARGS = [
     "--local-test=$(rlocationpath :libtt_torch_tpu/complex_rope_test.py)",
+    "--local-test=$(rlocationpath :libtt_torch_tpu/device_properties_test.py)",
     "--local-test=$(rlocationpath :libtt_torch_tpu/exported_counted_loop_test.py)",
     "--local-test=$(rlocationpath :libtt_torch_tpu/fsdp2_flat_buffers_test.py)",
     "--local-test=$(rlocationpath :libtt_torch_tpu/int64_exact_test.py)",
@@ -189,6 +190,7 @@ TORCH_TPU_SMOKE_TEST_ARGS = [
 
 TORCH_TPU_SMOKE_TEST_DATA = [
     "libtt_torch_tpu/complex_rope_test.py",
+    "libtt_torch_tpu/device_properties_test.py",
     "libtt_torch_tpu/exported_counted_loop_test.py",
     "libtt_torch_tpu/fsdp2_flat_buffers_test.py",
     "libtt_torch_tpu/int64_exact_test.py",
@@ -206,6 +208,7 @@ py_test(
     args = TORCH_TPU_TEST_ARGS + TORCH_TPU_SMOKE_TEST_ARGS,
     data = TORCH_TPU_TEST_DATA + TORCH_TPU_SMOKE_TEST_DATA,
     deps = TORCH_TPU_TEST_DEPS,
+    legacy_create_init = False,
     main = "torch_tpu_runner.py",
     tags = DEVICE_TEST_TAGS,
     timeout = "long",
@@ -224,6 +227,7 @@ py_test(
         "one_chip_mesh_graph_descriptor.textproto",
     ],
     deps = TORCH_TPU_TEST_DEPS,
+    legacy_create_init = False,
     main = "torch_tpu_runner.py",
     tags = DEVICE_TEST_TAGS,
     timeout = "long",
@@ -239,6 +243,7 @@ py_test(
     ],
     data = TORCH_TPU_TEST_DATA + ["libtt_torch_tpu/rng_state_test.py"],
     deps = TORCH_TPU_TEST_DEPS,
+    legacy_create_init = False,
     main = "torch_tpu_runner.py",
     tags = DEVICE_TEST_TAGS,
     timeout = "long",
@@ -248,6 +253,7 @@ py_test(
     name = "torch_tpu_test_suite",
     srcs = TORCH_TPU_TEST_SRCS,
     args = TORCH_TPU_TEST_ARGS + [
+        "--local-test=$(rlocationpath :libtt_torch_tpu/device_properties_test.py)",
         "--local-test=$(rlocationpath :libtt_torch_tpu/exported_counted_loop_test.py)",
         "--local-test=$(rlocationpath :libtt_torch_tpu/fsdp2_flat_buffers_test.py)",
         "--local-test=$(rlocationpath :libtt_torch_tpu/long_eager_trace_test.py)",
@@ -260,6 +266,7 @@ py_test(
         "--local-test=$(rlocationpath :libtt_torch_tpu/rng_state_test.py)",
     ],
     data = TORCH_TPU_TEST_DATA + [
+        "libtt_torch_tpu/device_properties_test.py",
         "libtt_torch_tpu/exported_counted_loop_test.py",
         "libtt_torch_tpu/fsdp2_flat_buffers_test.py",
         "libtt_torch_tpu/long_eager_trace_test.py",
@@ -272,6 +279,7 @@ py_test(
         "libtt_torch_tpu/rng_state_test.py",
     ],
     deps = TORCH_TPU_TEST_DEPS,
+    legacy_create_init = False,
     main = "torch_tpu_runner.py",
     tags = DEVICE_TEST_TAGS,
     timeout = "eternal",
