@@ -41,6 +41,8 @@ BLOCK_DRAFT_WORKER_MODULE = "sglang_tpu.experimental.speculative.block_draft_wor
 ALL_GATHER_VIA_ALL_REDUCE_MODULE = "sglang_tpu.all_gather_via_all_reduce"
 FUSED_MOE_MODULE = "sglang_tpu.moe.pallas.fused_moe_op"
 FP8_MOE_FUSED_RS_MODULE = "sglang_tpu.fp8_moe_fused_rs"
+TWOLEVEL_ALLREDUCE_MODULE = "sglang_tpu.twolevel_allreduce"
+PALLAS_EXPORT_MODULE = "sglang_tpu.pallas_export"
 
 
 def _ragged_paged_attention(module):
@@ -60,6 +62,9 @@ def _ragged_paged_attention(module):
         distribution,  # i32[3]: decode, prefill and mixed sequence ranges
         custom_mask,
         attention_sink=None,
+        rel_r=None,  # newer SGLang-TorchTPU: relative-position bias and token sinks, unsupported here
+        rel_proj=None,
+        token_sink=None,
         *,
         causal=1,
         sm_scale=1.0,
@@ -73,9 +78,9 @@ def _ragged_paged_attention(module):
         out_dtype=None,
         **_,
     ):
-        if custom_mask is not None or xai_temperature_len is not None:
+        if any(x is not None for x in (custom_mask, xai_temperature_len, rel_r, rel_proj, token_sink)):
             raise NotImplementedError(
-                "custom_mask and xai_temperature_len need the Pallas kernel"
+                "custom_mask, xai_temperature_len, rel_r, rel_proj and token_sink need the Pallas kernel"
             )
         if mask_value is None:
             mask_value = module.DEFAULT_MASK_VALUE
@@ -643,6 +648,20 @@ def patch_fp8_moe_fused_rs(module):
     module.prepare_fp8_fused_rs = prepare_fp8_fused_rs
 
 
+
+def patch_pallas_export(module):
+    # Ops whose kernels libtt replaces (e.g. the gated DeltaNet op) still enter this context on their first compile; it
+    # describes a TPU7x to Mosaic, which libtt's kernels don't use, through jax._src.tpu_info (JAX 0.11).
+    import contextlib
+
+    module.tpu_info_for_cpu_export = contextlib.nullcontext
+
+
+def patch_twolevel_allreduce(module):
+    # The two-shot all-reduce, on whenever TP spans one host, is a Pallas kernel over TPU ICI. Leaving it off keeps
+    # TP all-reduces on torch.distributed, which runs libtt's collectives.
+    module._register_twoshot_from_parallel_state = lambda: None
+
 PATCHES = {
     RPA_V3_MODULE: patch_rpa_v3,
     KV_POOL_MODULE: patch_kv_pool,
@@ -654,4 +673,6 @@ PATCHES = {
     ALL_GATHER_VIA_ALL_REDUCE_MODULE: patch_all_gather_via_all_reduce,
     FUSED_MOE_MODULE: patch_fused_moe,
     FP8_MOE_FUSED_RS_MODULE: patch_fp8_moe_fused_rs,
+    TWOLEVEL_ALLREDUCE_MODULE: patch_twolevel_allreduce,
+    PALLAS_EXPORT_MODULE: patch_pallas_export,
 }
