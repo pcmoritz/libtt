@@ -22,18 +22,6 @@ diff --git a/tests/op_testing.py b/tests/op_testing.py
 +        TestMode.GEN_GPU_GOLDEN: torch.device("cuda"),
 +    }.get(_TEST_MODE.value)
      self.symbolic_shapes_known_failures: Mapping[str, str] = {}
-@@ -6522,3 +6528,3 @@ class TorchTpuTestBase(seed_test_utils.RepeatableTest, common_utils.TestCase):
-     """Returns the name of the golden device for logging purposes."""
--    return "GPU"
-+    return "CPU" if _torch_tpu_vs_cpu_mode() else "GPU"
-
-@@ -6732,4 +6738,4 @@ class OpInfoTestBase(TorchTpuTestBase):
-
--    In the gen_gpu_golden mode, the inputs are generated randomly using
--    op.sample_inputs(), and the outputs are computed on GPU.
-+    In gen_gpu_golden and torch_tpu_vs_cpu modes, generate inputs with
-+    op.sample_inputs() and compute outputs on GPU and CPU respectively.
-
 @@ -6767,3 +6773,3 @@ class OpInfoTestBase(TorchTpuTestBase):
        max_samples = _MAX_SAMPLES_PER_OP_DTYPE.value
 -    if _gen_gpu_golden_mode():
@@ -53,11 +41,8 @@ diff --git a/tests/op_testing.py b/tests/op_testing.py
 +        _torch_tpu_vs_gpu_mode() or _torch_tpu_vs_cpu_mode()
 +    ) and not is_compiled_mode():
        if self._subtests_run == 0:
-@@ -8543,5 +8555,4 @@ def set_up_test_module() -> None:
-
--  # The other modes read the recorded GPU golden inputs, so only golden
--  # generation needs the sample generators below.
+@@ -8545,3 +8557,3 @@ def set_up_test_module() -> None:
+   # generation needs the sample generators below.
 -  if not _gen_gpu_golden_mode():
-+  # Only modes that generate inputs need the sample generators below.
 +  if not (_gen_gpu_golden_mode() or _torch_tpu_vs_cpu_mode()):
      return

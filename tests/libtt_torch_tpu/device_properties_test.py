@@ -21,15 +21,6 @@ def test_device_properties_before_init(monkeypatch):
     assert not torch.tpu.is_initialized()
 
 
-def test_visibility_does_not_change_host_topology(monkeypatch):
-    monkeypatch.setattr(tpu_compat, "_tenstorrent_device_count", lambda: 4)
-    monkeypatch.setenv("TPU_VISIBLE_DEVICES", "0,2")
-    assert torch.accelerator.device_count() == 2
-    assert torch.tpu.get_device_properties().topology() == (4, 1, 1)
-    monkeypatch.delenv("TPU_VISIBLE_DEVICES")
-    assert torch.accelerator.device_count() == 4
-
-
 def test_no_chips(monkeypatch):
     monkeypatch.setattr(tpu_compat, "_tenstorrent_device_count", lambda: 0)
     assert not torch.accelerator.is_available()

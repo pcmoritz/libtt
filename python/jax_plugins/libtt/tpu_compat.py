@@ -67,30 +67,25 @@ def _visible_device_count() -> int:
 
 
 def _tenstorrent_topology(world_size: int | None = None) -> str | None:
-    topology = _BLACKHOLE.topology(world_size)
-    return ",".join(map(str, topology)) if topology[0] else None
+    count = world_size if world_size is not None else _tenstorrent_device_count()
+    return f"{count},1,1" if count else None
 
 
 def _patch_hardware(module):
     if hasattr(module, "_hardware_backend"):
-        # In 0.3 the Python APIs, including get_device_properties(), all
-        # delegate to these PCI probes. Keep the API wrappers and let callers
-        # that supply their own PCI or VFIO directories scan them as usual.
+        # In 0.3, preserve native scans of explicitly supplied PCI/VFIO paths.
         backend = module._hardware_backend
 
-        def patch_probe(name, probe, *, positional=0):
+        def patch_probe(name, probe):
             original = getattr(backend, name)
 
             def scan(*args, **kwargs):
-                if len(args) > positional or "pci_devices_dir" in kwargs or "vfio_dir" in kwargs:
-                    return original(*args, **kwargs)
-                return probe(*args, **kwargs)
+                return original(*args, **kwargs) if args or kwargs else probe()
 
             setattr(backend, name, scan)
 
         patch_probe("get_tpu_device_count", _tenstorrent_device_count)
         patch_probe("get_visible_tpu_device_count", _visible_device_count)
-        patch_probe("get_tpu_topology", _tenstorrent_topology, positional=1)
         patch_probe("get_tpu_spec", lambda: _BLACKHOLE if _tenstorrent_device_count() else None)
     else:  # torch_tpu 0.2.0
         module.get_tpu_device_count = _tenstorrent_device_count

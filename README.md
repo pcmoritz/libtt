@@ -101,9 +101,8 @@ plugin wheel:
 bazel test //tests:torch_tpu_smoke_tests --test_output=streamed
 ```
 
-Run the full suite against the torch_tpu 0.3.0 wheel from PyPI. Bazel pins
-the [matching test sources](https://github.com/google-pytorch/torch_tpu/tree/d02fa5d4c821843ed8a4a47e79a6b0e6d03b45c8)
-from the upstream release branch.
+Run all of torch_tpu's tests, from its 0.3.0 release branch with the matching
+wheel from PyPI:
 
 ```bash
 bazel test //tests:torch_tpu_test_suite \
@@ -113,13 +112,11 @@ bazel test //tests:torch_tpu_test_suite \
 ```
 
 Each test file runs in its own pytest process, with its log and JUnit XML in
-`bazel-testlogs/tests/torch_tpu_test_suite/test.outputs/`. A local patch restores
-CPU references for the op tests using torch_tpu's sample generator, with a
-default of three samples per op and dtype. The runner omits five upstream files
-that depend on torchcomms, TSL profiler protos or the internal TorchTitan
-SimpleFSDP test setup.
-
-Use `--test_arg` to select files or directories and pass options to pytest.
+`bazel-testlogs/tests/torch_tpu_test_suite/test.outputs/`. The op tests compare
+with CPU instead of GPU golden files, on three samples per op and dtype. Five
+files are left out because they need torchcomms, TSL protos or TorchTitan's
+internal SimpleFSDP test setup. Select test files or directories with
+`--test_arg`. Other arguments go to pytest.
 
 ```bash
 bazel test //tests:torch_tpu_test_suite --test_arg=tests/compile --test_arg=-x
@@ -129,11 +126,10 @@ Bazel gives tests a fresh home directory, so tt-metal rebuilds its kernel cache
 in every run. Add `--test_env=TT_METAL_CACHE=$HOME/.cache` to reuse
 `~/.cache/tt-metal-cache` instead.
 
-The previous baseline (November 2026, libtt v0.2.1, torch_tpu 0.2.0, one
-Blackhole p150a) took about an hour and a half. **115 of 200 files passed,
-with 7324 tests passed, 1677 failed, 14 errors, 242 skipped and 13099 subtests
-passed.** Most failures involved multiple devices, TPU-only features or
-dynamic shapes.
+Baseline (November 2026, v0.2.1, torch_tpu 0.2.0, one Blackhole p150a): **115 of 200 files
+passed; 7324 passed, 1677 failed, 14 errors, 242 skipped, 13099 subtests
+passed**, in about an hour and a half. Most failures are multi-device,
+TPU-only or dynamic-shape tests.
 
 ## libtt tests
 

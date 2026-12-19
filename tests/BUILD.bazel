@@ -56,10 +56,12 @@ TORCH_TPU_TEST_ARGS = PLUGIN_TEST_ARGS + [
     # stack traces in the error messages.
     "--env=*errors_test.py:TORCH_TPU_ENABLE_DEBUG_CHECKS=1",
     "--env=*errors_test.py:TORCH_SHOW_CPP_STACKTRACES=0",
-    # Upstream's open source build omits the torchcomms and TorchTitan
-    # SimpleFSDP tests. The profiler tests need TSL protos built from source.
+    # torchcomms isn't on PyPI (torch_tpu's open source build leaves these out
+    # too), and the profiler tests import tsl's protos, which torch_tpu builds
+    # from the tsl repository and no package provides.
     "--exclude=tests/distributed/torchcomm_multi_tpu_test.py",
     "--exclude=tests/distributed/torchcomm_tpu_test.py",
+    # TorchTitan SimpleFSDP is only available in the internal build.
     "--exclude=tests/optimizers/distributed_single_trace_trainer_test.py",
     "--exclude=tests/profiler/profiler_api_test.py",
     "--exclude=tests/profiler/profiler_integration_test.py",

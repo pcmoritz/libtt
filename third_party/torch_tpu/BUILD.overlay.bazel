@@ -1,8 +1,8 @@
 package(default_visibility = ["//visibility:public"])
 
 # The tests import `tests`, `src` and `examples` from the repository root, the
-# module registry reads model configurations from `perflab`, and the API and
-# Markdown tests scan the docs. The C++ linters scan csrc.
+# module registry reads model configurations from `perflab`, and the API tests
+# read the public API listing and scan the docs. The C++ linters scan csrc.
 filegroup(
     name = "torch_tpu_tests",
     srcs = glob([
