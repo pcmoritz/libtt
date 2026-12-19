@@ -7,13 +7,14 @@ filegroup(
     name = "torch_tpu_tests",
     srcs = glob([
         "csrc/**",
+        "docs/**/*.md",
         "docs/notebooks/**",
         "docs/source/**",
         "examples/**",
         "perflab/**",
         "src/**",
         "tests/**",
-    ]) + ["docs/markdown/public_apis.md"],
+    ]),
 )
 
 filegroup(

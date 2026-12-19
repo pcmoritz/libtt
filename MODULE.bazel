@@ -25,6 +25,9 @@ pip.parse(
     requirements_lock = "//:requirements-jax-tests.txt",
 )
 pip.parse(
+    # Making torch_tpu/csrc a Python package causes the API scanner to
+    # import shared libraries built for other versions of PyTorch.
+    enable_implicit_namespace_pkgs = True,
     extra_pip_args = ["--extra-index-url=https://download.pytorch.org/whl/cpu"],
     hub_name = "torch_tpu_test_pip",
     python_version = "3.13",
@@ -81,6 +84,7 @@ http_archive(
     ],
 )
 
+# torch_tpu 0.3.0 was published from release/0.3.0 without a Git tag.
 http_archive(
     name = "torch_tpu_src",
     build_file = "//third_party/torch_tpu:BUILD.overlay.bazel",
@@ -90,13 +94,14 @@ http_archive(
         "rm REPO.bazel",
     ],
     patches = [
+        "//third_party/torch_tpu:cpu_goldens.patch",
         "//third_party/torch_tpu:subprocess_test_main_module.patch",
         "//third_party/torch_tpu:float8_matmul_references.patch",
     ],
-    sha256 = "a2b630a5a7ae1fbb27aac732f16a14f60173b6e927711dca5b91259052a1b81f",
-    strip_prefix = "torch_tpu-0.2.0",
+    sha256 = "4393551020973318c7c9791c142ac0b8d4abb77bf40e2f29437f43ca16284069",
+    strip_prefix = "torch_tpu-d02fa5d4c821843ed8a4a47e79a6b0e6d03b45c8",
     urls = [
-        "https://github.com/google-pytorch/torch_tpu/archive/refs/tags/v0.2.0.tar.gz",
+        "https://github.com/google-pytorch/torch_tpu/archive/d02fa5d4c821843ed8a4a47e79a6b0e6d03b45c8.tar.gz",
     ],
 )
 

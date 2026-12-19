@@ -29,8 +29,25 @@ import pathlib
 import sys
 
 _HARDWARE_MODULE = "torch_tpu._internal.utils.hardware"
-# Each Blackhole chip has 32 GB of GDDR6.
-_BLACKHOLE_DRAM_BYTES = 32 * 1024**3
+
+
+class _BlackholeSpec:
+    """The fields torch_tpu 0.3 reads to build torch.tpu.get_device_properties()."""
+
+    name = "Tenstorrent Blackhole"
+    devices_per_chip = 1
+    hbm_bytes_per_chip = hbm_bytes_per_device = 32 * 1024**3  # GDDR6
+    sparse_core_spec = None
+    version = None  # No corresponding TPU generation.
+    bf16_flops_per_chip = bf16_flops_per_device = 0  # Unknown.
+
+    @staticmethod
+    def topology(world_size: int | None = None) -> tuple[int, int, int]:
+        count = world_size if world_size is not None else _tenstorrent_device_count()
+        return count, 1, 1
+
+
+_BLACKHOLE = _BlackholeSpec()
 
 
 def _tenstorrent_device_count() -> int:
@@ -40,16 +57,42 @@ def _tenstorrent_device_count() -> int:
         return 0
 
 
+def _visible_device_count() -> int:
+    count = _tenstorrent_device_count()
+    # Like torch_tpu, cap the count only for a valid list of device indices.
+    indices = os.environ.get("TPU_VISIBLE_DEVICES", "").split(",")
+    if all(index.strip().isdecimal() for index in indices):
+        return min(count, len(indices))
+    return count
+
+
 def _tenstorrent_topology(world_size: int | None = None) -> str | None:
     count = world_size if world_size is not None else _tenstorrent_device_count()
     return f"{count},1,1" if count else None
 
 
 def _patch_hardware(module):
-    module.get_tpu_device_count = _tenstorrent_device_count
-    module.get_tpu_topology = _tenstorrent_topology
-    module.get_tpu_device_name = lambda: "Tenstorrent Blackhole"
-    module.get_hbm_bytes_per_device = lambda: _BLACKHOLE_DRAM_BYTES
+    if hasattr(module, "_hardware_backend"):
+        # In 0.3, preserve native scans of explicitly supplied PCI/VFIO paths.
+        backend = module._hardware_backend
+
+        def patch_probe(name, probe):
+            original = getattr(backend, name)
+
+            def scan(*args, **kwargs):
+                return original(*args, **kwargs) if args or kwargs else probe()
+
+            setattr(backend, name, scan)
+
+        patch_probe("get_tpu_device_count", _tenstorrent_device_count)
+        patch_probe("get_visible_tpu_device_count", _visible_device_count)
+        patch_probe("get_tpu_spec", lambda: _BLACKHOLE if _tenstorrent_device_count() else None)
+    else:  # torch_tpu 0.2.0
+        module.get_tpu_device_count = _tenstorrent_device_count
+        module.get_tpu_topology = _tenstorrent_topology
+        module.get_tpu_device_name = lambda: _BLACKHOLE.name
+        module.get_hbm_bytes_per_device = lambda: _BLACKHOLE.hbm_bytes_per_device
+
     # torch_tpu imports torch before its hardware module.
     import torch
 
