@@ -1,9 +1,34 @@
 diff --git a/stablehlo/transforms/StablehloComplexMathExpander.cpp b/stablehlo/transforms/StablehloComplexMathExpander.cpp
 --- a/stablehlo/transforms/StablehloComplexMathExpander.cpp
 +++ b/stablehlo/transforms/StablehloComplexMathExpander.cpp
-@@ -27,3 +27,40 @@
-+// Expand complex powers here so the existing log and exp patterns handle
-+// the principal branch before complex tensors become pairs of real values.
+@@ -13,1 +13,3 @@
++#include <complex>
++#include <limits>
+ #include <utility>
+@@ -41,3 +43,98 @@
++// Look through the scalar broadcasts and conversions used by pow.
++static bool isKnownReal(Value exponent) {
++  while (isa<ComplexType>(getElementTypeOrSelf(exponent))) {
++    Operation *op = exponent.getDefiningOp();
++    if (isa_and_nonnull<BroadcastInDimOp, ReshapeOp, ConvertOp>(op)) {
++      exponent = op->getOperand(0);
++      continue;
++    }
++    auto constant = dyn_cast_if_present<ConstantOp>(op);
++    if (!constant) return false;
++    auto values = dyn_cast<DenseElementsAttr>(constant.getValue());
++    if (!values) return false;
++    using Complex = std::complex<APFloat>;
++    if (values.isSplat())
++      return values.getSplatValue<Complex>().imag().isZero();
++    return llvm::all_of(values.getValues<Complex>(),
++                        [](Complex z) { return z.imag().isZero(); });
++  }
++  return true;
++}
++
++// Use the polar form from XLA's expand_xtile_complex_ops.cc. For z = r*e^(i*t)
++// and w = c + i*d, z^w has magnitude r^c * exp(-d*t) and phase c*t + d*log(r).
 +struct ExpandComplexPow : OpRewritePattern<PowOp> {
 +  using OpRewritePattern::OpRewritePattern;
 +
@@ -13,36 +38,73 @@ diff --git a/stablehlo/transforms/StablehloComplexMathExpander.cpp b/stablehlo/t
 +    if (!isa<ComplexType>(getElementTypeOrSelf(base))) return failure();
 +
 +    Location loc = op.getLoc();
-+    Value log = rewriter.create<LogOp>(loc, base);
-+    Value product = rewriter.create<MulOp>(loc, exponent, log);
-+    Value result = rewriter.create<ExpOp>(loc, product);
++    Value a = rewriter.create<RealOp>(loc, base);
++    Value b = rewriter.create<ImagOp>(loc, base);
++    Value c = rewriter.create<RealOp>(loc, exponent);
++    Value radius = rewriter.create<AbsOp>(loc, base);
++    Value angle = rewriter.create<Atan2Op>(loc, b, a);
++    Value power = rewriter.create<PowOp>(loc, radius, c);
++    Value scale = power;
++    Value phase = rewriter.create<MulOp>(loc, c, angle);
++    Value d;
++    if (!isKnownReal(exponent)) {
++      d = rewriter.create<ImagOp>(loc, exponent);
++      Value negD = rewriter.create<NegOp>(loc, d);
++      Value decay = rewriter.create<MulOp>(loc, negD, angle);
++      Value factor = rewriter.create<ExpOp>(loc, decay);
++      scale = rewriter.create<MulOp>(loc, power, factor);
++      Value log = rewriter.create<LogOp>(loc, radius);
++      Value offset = rewriter.create<MulOp>(loc, d, log);
++      phase = rewriter.create<AddOp>(loc, phase, offset);
++    }
++    Value cosine = rewriter.create<CosineOp>(loc, phase);
++    Value sine = rewriter.create<SineOp>(loc, phase);
++    Value real = rewriter.create<MulOp>(loc, scale, cosine);
++    Value imag = rewriter.create<MulOp>(loc, scale, sine);
 +
-+    // log(0) has an infinite real part. Avoid 0 * infinity for positive
-+    // real exponents, and preserve the identities z^0 = 1 and z^1 = z.
-+    auto eq = [&](Value a, Value b) -> Value {
-+      return rewriter.create<CompareOp>(loc, a, b, ComparisonDirection::EQ);
++    auto eq = [&](Value x, Value y) -> Value {
++      return rewriter.create<CompareOp>(loc, x, y, ComparisonDirection::EQ);
 +    };
 +    Value zero = getConstantLike(rewriter, loc, 0.0, base);
 +    Value one = getConstantLike(rewriter, loc, 1.0, base);
-+    Value real = rewriter.create<RealOp>(loc, exponent);
-+    Value imag = rewriter.create<ImagOp>(loc, exponent);
-+    Value realZero = getConstantLike(rewriter, loc, 0.0, real);
-+    Value positive = rewriter.create<CompareOp>(loc, real, realZero,
++    Value realZero = getConstantLike(rewriter, loc, 0.0, a);
++    Value positive = rewriter.create<CompareOp>(loc, c, realZero,
 +                                               ComparisonDirection::GT);
-+    Value positiveReal =
-+        rewriter.create<AndOp>(loc, positive, eq(imag, realZero));
-+    Value zeroResult = rewriter.create<AndOp>(loc, eq(base, zero), positiveReal);
-+    result = rewriter.create<SelectOp>(loc, zeroResult, zero, result);
-+    result = rewriter.create<SelectOp>(loc, eq(exponent, one), base, result);
-+    rewriter.replaceOpWithNewOp<SelectOp>(op, eq(exponent, zero), one, result);
++
++    // Keep a real result on the positive real axis, even when r^c overflows.
++    // Device pow treats +inf as 2^128, so handle that base explicitly.
++    Value inf = getConstantLikeInfValue(rewriter, loc, a, false);
++    Value infPower = rewriter.create<SelectOp>(loc, positive, inf, realZero);
++    Value axisPower =
++        rewriter.create<SelectOp>(loc, eq(a, inf), infPower, power);
++    Value axis = rewriter.create<CompareOp>(loc, a, realZero,
++                                           ComparisonDirection::GT);
++    axis = rewriter.create<AndOp>(loc, axis, eq(b, realZero));
++    if (d) axis = rewriter.create<AndOp>(loc, axis, eq(d, realZero));
++    axis = rewriter.create<AndOp>(loc, axis, eq(c, c));  // Exclude NaN.
++    real = rewriter.create<SelectOp>(loc, axis, axisPower, real);
++    imag = rewriter.create<SelectOp>(loc, axis, realZero, imag);
++
++    // At zero, skipping d * log(r) would turn 0^(-1) into inf + NaN*i.
++    Value nan = getConstantLike(rewriter, loc,
++                                std::numeric_limits<double>::quiet_NaN(), a);
++    Value atZero = rewriter.create<SelectOp>(loc, positive, realZero, nan);
++    Value isZero = eq(radius, realZero);
++    real = rewriter.create<SelectOp>(loc, isZero, atZero, real);
++    imag = rewriter.create<SelectOp>(loc, isZero, atZero, imag);
++    Value result = rewriter.create<ComplexOp>(loc, real, imag);
++
++    Value isOne = rewriter.create<OrOp>(loc, eq(exponent, zero), eq(base, one));
++    result = rewriter.create<SelectOp>(loc, isOne, one, result);
++    rewriter.replaceOpWithNewOp<SelectOp>(op, eq(exponent, one), base, result);
 +    return success();
 +  }
 +};
 +
- static Value getConstantLikeMaxFiniteValue(OpBuilder &b, Location loc,
-                                            Value val) {
-   auto ty = cast<FloatType>(getElementTypeOrSelf(val.getType()));
-@@ -79,4 +116,5 @@
+ //===----------------------------------------------------------------------===//
+ // Pass
+ //===----------------------------------------------------------------------===//
+@@ -79,4 +176,5 @@
  void populateStablehloComplexMathExpanderPatterns(MLIRContext *context,
                                                    RewritePatternSet *patterns) {
 +  patterns->add<ExpandComplexPow>(context);
