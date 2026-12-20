@@ -10,19 +10,21 @@ from jax_plugins.libtt import sglang_tpu_kernels
 
 
 @pytest.mark.parametrize(
-    "q_lens,kv_lens,tokens,window,columns",
+    "q_lens,kv_lens,tokens,window,columns,q_scale,read_pages",
     [
         # A short prompt with a window wider than its page table.
-        ([60], [101], 64, 256, 4),
+        ([60], [101], 64, 256, 4, None, 4),
         # Distinct prefixes, an inactive sequence, and padding after the live tokens.
-        ([39, 58, 0], [983, 69, 0], 128, 128, 16),
+        ([39, 58, 0], [983, 69, 0], 128, 128, 16, None, 5),
         # The oldest visible key falls on the last row of a page.
-        ([64], [382], 64, 128, 8),
+        ([64], [382], 64, 128, 8, None, 4),
         # Glimmer 1.5 TP4. A partial final page with a long prefix.
-        ([256, 0], [8191, 0], 256, 2048, 161),
+        ([256, 0], [8191, 0], 256, 2048, 161, None, 37),
+        # Query scaling takes the gather path even for a small batch.
+        ([5, 0], [8191, 0], 8, 2048, 161, 1.0, 34),
     ],
 )
-def test_sliding_prefill(q_lens, kv_lens, tokens, window, columns):
+def test_sliding_prefill(q_lens, kv_lens, tokens, window, columns, q_scale, read_pages):
     heads, dim, page = 8, 128, 64
     seqs = len(q_lens)
     rng = np.random.default_rng(15)
@@ -48,7 +50,7 @@ def test_sliding_prefill(q_lens, kv_lens, tokens, window, columns):
     def run(cache, q, k, v, lens, indices, cu):
         return attention(
             q, k, v, cache, lens, indices, cu, cu, jnp.array([0, active, active], jnp.int32),
-            None, sm_scale=scale, sliding_window=window,
+            None, sm_scale=scale, sliding_window=window, q_scale=q_scale,
         )
 
     expected = cache.copy()
@@ -57,9 +59,15 @@ def test_sliding_prefill(q_lens, kv_lens, tokens, window, columns):
         sl = slice(cu[s], cu[s + 1])
         expected[table[s, rows // page], 0, rows % page] = np.concatenate((k[sl, 0], v[sl, 0]), axis=-1)
     device = jax.devices("tt")[0]
-    out, actual = jax.jit(run, donate_argnums=0)(
-        *[jax.device_put(x, device) for x in (cache, q, k, v, lens, table.ravel(), cu)]
-    )
+    args = [jax.device_put(x, device) for x in (cache, q, k, v, lens, table.ravel(), cu)]
+    lowered = jax.jit(run, donate_argnums=0).lower(*args)
+    # The numerical result alone cannot tell whether the gather was trimmed.
+    ir = lowered.as_text()
+    assert f"tensor<{seqs}x{read_pages}x1x{page}x{2 * dim}xbf16>" in ir
+    update = next(line for line in ir.splitlines() if "@tt.paged_update_cache" in line)
+    users = min(tokens, sglang_tpu_kernels.MAX_UPDATE_USERS)
+    assert f"tensor<{users}x{columns}xi32>" in update
+    out, actual = lowered.compile()(*args)
     np.testing.assert_array_equal(np.asarray(actual), expected)
     out = np.asarray(out).astype(np.float32)
     for s, length in enumerate(kv_lens):

@@ -107,22 +107,6 @@ def _ragged_paged_attention(module):
         live = (seq < num_seqs) & (token < q_end) & (position >= 0)
         table = page_indices.reshape(seqs, pages_per_seq)
 
-        # Sliding-window prefill scores every key in the table. Restrict it
-        # to pages covering all queries and their lookback, including a
-        # possible partial first page. Rebase positions by whole pages so
-        # the cache update still writes exactly the original physical slots.
-        if sliding_window is not None and causal and tokens > max(seqs, MAX_DECODE_USERS):
-            span = tokens + sliding_window - 1
-            keep = (span + 2 * (page_size - 1)) // page_size
-            if keep < pages_per_seq:
-                end = (kv_lens + page_size - 1) // page_size
-                first = jnp.clip(end - keep, 0, pages_per_seq - keep)
-                start = jnp.arange(seqs, dtype=jnp.int32) * pages_per_seq + first
-                columns = start[:, None] + jnp.arange(keep, dtype=jnp.int32)
-                table = page_indices[columns]
-                position = position - first[seq] * page_size
-                pages_per_seq = keep
-
         # Write each token's keys and values to its page slot, then read every
         # sequence's pages as [seqs, pages_per_seq, kv_heads, page_size, head_dim].
         pad = ((0, 0), (0, cache_heads - kv_heads), (0, cache_head_dim - head_dim))
@@ -200,6 +184,17 @@ def _ragged_paged_attention(module):
                 sm_scale,
             )
             return out.astype(out_dtype or queries.dtype), cache
+
+        # Gather only the query chunk and its lookback. Allow for the first
+        # key to start partway through a page, then round up to whole pages.
+        if sliding_window is not None and causal:
+            keep = (tokens + sliding_window - 1 + 2 * (page_size - 1)) // page_size
+            if keep < pages_per_seq:
+                first = jnp.clip(-(-kv_lens // page_size) - keep, 0, pages_per_seq - keep)
+                columns = jnp.arange(seqs, dtype=jnp.int32) * pages_per_seq + first
+                table = page_indices[columns[:, None] + jnp.arange(keep, dtype=jnp.int32)]
+                position = position - first[seq] * page_size
+                pages_per_seq = keep
         context = cache[table]
         k = context[:, :, :kv_heads, :, :head_dim]
         v = context[:, :, :kv_heads, :, cache_head_dim : cache_head_dim + head_dim]
