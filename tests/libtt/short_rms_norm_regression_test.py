@@ -36,7 +36,9 @@ def test_rms_norm_precision(level, dtype, width, tmp_path):
         assert "xbf16" not in ir  # A fused norm can still narrow the weight.
 
 
-@pytest.mark.parametrize("shape", [(8193, 19), (8193, 97), (64, 4096), (65, 8193)])
+@pytest.mark.parametrize(
+    "shape", [(8193, 19), (8193, 97), (64, 4096), (65, 4096), (256, 8192), (65, 8193)]
+)
 def test_rms_norm_without_weight(shape, tmp_path):
     # Exercise the partial tile mask, scale reuse and an epsilon-dominated row.
     x = np.random.default_rng(0).normal(size=shape).astype(np.float32)

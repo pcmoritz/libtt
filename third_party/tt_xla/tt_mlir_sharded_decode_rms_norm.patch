@@ -12,7 +12,7 @@ diff --git a/runtime/lib/ttnn/operations/normalization/rms_norm.cpp b/runtime/li
  #include "tt/runtime/detail/ttnn/operations/utils.h"
  #include "tt/runtime/detail/ttnn/utils.h"
  
-@@ -36,14 +40,62 @@ void run(const ::tt::target::ttnn::RMSNormOp *op, ProgramContext &context) {
+@@ -36,14 +40,80 @@ void run(const ::tt::target::ttnn::RMSNormOp *op, ProgramContext &context) {
          utils::createDeviceComputeKernelConfig(op->compute_config());
    }
  
@@ -32,10 +32,12 @@ diff --git a/runtime/lib/ttnn/operations/normalization/rms_norm.cpp b/runtime/li
 +    const uint32_t shardRows =
 +        fp32 && width % (32 * tt::constants::TILE_WIDTH) == 0 ? 4 : 2;
 +    const uint32_t shardCores = 8 * shardRows;
-+    useShardedRMSNorm =
++    const bool canShard =
 +        !input.is_sharded() && input.layout() == ::ttnn::Layout::TILE &&
 +        input.storage_type() == ::ttnn::StorageType::DEVICE &&
-+        width >= (fp32 ? 512u : 2048u) && rows <= 64 &&
++        width >= (fp32 ? 512u : 2048u);
++    useShardedRMSNorm =
++        canShard && rows <= 64 &&
 +        width % (shardCores * tt::constants::TILE_WIDTH) == 0;
 +    if (useShardedRMSNorm) {
 +      if (inputShape.rank() > 2) {
@@ -57,6 +59,22 @@ diff --git a/runtime/lib/ttnn/operations/normalization/rms_norm.cpp b/runtime/li
 +      programConfig = ::ttnn::prim::create_layernorm_program_config(
 +          rmsInput.shard_spec(), rmsInput.tensor_spec().tile().get_height(),
 +          rmsInput.tensor_spec().tile().get_width());
++    } else if (canShard && fp32 && rows > 64 && rows <= 256 &&
++               width <= 8192 && width % (8 * tt::constants::TILE_WIDTH) == 0 &&
++               (!memoryConfig || !memoryConfig->is_sharded())) {
++      // One tile row per row of eight cores bounds L1 use as the batch
++      // grows. TTNN reads and writes the interleaved tensors directly.
++      const auto grid = input.device()->compute_with_storage_grid_size();
++      const auto shape = input.tensor_spec().physical_shape();
++      if (grid.x >= 8 && shape.width() == width &&
++          shape.height() <= grid.y * tt::constants::TILE_HEIGHT) {
++        programConfig = ::ttnn::prim::LayerNormShardedMultiCoreProgramConfig{
++            .compute_with_storage_grid_size = grid,
++            .subblock_w = 1,
++            .block_h = 1,
++            .block_w = width / (8 * tt::constants::TILE_WIDTH),
++            .inplace = false};
++      }
 +    }
 +  }
 +
