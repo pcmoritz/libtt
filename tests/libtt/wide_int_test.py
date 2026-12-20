@@ -346,6 +346,94 @@ def test_scatter_set(dtype):
     assert_same(run(lambda a, i: a.at[i].set(a[:2]), x, idx), want)
 
 
+@pytest.mark.parametrize("minimum", [True, False])
+@pytest.mark.parametrize("start", [0, 1])
+def test_scatter_extrema(minimum, start, tmp_path):
+    # Empty bags keep the identity, even when it is also used to mask updates.
+    identity = np.iinfo(np.int64).max if minimum else np.iinfo(np.int64).min
+    rows = np.array([1, 1, 2], np.int64)
+    updates = np.array(
+        [[2**32, -1, 2**31 - 1], [1, -(2**32), 2**31], [identity, 2**40, -2**40]], np.int64
+    )[:, start:]
+
+    def f(i, x):
+        dest = jnp.full((3, 3), identity, dtype=jnp.int64).at[i, start:]
+        values = dest.min(x) if minimum else dest.max(x)
+        return values, jnp.where(values == identity, 0, values)
+
+    expected = np.full((3, 3), identity, np.int64)
+    (np.minimum if minimum else np.maximum).at(expected, (rows, slice(start, None)), updates)
+    with jax.enable_x64(True):
+        compiled = jax.jit(f, compiler_options={"export_path": str(tmp_path)})
+        values, masked = compiled(*jax.device_put((rows, updates), jax.devices("tt")[0]))
+    assert_same(values, expected)
+    assert_same(masked, np.where(expected == identity, 0, expected))
+    assert_same(run(lambda i, x: f(i, x)[0].astype(jnp.int32), rows, updates), expected.astype(np.int32))
+
+    (ir,) = (tmp_path / "irs").glob("ttnn_[0-9]*.mlir")
+    program = ir.read_text()
+    assert '"ttnn.rows_scatter"' in program
+    assert '"ttnn.from_device"' not in program
+
+
+SCATTER_ROWS, SCATTER_COLUMNS = np.array([1, 3, 1]), np.array([4, 0, 4])
+
+
+@pytest.mark.parametrize(
+    "key",
+    [SCATTER_ROWS, (SCATTER_ROWS, slice(1, 3)), (slice(None), SCATTER_COLUMNS), (SCATTER_ROWS, SCATTER_COLUMNS)],
+    ids=["rows", "partial_rows", "columns", "elements"],
+)
+@pytest.mark.parametrize("minimum", [True, False], ids=["min", "max"])
+@pytest.mark.parametrize("dtype", [np.int64, np.uint64])
+def test_scatter_min_max(dtype, minimum, key):
+    # torch_tpu's embedding bags scatter into the identity, then replace what is left of it with 0.
+    identity = dtype(np.iinfo(dtype).max if minimum else np.iinfo(dtype).min)
+    x = np.full((4, 5), identity)
+    x[3] = BIG[3, :5].view(dtype)
+    updates = BIG.view(dtype).flat[: x[key].size].reshape(x[key].shape)
+
+    def scatter(a, u):
+        return a.at[key].min(u) if minimum else a.at[key].max(u)
+
+    def f(a, u):
+        y, bags = scatter(a, u), scatter(jnp.full(a.shape, identity), u)
+        return y, y.astype(jnp.int32), jnp.where(bags == identity, 0, bags)
+
+    def reference(a):
+        (np.minimum if minimum else np.maximum).at(a, key, updates)
+        return a
+
+    want, bags = reference(x.copy()), reference(np.full(x.shape, identity))
+    got = run(f, x, updates)
+    for g, w in zip(got, (want, want.astype(np.int32), np.where(bags == identity, dtype(0), bags))):
+        assert_same(g, w)
+
+
+def test_scatter_min_scalar():
+    x, update = np.array(1 << 40, np.int64), np.array(-(1 << 40), np.int64)
+    assert_same(run(lambda a, u: a.at[()].min(u), x, update), update)
+
+
+@pytest.mark.parametrize("index_dtype", [np.int64, np.uint64])
+def test_scatter_min_permutes(index_dtype):
+    # A batch dimension in the middle and leading update windows: both are permuted to whole rows and back.
+    x = BIG[:, :30].reshape(4, 2, 15)
+    updates = BIG.flat[40:130].reshape(15, 2, 3)
+    rows = np.array([[1, 3, 1], [0, 2, 0]], index_dtype)
+    dims = jax.lax.ScatterDimensionNumbers(
+        update_window_dims=(0,),
+        inserted_window_dims=(0,),
+        scatter_dims_to_operand_dims=(0,),
+        operand_batching_dims=(1,),
+        scatter_indices_batching_dims=(0,),
+    )
+    want = x.copy()
+    for batch in range(2):
+        np.minimum.at(want[:, batch], rows[batch], updates[:, batch].T)
+    assert_same(run(lambda a, i, u: jax.lax.scatter_min(a, i[..., None], u, dims), x, rows, updates), want)
+
+
 def _dus(a, u, i, j):
     out = a.copy()
     out[i : i + u.shape[0], j : j + u.shape[1]] = u

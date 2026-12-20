@@ -20,6 +20,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/dataflow_buffer.h"
@@ -95,6 +96,8 @@ enum ElemKind : uint32_t {
     kU16 = 7,
     kI8 = 8,
     kU8 = 9,
+    kI64 = 10,
+    kU64 = 11,
 };
 
 enum ReduceKind : uint32_t { kNone = 0, kAdd = 1, kMul = 2, kMax = 3, kMin = 4 };
@@ -249,6 +252,13 @@ __attribute__((noinline)) void reduce_rows(uint32_t cur_addr, uint32_t upd_addr,
         auto* upd = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(upd_addr);
         for (uint32_t i = 0; i < count; ++i) {
             cur[i] = f32_to_f16(reduce_f32<kReduce>(f16_to_f32(cur[i]), f16_to_f32(upd[i])));
+        }
+    } else if constexpr (kElem == kI64 || kElem == kU64) {
+        using T = std::conditional_t<kElem == kI64, int64_t, uint64_t>;
+        auto* cur = reinterpret_cast<volatile tt_l1_ptr T*>(cur_addr);
+        auto* upd = reinterpret_cast<volatile tt_l1_ptr T*>(upd_addr);
+        for (uint32_t i = 0; i < count; ++i) {
+            cur[i] = reduce_int<T, uint64_t, kReduce>(cur[i], upd[i]);
         }
     } else if constexpr (kElem == kI32) {
         auto* cur = reinterpret_cast<volatile tt_l1_ptr int32_t*>(cur_addr);
