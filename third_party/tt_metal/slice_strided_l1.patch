@@ -1,0 +1,53 @@
+diff --git ttnn/cpp/ttnn/operations/data_movement/slice/device/slice_program_factory_rm_stride.cpp ttnn/cpp/ttnn/operations/data_movement/slice/device/slice_program_factory_rm_stride.cpp
+--- ttnn/cpp/ttnn/operations/data_movement/slice/device/slice_program_factory_rm_stride.cpp
++++ ttnn/cpp/ttnn/operations/data_movement/slice/device/slice_program_factory_rm_stride.cpp
+@@ -33,6 +33,11 @@
+     uint32_t element_size = input_tensor.element_size();
+
+-    // Calculate total output rows based on tensor rank
+-    uint32_t total_output_rows = output_shape.volume() / output_shape[-1];
++    // Split wide rows into independent chunks. Bound the input span even
++    // for large strides, and distribute a single wide row across cores.
++    constexpr uint32_t chunk_bytes = 8192;
++    const bool chunked = input_shape[-1] > chunk_bytes / element_size;
++    const uint32_t chunk_cols = std::max(1u, chunk_bytes / element_size / args.step[-1]);
++    const uint32_t chunks_per_row = chunked ? tt::div_up(output_shape[-1], chunk_cols) : 1;
++    uint32_t total_output_rows = (output_shape.volume() / output_shape[-1]) * chunks_per_row;
+
+     auto compute_with_storage_grid_size = device->compute_with_storage_grid_size();
+@@ -45,5 +50,8 @@
+     std::string reader_kernel_path;
+     std::string writer_kernel_path;
+-    if (input_shape.rank() <= 4) {
++    if (chunked) {
++        reader_kernel_path = writer_kernel_path =
++            "ttnn/cpp/ttnn/operations/data_movement/slice/device/kernels/dataflow/strided_slice_chunks.cpp";
++    } else if (input_shape.rank() <= 4) {
+         reader_kernel_path =
+             "ttnn/cpp/ttnn/operations/data_movement/slice/device/kernels/dataflow/reader_multicore_slice_4d.cpp";
+@@ -70,9 +78,10 @@
+
+     const uint32_t tensor_rank = input_shape.rank();
+-    const bool using_4d_kernels = input_shape.rank() <= 4;
++    const bool using_4d_kernels = !chunked && input_shape.rank() <= 4;
+
+     DataflowBufferSpec dfb_in{
+         .unique_id = STRIDE_IN,
+-        .entry_size = dfb_entry_size_aligned,
++        // Leave room to align the input read and the compacted output independently.
++        .entry_size = chunked ? chunk_bytes + 2 * alignment : dfb_entry_size_aligned,
+         .num_entries = 2,
+         .data_format_metadata = dfb_data_format,
+@@ -174,4 +183,12 @@
+     };
+
++    if (chunked) {
++        reader.compiler_options.defines = {{"SLICE_READER", "1"}};
++        for (auto* kernel : {&reader, &writer}) {
++            kernel->compile_time_args.emplace("chunk_cols", chunk_cols);
++            kernel->compile_time_args.emplace("alignment", alignment);
++        }
++    }
++
+     // Calculate runtime arguments
+     uint32_t base_rows_per_core = total_output_rows / num_cores;
