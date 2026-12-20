@@ -1,4 +1,9 @@
+// SPDX-FileCopyrightText: © 2026 libtt authors
 // SPDX-License-Identifier: Apache-2.0
+//
+// Sharded FP32 RMSNorm. Each core sums squares over its own columns.
+// The reduction workers combine those sums before computing the inverse
+// RMS that all shards of a row use for normalization.
 
 #include "rms_norm_fp32.inc"
 
