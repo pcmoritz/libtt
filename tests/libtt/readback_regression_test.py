@@ -1,7 +1,7 @@
 """Reading device results back gives their exact values.
 
-Results are untilized on the device before they are read, as on other
-architectures, instead of being read tile by tile and untilized on the host.
+Complete tiles can be unpacked directly into the host destination.
+Padded tensors are still untilized on device.
 """
 
 import jax
@@ -24,7 +24,7 @@ def _values(dtype, shape, rng):
 
 
 @pytest.mark.parametrize("dtype", [np.float32, jnp.bfloat16, np.float16, np.int32, np.uint32, np.uint16, np.uint8])
-@pytest.mark.parametrize("shape", [(1,), (7, 1000), (3, 5, 33), (6, 248320)])
+@pytest.mark.parametrize("shape", [(1,), (7, 1000), (3, 5, 33), (6, 248320), (96, 64, 2)])
 def test_readback_is_exact(dtype, shape):
     dtype = np.dtype(dtype)
     x = _values(dtype, shape, np.random.default_rng(0))
