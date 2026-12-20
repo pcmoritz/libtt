@@ -13,7 +13,7 @@ diff --git a/runtime/lib/ttnn/runtime.cpp b/runtime/lib/ttnn/runtime.cpp
    if (untilizeOnDevice) {
      // Quasar reimplements the op stack; the mainline device untilize reached
      // through ttnn::to_layout builds a DataMovementKernel and TT_FATALs there.
-@@ -1492,2 +1487,30 @@
+@@ -1492,2 +1487,28 @@
 +// Standard tiles store four faces in row-major order. Read the left and
 +// right faces together so each destination row is contiguous. The constant
 +// face size lets the compiler inline both copies.
@@ -22,12 +22,11 @@ diff --git a/runtime/lib/ttnn/runtime.cpp b/runtime/lib/ttnn/runtime.cpp
 +  constexpr size_t side = ::tt::constants::TILE_WIDTH;
 +  constexpr size_t face = ::tt::constants::FACE_WIDTH;
 +  constexpr size_t faceBytes = face * ElementBytes;
-+  const size_t width = t.logical_shape()[-1];
-+  const size_t rowBytes = width * ElementBytes;
-+  const size_t volume = t.logical_volume();
++  const size_t rowBytes = t.logical_shape()[-1] * ElementBytes;
 +  auto *out = static_cast<std::byte *>(dst);
++  const auto *end = out + t.logical_volume() * ElementBytes;
 +  auto *in = static_cast<const std::byte *>(src);
-+  for (size_t base = 0; base < volume; base += side * width) {
++  for (; out != end; out += side * rowBytes) {
 +    for (size_t x = 0; x < rowBytes; x += 2 * faceBytes) {
 +      for (size_t y = 0; y < side; y += face) {
 +        for (size_t i = 0; i < face; ++i) {
@@ -39,12 +38,11 @@ diff --git a/runtime/lib/ttnn/runtime.cpp b/runtime/lib/ttnn/runtime.cpp
 +        in += face * faceBytes;
 +      }
 +    }
-+    out += side * rowBytes;
 +  }
 +}
  void memcpy(void *dst, ::tt::runtime::Tensor src,
              std::optional<::tt::target::DataType> dstDataType) {
-@@ -1553,6 +1576,26 @@
+@@ -1553,6 +1574,26 @@
    // Handle direct copy without cast
    if (utils::isOnHost(srcTensor.storage_type())) {
      const void *srcPtr = utils::getRawHostDataPtr(srcTensor);
