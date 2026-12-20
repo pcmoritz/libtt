@@ -1,0 +1,46 @@
+diff --git a/tests/sparse_dense_matmul_test.py b/tests/sparse_dense_matmul_test.py
+--- a/tests/sparse_dense_matmul_test.py
++++ b/tests/sparse_dense_matmul_test.py
+@@ -26,4 +26,7 @@
+ import torch_tpu._internal.device_utils.annotations as tpu_annotations
+ from tests import op_testing
++
++# Host preprocessing uses a simulated SparseCore layout, even on devices without SparseCores.
++_HOST_SIMD_WIDTH = 8
+
+
+@@ -200,4 +203,5 @@
+         "global_device_count": 1,
+         "num_sc_per_device": 2,
++        "sc_simd_width": _HOST_SIMD_WIDTH,
+         "allow_id_dropping": True,
+     }
+@@ -231,5 +235,5 @@
+   def test_input_preprocessing_stats(self):
+     """Tests that preprocess_sparse_dense_matmul_input returns stats dict."""
+-    num_sc = torch.tpu.get_device_properties().sparse_cores_per_device
++    num_sc = 2
+     ids_per_sample = 5 * num_sc
+     val_f0 = torch.arange(ids_per_sample * num_sc, dtype=torch.int32)
+@@ -242,7 +246,5 @@
+         "global_device_count": 1,
+         "num_sc_per_device": num_sc,
+-        "sc_simd_width": (
+-            torch.tpu.get_device_properties().sparse_core_simd_width
+-        ),
++        "sc_simd_width": _HOST_SIMD_WIDTH,
+         "allow_id_dropping": True,
+     }
+@@ -378,5 +380,5 @@
+         global_device_count,
+         num_sc_per_device,
+-        torch.tpu.get_device_properties().sparse_core_simd_width,
++        _HOST_SIMD_WIDTH,
+         _get_hbm_word_size_in_4b(),  # hbm_word_size_in_4b
+         True,  # allow_id_dropping
+@@ -1769,4 +1771,5 @@
+         "global_device_count": 1,
+         "num_sc_per_device": 2,
++        "sc_simd_width": _HOST_SIMD_WIDTH,
+         "allow_id_dropping": True,
+     }

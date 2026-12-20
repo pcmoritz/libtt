@@ -97,6 +97,7 @@ http_archive(
         "//third_party/torch_tpu:cpu_goldens.patch",
         "//third_party/torch_tpu:subprocess_test_main_module.patch",
         "//third_party/torch_tpu:float8_matmul_references.patch",
+        "//third_party/torch_tpu:sparse_preprocessing.patch",
     ],
     sha256 = "4393551020973318c7c9791c142ac0b8d4abb77bf40e2f29437f43ca16284069",
     strip_prefix = "torch_tpu-d02fa5d4c821843ed8a4a47e79a6b0e6d03b45c8",
