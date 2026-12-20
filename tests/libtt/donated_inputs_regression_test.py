@@ -14,9 +14,6 @@ import pytest
 
 
 def _fourth_power(x):
-    # x is last used by the first product and y by the second, so a program
-    # that frees donated inputs holds two of x, y and the result at a time,
-    # and one that doesn't holds all three.
     y = x * x
     return y * y
 
@@ -27,6 +24,12 @@ def _small_integers():
 
 
 def test_donated_input_is_freed_after_its_last_use():
+    def update(x):
+        # The first multiply can reuse x. Minimum needs a new buffer, so
+        # the donated storage must be free before the final multiply.
+        y = jnp.minimum(x * x, 2.0)
+        return y * y
+
     device = jax.devices()[0]
     stats = device.memory_stats()
     free = stats["bytes_limit"] - stats["bytes_in_use"]
@@ -36,10 +39,10 @@ def test_donated_input_is_freed_after_its_last_use():
     # The value is an input: a program of constants keeps its result cached
     # (const-eval) and returns a copy, which would take another 40%.
     x = jax.jit(lambda v: jnp.full((rows, cols), v))(jnp.float32(1.5))
-    z = jax.jit(_fourth_power, donate_argnums=0)(x)
+    z = jax.jit(update, donate_argnums=0)(x)
     assert x.is_deleted()
     corner = jax.jit(lambda a: a[-32:, -32:])(z)
-    np.testing.assert_array_equal(np.asarray(corner), np.full((32, 32), 5.0625, np.float32))
+    np.testing.assert_array_equal(np.asarray(corner), np.full((32, 32), 4.0, np.float32))
 
 
 def test_donated_input_returned_unchanged_stays_valid():
@@ -63,6 +66,38 @@ def test_donating_an_input_that_another_array_shares_keeps_that_array():
     jax.block_until_ready(fills)
     np.testing.assert_array_equal(np.asarray(shared), expected)
     np.testing.assert_array_equal(np.asarray(powered), expected**4)
+
+
+def test_donated_input_with_live_reshape():
+    # The flattened result shares the input storage. The final subtraction
+    # cannot reuse it even when the original value has no more direct uses.
+    x = np.arange(64 * 128, dtype=np.float32).reshape(64, 128)
+    a = jax.device_put(x, jax.devices("tt")[0])
+    same, diff = jax.jit(lambda v: (v.reshape(2, 32, 128), 1 - v), donate_argnums=0)(a)
+    np.testing.assert_array_equal(np.asarray(diff), 1 - x)
+    np.testing.assert_array_equal(np.asarray(same), x.reshape(2, 32, 128))
+
+
+def test_donated_rhs_in_a_chain():
+    def run(x, y):
+        return (x - y) * 2 + 3
+
+    x = np.arange(64 * 128, dtype=np.float32).reshape(64, 128)
+    y = np.flip(x, axis=1).copy()
+    a, b = jax.device_put((x, y), jax.devices("tt")[0])
+    result = jax.jit(run, donate_argnums=1)(a, b)
+    np.testing.assert_array_equal(np.asarray(result), run(x, y))
+    np.testing.assert_array_equal(np.asarray(a), x)
+
+
+@pytest.mark.parametrize("donor", [1, 2])
+def test_donated_where_branch(donor):
+    x = np.arange(64 * 128, dtype=np.float32).reshape(64, 128)
+    mask = x % 3 == 0
+    inputs = jax.device_put((mask, x, -x), jax.devices("tt")[0])
+    result = jax.jit(lambda c, a, b: jnp.where(c, a, b), donate_argnums=donor)(*inputs)
+    np.testing.assert_array_equal(np.asarray(result), np.where(mask, x, -x))
+    np.testing.assert_array_equal(np.asarray(inputs[3 - donor]), -x if donor == 1 else x)
 
 
 def test_conflicting_donation_is_rejected_before_running():

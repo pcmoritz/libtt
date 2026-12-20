@@ -1,0 +1,288 @@
+diff --git a/runtime/lib/ttnn/runtime.cpp b/runtime/lib/ttnn/runtime.cpp
+--- a/runtime/lib/ttnn/runtime.cpp
++++ b/runtime/lib/ttnn/runtime.cpp
+@@ -3204,4 +3204,6 @@
+       deviceHandle, executableHandle, programIndex, inputs);
+
++  // Nested programs can borrow unretained inputs that their caller still needs.
++  executor->allowDonation(inputs);
+   executor->execute();
+   std::vector<::tt::runtime::Tensor> outputTensors =
+diff --git a/runtime/include/tt/runtime/detail/ttnn/types/types.h b/runtime/include/tt/runtime/detail/ttnn/types/types.h
+--- a/runtime/include/tt/runtime/detail/ttnn/types/types.h
++++ b/runtime/include/tt/runtime/detail/ttnn/types/types.h
+@@ -206,4 +206,11 @@
+   bool contains(const ::tt::target::ttnn::TensorRef *tensorRef) const {
+     return liveTensors.contains(tensorRef->global_id());
++  }
++
++  // PJRT also holds each original input. Any extra holder, such as a
++  // captured trace, needs the wrapper to stay valid after deallocation.
++  bool hasSharedHandle(uint32_t id) const {
++    return getRuntimeTensor(id).handle.use_count() >
++           (intermedTensors.contains(id) ? 1 : 2);
+   }
+
+diff --git a/runtime/include/tt/runtime/detail/ttnn/program_executor.h b/runtime/include/tt/runtime/detail/ttnn/program_executor.h
+--- a/runtime/include/tt/runtime/detail/ttnn/program_executor.h
++++ b/runtime/include/tt/runtime/detail/ttnn/program_executor.h
+@@ -5,4 +5,6 @@
+ #ifndef TT_RUNTIME_DETAIL_TTNN_PROGRAM_EXECUTOR_H
+ #define TT_RUNTIME_DETAIL_TTNN_PROGRAM_EXECUTOR_H
++
++#include <unordered_set>
+
+ #include "tt/runtime/debug.h"
+@@ -50,4 +52,6 @@
+   void execute();
+
++  void allowDonation(const std::vector<::tt::runtime::Tensor> &inputs);
++
+   /**
+    * Returns the program context
+@@ -65,9 +69,15 @@
+   std::unique_ptr<ProgramContext> context;
+   bool constEvalProgram;
++  std::unordered_set<uint32_t> donated;
++  const ::tt::target::ttnn::DeallocateOp *reusedInputRelease = nullptr;
++
++  std::optional<::ttnn::Tensor> donatedOutput(
++      uint32_t index, const ::tt::target::ttnn::TensorRef *out,
++      const ::tt::target::ttnn::MemoryConfig *config, uint32_t lhs, uint32_t rhs);
+
+   /**
+    * Executes a single operation
+    */
+-  void runOperation(const ::tt::target::ttnn::Operation *op);
++  void runOperation(const ::tt::target::ttnn::Operation *op, uint32_t index);
+
+   /**
+diff --git a/runtime/lib/ttnn/program_executor.cpp b/runtime/lib/ttnn/program_executor.cpp
+--- a/runtime/lib/ttnn/program_executor.cpp
++++ b/runtime/lib/ttnn/program_executor.cpp
+@@ -151,4 +151,5 @@
+ #include "operations/ttml/swiglu_elemwise_bw.h"
+ #include "tt/runtime/debug.h"
++#include "tt/runtime/detail/ttnn/operations/utils.h"
+ #include "tt/runtime/detail/ttnn/types/types.h"
+ #include "tt/runtime/detail/ttnn/utils.h"
+@@ -247,5 +248,6 @@
+   runProgramCallback(debug::Hooks::get().getpreProgramCallback(),
+                      executableHandle, context.get());
+-  for (const ::tt::target::ttnn::Operation *op : *program->operations()) {
++  for (uint32_t i = 0; i < program->operations()->size(); ++i) {
++    const auto *op = program->operations()->Get(i);
+     LOG_DEBUG(LogType::LogRuntimeTTNN,
+               "Executing operation: ", op->debug_info()->c_str());
+@@ -262,5 +264,5 @@
+     runOpCallback(debug::Hooks::get().getPreOperatorCallback(),
+                   executableHandle, op, context.get());
+-    runOperation(op);
++    runOperation(op, i);
+ #if defined(TT_RUNTIME_DEBUG) && TT_RUNTIME_DEBUG == 1
+     syncAfterOpIfNeeded();
+@@ -294,5 +296,60 @@
+ }
+
+-void ProgramExecutor::runOperation(const ::tt::target::ttnn::Operation *op) {
++void ProgramExecutor::allowDonation(
++    const std::vector<::tt::runtime::Tensor> &inputs) {
++  if (getContext().meshDeviceSize() != 1 || operations::utils::isQuasar()) {
++    return;
++  }
++  for (size_t i = 0; i < inputs.size(); ++i) {
++    if (!inputs[i].as<TTNNTensorWrapper>(DeviceRuntime::TTNN).shouldRetain()) {
++      donated.insert(program->inputs()->Get(i)->global_id());
++    }
++  }
++}
++
++std::optional<::ttnn::Tensor> ProgramExecutor::donatedOutput(
++    uint32_t index, const ::tt::target::ttnn::TensorRef *out,
++    const ::tt::target::ttnn::MemoryConfig *config, uint32_t lhs, uint32_t rhs) {
++  // Output aliasing has only been verified for tiled FP32 in DRAM.
++  if (donated.empty() ||
++      operations::utils::getDataType(out) != ::ttnn::DataType::FLOAT32 ||
++      utils::inferLayoutFromTileShape(out) != ::ttnn::Layout::TILE ||
++      utils::createMemoryConfigIfNeeded(config) != ::ttnn::DRAM_MEMORY_CONFIG) {
++    return std::nullopt;
++  }
++  // A non-forced deallocation in the next group proves last use.
++  const auto *ops = program->operations();
++  for (uint32_t i = index + 1; i < ops->size(); ++i) {
++    const auto *release = ops->Get(i)->type_as_DeallocateOp();
++    if (!release) {
++      break;
++    }
++    const auto *input = release->in();
++    const auto id = input->global_id();
++    if (release->force() || (id != lhs && id != rhs) || !donated.contains(id)) {
++      continue;
++    }
++    auto &pool = context->getTensorPool();
++    const auto &tensor = pool.getTTNNTensorAndValidate(input);
++    if (pool.hasSharedHandle(id) || tensor.tensor_attributes.use_count() != 1 ||
++        tensor.storage_type() != ::ttnn::StorageType::DEVICE ||
++        !tensor.device_storage().is_sole_owner_of_device_memory() ||
++        tensor.dtype() != ::ttnn::DataType::FLOAT32 ||
++        tensor.layout() != ::ttnn::Layout::TILE ||
++        tensor.memory_config() != ::ttnn::DRAM_MEMORY_CONFIG ||
++        tensor.logical_shape() !=
++            operations::utils::toTTNNShape(*out->desc()->shape())) {
++      continue;
++    }
++    donated.erase(id);
++    donated.insert(out->global_id());
++    reusedInputRelease = release;
++    return tensor;
++  }
++  return std::nullopt;
++}
++
++void ProgramExecutor::runOperation(const ::tt::target::ttnn::Operation *op,
++                                   uint32_t index) {
+   ZoneScoped;
+   ZoneName(::tt::target::ttnn::EnumNameOpType(op->type_type()),
+@@ -341,6 +398,15 @@
+   }
+   case ::tt::target::ttnn::OpType::EltwiseBinaryOp: {
+-    return operations::eltwise::binary::run(op->type_as_EltwiseBinaryOp(),
+-                                            getContext());
++    const auto *binary = op->type_as_EltwiseBinaryOp();
++    using Kind = ::tt::target::ttnn::EltwiseBinaryOpType;
++    std::optional<::ttnn::Tensor> reuse;
++    // These are the cases that forward the optional output in binary.cpp.
++    if (binary->type() == Kind::Add || binary->type() == Kind::Subtract ||
++        binary->type() == Kind::Multiply) {
++      reuse = donatedOutput(
++          index, binary->out(), binary->memory_config(),
++          binary->lhs()->global_id(), binary->rhs()->global_id());
++    }
++    return operations::eltwise::binary::run(binary, getContext(), reuse);
+   }
+   case ::tt::target::ttnn::OpType::EltwiseBinaryCompositeOp: {
+@@ -359,6 +425,9 @@
+   }
+   case ::tt::target::ttnn::OpType::EltwiseTernaryWhereOp: {
+-    return operations::eltwise::ternary::run(
+-        op->type_as_EltwiseTernaryWhereOp(), getContext());
++    const auto *where = op->type_as_EltwiseTernaryWhereOp();
++    auto reuse = donatedOutput(
++        index, where->out(), where->memory_config(),
++        where->second()->global_id(), where->third()->global_id());
++    return operations::eltwise::ternary::run(where, getContext(), reuse);
+   }
+   case ::tt::target::ttnn::OpType::EltwiseQuantizationOp: {
+@@ -607,5 +676,15 @@
+   }
+   case ::tt::target::ttnn::OpType::DeallocateOp: {
+-    return operations::deletion::run(op->type_as_DeallocateOp(), getContext());
++    const auto *release = op->type_as_DeallocateOp();
++    if (release == reusedInputRelease) {
++      // The result owns the buffer now. Drop the old handle, including
++      // a caller-owned input that would otherwise live until submit returns.
++      auto &pool = context->getTensorPool();
++      pool.getTTNNTensorAndValidate(release->in()) = ::ttnn::Tensor();
++      pool.erase(release->in());
++      reusedInputRelease = nullptr;
++      return;
++    }
++    return operations::deletion::run(release, getContext());
+   }
+   case ::tt::target::ttnn::OpType::Pool2dOp: {
+diff --git a/runtime/lib/ttnn/operations/eltwise/binary/binary.cpp b/runtime/lib/ttnn/operations/eltwise/binary/binary.cpp
+--- a/runtime/lib/ttnn/operations/eltwise/binary/binary.cpp
++++ b/runtime/lib/ttnn/operations/eltwise/binary/binary.cpp
+@@ -34,5 +34,7 @@
+ template <typename Fn>
+ static void runEltwiseBinaryOp(const ::tt::target::ttnn::EltwiseBinaryOp *op,
+-                               ProgramTensorPool &tensorPool, Fn &&ttnnOp) {
++                               ProgramTensorPool &tensorPool, Fn &&ttnnOp,
++                               const std::optional<::ttnn::Tensor> &reuse =
++                                   std::nullopt) {
+
+   ::ttnn::Tensor *lhs = &(tensorPool.getTTNNTensorAndValidate(op->lhs()));
+@@ -59,5 +61,5 @@
+
+   ::ttnn::Tensor out = ttnnOp(*lhs, *rhs, outputDataType, outputMemoryConfig,
+-                              std::nullopt, outputActivations,
++                              reuse, outputActivations,
+                               inputTensorAActivations, inputTensorBActivations);
+
+@@ -66,5 +68,5 @@
+
+ void run(const ::tt::target::ttnn::EltwiseBinaryOp *op,
+-         ProgramContext &context) {
++         ProgramContext &context, const std::optional<::ttnn::Tensor> &reuse) {
+   ProgramTensorPool &tensorPool = context.getTensorPool();
+   switch (op->type()) {
+@@ -80,5 +82,5 @@
+                        std::forward<decltype(args)>(args)...)
+                  : ::ttnn::add(std::forward<decltype(args)>(args)...);
+-    });
++    }, reuse);
+     break;
+   }
+@@ -86,5 +88,5 @@
+     runEltwiseBinaryOp(op, tensorPool, [](auto &&...args) {
+       return ::ttnn::multiply(std::forward<decltype(args)>(args)...);
+-    });
++    }, reuse);
+     break;
+   }
+@@ -104,5 +106,5 @@
+     runEltwiseBinaryOp(op, tensorPool, [](auto &&...args) {
+       return ::ttnn::subtract(std::forward<decltype(args)>(args)...);
+-    });
++    }, reuse);
+     break;
+   }
+diff --git a/runtime/lib/ttnn/operations/eltwise/binary/binary.h b/runtime/lib/ttnn/operations/eltwise/binary/binary.h
+--- a/runtime/lib/ttnn/operations/eltwise/binary/binary.h
++++ b/runtime/lib/ttnn/operations/eltwise/binary/binary.h
+@@ -12,5 +12,5 @@
+
+ void run(const ::tt::target::ttnn::EltwiseBinaryOp *op,
+-         ProgramContext &context);
++         ProgramContext &context, const std::optional<::ttnn::Tensor> &reuse);
+
+ } // namespace tt::runtime::ttnn::operations::eltwise::binary
+diff --git a/runtime/lib/ttnn/operations/eltwise/ternary/where.cpp b/runtime/lib/ttnn/operations/eltwise/ternary/where.cpp
+--- a/runtime/lib/ttnn/operations/eltwise/ternary/where.cpp
++++ b/runtime/lib/ttnn/operations/eltwise/ternary/where.cpp
+@@ -13,5 +13,6 @@
+ static void
+ runEltwiseTernaryWhereOp(const ::tt::target::ttnn::EltwiseTernaryWhereOp *op,
+-                         ProgramTensorPool &tensorPool) {
++                         ProgramTensorPool &tensorPool,
++                         const std::optional<::ttnn::Tensor> &reuse) {
+
+   const ::ttnn::Tensor &first =
+@@ -28,5 +29,6 @@
+              "Memory config must exist for device tensors");
+
+-  ::ttnn::Tensor out = ::ttnn::where(first, second, third, outputMemoryConfig);
++  ::ttnn::Tensor out =
++      ::ttnn::where(first, second, third, outputMemoryConfig, reuse);
+
+   tensorPool.insertTTNNTensorAndValidate(op->out(), out);
+@@ -34,7 +36,7 @@
+
+ void run(const ::tt::target::ttnn::EltwiseTernaryWhereOp *op,
+-         ProgramContext &context) {
++         ProgramContext &context, const std::optional<::ttnn::Tensor> &reuse) {
+   ProgramTensorPool &tensorPool = context.getTensorPool();
+-  runEltwiseTernaryWhereOp(op, tensorPool);
++  runEltwiseTernaryWhereOp(op, tensorPool, reuse);
+ }
+ } // namespace tt::runtime::ttnn::operations::eltwise::ternary
+diff --git a/runtime/lib/ttnn/operations/eltwise/ternary/where.h b/runtime/lib/ttnn/operations/eltwise/ternary/where.h
+--- a/runtime/lib/ttnn/operations/eltwise/ternary/where.h
++++ b/runtime/lib/ttnn/operations/eltwise/ternary/where.h
+@@ -12,5 +12,5 @@
+
+ void run(const ::tt::target::ttnn::EltwiseTernaryWhereOp *op,
+-         ProgramContext &context);
++         ProgramContext &context, const std::optional<::ttnn::Tensor> &reuse);
+
+ } // namespace tt::runtime::ttnn::operations::eltwise::ternary

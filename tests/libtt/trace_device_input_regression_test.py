@@ -73,17 +73,18 @@ def test_traced_inputs_in_other_buffers():
     check(second, weights[1])
 
 
-def test_traced_donated_updates():
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32])
+def test_traced_donated_updates(dtype):
     """A traced program that updates a donated input gets a new buffer every
     call, its previous result."""
     options = {"optimization_level": "O1", "enable_trace": "true"}
     update = jax.jit(lambda cache, x: cache + x, donate_argnums=0, compiler_options=options)
     device = jax.devices("tt")[0]
     rng = np.random.default_rng(6)
-    cache = jax.device_put(np.zeros((32, 64), jnp.bfloat16), device)
+    cache = jax.device_put(np.zeros((32, 64), dtype), device)
     total = np.zeros((32, 64), np.float32)
     for _ in range(8):
-        x = _ternary(rng, (32, 64))
+        x = _ternary(rng, (32, 64)).astype(dtype)
         cache = update(cache, jax.device_put(x, device))
         total += _f32(x)
         np.testing.assert_array_equal(_f32(cache), total)
