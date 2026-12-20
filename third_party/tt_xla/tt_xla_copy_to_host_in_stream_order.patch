@@ -279,7 +279,7 @@ diff --git a/pjrt_implementation/src/api/tensor.cc b/pjrt_implementation/src/api
    }
  
    const bool retain = tt::runtime::getTensorRetain(*m_runtime_tensor);
-@@ -122,6 +125,54 @@ void PjrtTensor::ensure_layout(const tt::runtime::Device &device,
+@@ -122,6 +125,67 @@ void PjrtTensor::ensure_layout(const tt::runtime::Device &device,
        shard->fireDoneWithHostBufferEvent();
      }
    }
@@ -317,8 +317,21 @@ diff --git a/pjrt_implementation/src/api/tensor.cc b/pjrt_implementation/src/api
 +    const tt::runtime::Tensor source =
 +        on_every_chip() ? tt::runtime::getDeviceTensors(*m_runtime_tensor)[0]
 +                        : *m_runtime_tensor;
++    // Untilizing a dense weight on the device needs a second allocation as
++    // large as the weight. Read complete tiles asynchronously and unpack them
++    // in the copy thread. Keep device unpadding for partial tiles.
++    constexpr size_t minReadBytes = 16 * 1024 * 1024;
++    constexpr auto type = tt::target::DataType::Float32;
++    const bool readTiles =
++        shard->getDataType() == PJRT_Buffer_Type_F32 &&
++        tt::runtime::getCurrentDeviceRuntime() ==
++            tt::runtime::DeviceRuntime::TTNN &&
++        tt::runtime::getTensorVolume(source) >= minReadBytes / sizeof(float) &&
++        tt::runtime::getTensorVolume(source) ==
++            tt::runtime::getTensorLogicalVolume(source) &&
++        tt::runtime::hasLayout(source, tt::runtime::getDeviceLayout(type));
 +    m_host_copies =
-+        tt::runtime::toHost(source, /*untilize=*/true, /*blocking=*/false);
++        tt::runtime::toHost(source, /*untilize=*/!readTiles, /*blocking=*/false);
 +    TT_FATAL(m_host_copies.size() == m_shards.size() ||
 +                 m_host_copies.size() == 1,
 +             "Unexpected number of tensors after copy to host: "
@@ -334,7 +347,7 @@ diff --git a/pjrt_implementation/src/api/tensor.cc b/pjrt_implementation/src/api
  }
  
  // Moves pjrt tensor to host.
-@@ -150,6 +201,9 @@ void PjrtTensor::ensure_layout(const tt::runtime::Device &device,
+@@ -150,6 +214,9 @@ void PjrtTensor::ensure_layout(const tt::runtime::Device &device,
  // remove_shard().
  void PjrtTensor::move_to_host() noexcept {
    ZoneScoped;

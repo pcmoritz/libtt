@@ -13,3 +13,43 @@ diff --git a/runtime/lib/ttnn/runtime.cpp b/runtime/lib/ttnn/runtime.cpp
    if (untilizeOnDevice) {
      // Quasar reimplements the op stack; the mainline device untilize reached
      // through ttnn::to_layout builds a DataMovementKernel and TT_FATALs there.
+@@ -1553,6 +1548,39 @@
+   // Handle direct copy without cast
+   if (utils::isOnHost(srcTensor.storage_type())) {
+     const void *srcPtr = utils::getRawHostDataPtr(srcTensor);
++    // PJRT can request complete FP32 tiles and copy their faces straight
++    // into the caller's rows, without a second host tensor or device buffer.
++    if (dstDataType == ::tt::target::DataType::Float32 &&
++        srcTensor.layout() == ::ttnn::Layout::TILE) {
++      const auto &tile = srcTensor.tensor_spec().tile();
++      if (tile != ::tt::tt_metal::Tile{} || tile.get_transpose_of_faces() ||
++          tile.get_transpose_within_face() || srcTensor.logical_volume() == 0 ||
++          srcTensor.physical_volume() != srcTensor.logical_volume()) {
++        auto rows = ::ttnn::to_layout(srcTensor, ::ttnn::Layout::ROW_MAJOR);
++        std::memcpy(dst, utils::getRawHostDataPtr(rows),
++                    rows.logical_volume() * rows.element_size());
++        return;
++      }
++      // A standard 32x32 tile stores four 16x16 faces in row-major order.
++      constexpr size_t side = ::tt::constants::TILE_WIDTH;
++      constexpr size_t face = ::tt::constants::FACE_WIDTH;
++      const size_t width = srcTensor.logical_shape()[-1];
++      const size_t height = srcTensor.logical_volume() / width;
++      auto *out = static_cast<float *>(dst);
++      auto *in = static_cast<const float *>(srcPtr);
++      for (size_t y = 0; y < height; y += side) {
++        for (size_t x = 0; x < width; x += side) {
++          for (size_t f = 0; f < 4; ++f) {
++            float *row = out + (y + f / 2 * face) * width + x + f % 2 * face;
++            for (size_t i = 0; i < face; ++i) {
++              std::memcpy(row + i * width, in, face * sizeof(float));
++              in += face;
++            }
++          }
++        }
++      }
++      return;
++    }
+     size_t size = srcTensor.physical_volume() * srcTensor.element_size();
+     std::memcpy(dst, srcPtr, size);
+   } else {
