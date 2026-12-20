@@ -213,6 +213,17 @@ diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Co
        return rewriter.notifyMatchFailure(
            srcOp, "unsupported floating-point constant type");
      }
+@@ -4973,7 +4981,9 @@ private:
+     auto widerEt =
+         widerTy ? mlir::dyn_cast<FloatType>(widerTy.getElementType()) : nullptr;
+-    if (!narrowEt || !widerEt || narrowEt.getWidth() >= widerEt.getWidth()) {
++    // A constant can fit in float8 even though TTNN cannot compare float8.
++    if (!narrowEt || !widerEt || narrowEt.getWidth() >= widerEt.getWidth() ||
++        hasUnsupportedFloatType(narrowEt)) {
+       return mlir::failure();
+     }
+     auto attr = mlir::dyn_cast<mlir::DenseFPElementsAttr>(cst.getValue());
+     if (!attr) {
 diff --git a/lib/Dialect/StableHLO/Transforms/Float8DataTypeConversion.cpp b/lib/Dialect/StableHLO/Transforms/Float8DataTypeConversion.cpp
 new file mode 100644
 --- /dev/null

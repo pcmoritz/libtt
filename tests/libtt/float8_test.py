@@ -184,6 +184,14 @@ def test_arithmetic_on_float8(dtype):
     np.testing.assert_array_equal(larger, x.astype(np.float32) > y.astype(np.float32))
 
 
+@pytest.mark.parametrize("dtype", FORMATS)
+def test_compare_float8_with_constant(dtype):
+    """A representable constant must not pull a comparison back into float8."""
+    x = all_codes(dtype)
+    equal = jax.jit(lambda x: x.astype(jnp.float32) == np.ones(x.shape, np.float32))(x)
+    np.testing.assert_array_equal(equal, x.astype(np.float32) == 1.0)
+
+
 # stablehlo.custom_call @mhlo.topk, which tt-mlir lowers to ttir.topk. (JAX's lax.top_k is a
 # chlo.top_k composite of a sort instead.)
 mhlo_topk_p = Primitive("test_mhlo_topk")
