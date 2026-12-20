@@ -1017,11 +1017,10 @@ WalkResult lowerUnsigned(Operation *op) {
       !llvm::any_of(op->getResultTypes(), isU64)) {
     return WalkResult::advance();
   }
-  // Keep loop state at full width. The body can capture uint64 values
-  // from outside the loop, so narrowing its arguments alone breaks users
-  // that combine them with captures (e.g. torch.lcm).
-  if (isa<shlo::WhileOp>(op) ||
-      (isa<shlo::ReturnOp>(op) && isa<shlo::WhileOp>(op->getParentOp()))) {
+  // Lower the operations inside loops and branches, keeping their arguments
+  // and returns at full width to match any captured uint64 values.
+  Operation *owner = isa<shlo::ReturnOp>(op) ? op->getParentOp() : op;
+  if (isa<shlo::WhileOp, shlo::IfOp, shlo::CaseOp>(owner)) {
     return WalkResult::advance();
   }
   if (auto composite = dyn_cast<shlo::CompositeOp>(op)) {
