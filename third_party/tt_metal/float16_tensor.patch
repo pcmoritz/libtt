@@ -883,6 +883,13 @@ diff --git ttnn/cpp/ttnn/operations/conv/conv2d/conv2d_op_program_factory_common
  
      // Act sharded CB
      cb_info.emplace_back(CBInfo{
+@@ -553,3 +550,5 @@ static uint32_t get_tilize_cycles_per_tile(
+-    auto output_it = input_it->second.find(output_dtype);
++    // Estimate Float16 tilization with the same-width BFloat16 timings.
++    auto output_it = input_it->second.find(
++        output_dtype == DataType::FLOAT16 ? DataType::BFLOAT16 : output_dtype);
+     if (output_it == input_it->second.end()) {
+         TT_THROW("Unsupported output data type when calculating tilize cycles");
 diff --git ttnn/cpp/ttnn/operations/conv/conv2d/conv2d_utils.cpp ttnn/cpp/ttnn/operations/conv/conv2d/conv2d_utils.cpp
 --- ttnn/cpp/ttnn/operations/conv/conv2d/conv2d_utils.cpp
 +++ ttnn/cpp/ttnn/operations/conv/conv2d/conv2d_utils.cpp
