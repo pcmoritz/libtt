@@ -70,9 +70,9 @@ def test_donated_input_with_live_reshape():
     # cannot reuse it even when the original value has no more direct uses.
     x = np.arange(64 * 128, dtype=np.float32).reshape(64, 128)
     a = jax.device_put(x, jax.devices("tt")[0])
-    same, diff = jax.jit(lambda v: (v.reshape(32, 256), 1 - v), donate_argnums=0)(a)
+    same, diff = jax.jit(lambda v: (v.reshape(2, 32, 128), 1 - v), donate_argnums=0)(a)
     np.testing.assert_array_equal(np.asarray(diff), 1 - x)
-    np.testing.assert_array_equal(np.asarray(same), x.reshape(32, 256))
+    np.testing.assert_array_equal(np.asarray(same), x.reshape(2, 32, 128))
 
 
 def test_donated_rhs_in_a_chain():
@@ -85,6 +85,16 @@ def test_donated_rhs_in_a_chain():
     result = jax.jit(run, donate_argnums=1)(a, b)
     np.testing.assert_array_equal(np.asarray(result), run(x, y))
     np.testing.assert_array_equal(np.asarray(a), x)
+
+
+@pytest.mark.parametrize("donor", [1, 2])
+def test_donated_where_branch(donor):
+    x = np.arange(64 * 128, dtype=np.float32).reshape(64, 128)
+    mask = x % 3 == 0
+    inputs = jax.device_put((mask, x, -x), jax.devices("tt")[0])
+    result = jax.jit(lambda c, a, b: jnp.where(c, a, b), donate_argnums=donor)(*inputs)
+    np.testing.assert_array_equal(np.asarray(result), np.where(mask, x, -x))
+    np.testing.assert_array_equal(np.asarray(inputs[3 - donor]), -x if donor == 1 else x)
 
 
 def test_conflicting_donation_is_rejected_before_running():
