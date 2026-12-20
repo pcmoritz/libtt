@@ -765,6 +765,7 @@ git_repository(
         "//third_party/tt_xla:tt_mlir_wide_int.patch",
         "//third_party/tt_xla:tt_mlir_transposing_broadcast_in_dim.patch",
         "//third_party/tt_xla:tt_mlir_conv3d.patch",
+        "//third_party/tt_xla:tt_mlir_signed_zero_fill.patch",
     ],
     remote = "https://github.com/tenstorrent/tt-mlir.git",
 )

@@ -43,3 +43,10 @@ def test_constant_outputs_are_independent(dtype, shape, trace):
         np.testing.assert_array_equal(np.asarray(second), 0)
         for fresh in allocate():
             np.testing.assert_array_equal(np.asarray(fresh), 0)
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16, jnp.float16])
+def test_signed_zero_fill(dtype):
+    x = jax.device_put(np.array([-1, 1], dtype), jax.devices("tt")[0])
+    result = jax.jit(lambda x: jnp.where(x < 0, dtype(-0.0), dtype(0.0)))(x)
+    np.testing.assert_array_equal(np.signbit(np.asarray(result)), [True, False])
