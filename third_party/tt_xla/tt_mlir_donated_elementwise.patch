@@ -1,0 +1,180 @@
+diff --git a/runtime/lib/ttnn/runtime.cpp b/runtime/lib/ttnn/runtime.cpp
+--- a/runtime/lib/ttnn/runtime.cpp
++++ b/runtime/lib/ttnn/runtime.cpp
+@@ -3204,4 +3204,12 @@
+       deviceHandle, executableHandle, programIndex, inputs);
+
++  // Only submit can donate. A nested program may hold an unretained
++  // input that its caller still needs.
++  for (size_t i = 0; i < inputs.size(); ++i) {
++    const auto &wrapper = inputs[i].as<TTNNTensorWrapper>(DeviceRuntime::TTNN);
++    if (!wrapper.shouldRetain()) {
++      executor->allowDonation(i, wrapper.getTensor());
++    }
++  }
+   executor->execute();
+   std::vector<::tt::runtime::Tensor> outputTensors =
+diff --git a/runtime/include/tt/runtime/detail/ttnn/program_executor.h b/runtime/include/tt/runtime/detail/ttnn/program_executor.h
+--- a/runtime/include/tt/runtime/detail/ttnn/program_executor.h
++++ b/runtime/include/tt/runtime/detail/ttnn/program_executor.h
+@@ -50,4 +50,10 @@
+   void execute();
+
++  void allowDonation(size_t index, const ::ttnn::Tensor &tensor) {
++    if (getContext().meshDeviceSize() == 1) {
++      donated.emplace(program->inputs()->Get(index)->global_id(), &tensor);
++    }
++  }
++
+   /**
+    * Returns the program context
+@@ -65,4 +71,9 @@
+   std::unique_ptr<ProgramContext> context;
+   bool constEvalProgram;
++  uint32_t opIndex = 0;
++  // Current value ID -> original donated input, owned by the caller of submit.
++  std::unordered_map<uint32_t, const ::ttnn::Tensor *> donated;
++  std::optional<::ttnn::Tensor> donatedOutput(
++      const ::tt::target::ttnn::EltwiseBinaryOp *op);
+
+   /**
+diff --git a/runtime/lib/ttnn/program_executor.cpp b/runtime/lib/ttnn/program_executor.cpp
+--- a/runtime/lib/ttnn/program_executor.cpp
++++ b/runtime/lib/ttnn/program_executor.cpp
+@@ -152,4 +152,5 @@
+ #include "tt/runtime/debug.h"
+ #include "tt/runtime/detail/ttnn/types/types.h"
++#include "tt/runtime/detail/ttnn/operations/utils.h"
+ #include "tt/runtime/detail/ttnn/utils.h"
+ #include "tt/runtime/perf.h"
+@@ -247,5 +248,6 @@
+   runProgramCallback(debug::Hooks::get().getpreProgramCallback(),
+                      executableHandle, context.get());
+-  for (const ::tt::target::ttnn::Operation *op : *program->operations()) {
++  for (opIndex = 0; opIndex < program->operations()->size(); ++opIndex) {
++    const auto *op = program->operations()->Get(opIndex);
+     LOG_DEBUG(LogType::LogRuntimeTTNN,
+               "Executing operation: ", op->debug_info()->c_str());
+@@ -294,4 +296,55 @@
+ }
+
++std::optional<::ttnn::Tensor> ProgramExecutor::donatedOutput(
++    const ::tt::target::ttnn::EltwiseBinaryOp *op) {
++  using Kind = ::tt::target::ttnn::EltwiseBinaryOpType;
++  if (donated.empty() || (op->type() != Kind::Add &&
++                          op->type() != Kind::Subtract &&
++                          op->type() != Kind::Multiply) ||
++      operations::utils::isQuasar()) {
++    return std::nullopt;
++  }
++  // A non-forced deallocation immediately following the operation proves
++  // last use. Its reference-count check keeps the new result alive.
++  const auto *ops = program->operations();
++  for (uint32_t i = opIndex + 1; i < ops->size(); ++i) {
++    const auto *release = ops->Get(i)->type_as_DeallocateOp();
++    if (!release) {
++      break;
++    }
++    const auto *input = release->in();
++    auto it = donated.find(input->global_id());
++    if (it == donated.end() || release->force() ||
++        (input->global_id() != op->lhs()->global_id() &&
++         input->global_id() != op->rhs()->global_id())) {
++      continue;
++    }
++    auto &pool = getContext().getTensorPool();
++    const auto &tensor = pool.getTTNNTensorAndValidate(input);
++    // After the first operation the original PJRT input and the latest
++    // result hold the storage. Reject any other handle or view of it.
++    const auto *root = it->second;
++    if (tensor.tensor_attributes != root->tensor_attributes ||
++        tensor.tensor_attributes.use_count() != (&tensor == root ? 1 : 2) ||
++        tensor.storage_type() != ::ttnn::StorageType::DEVICE ||
++        !tensor.device_storage().is_sole_owner_of_device_memory() ||
++        tensor.dtype() != ::ttnn::DataType::FLOAT32 ||
++        tensor.layout() != ::ttnn::Layout::TILE ||
++        tensor.memory_config() != ::ttnn::DRAM_MEMORY_CONFIG ||
++        operations::utils::getDataType(op->out()) != tensor.dtype() ||
++        utils::inferLayoutFromTileShape(op->out()) != tensor.layout() ||
++        operations::utils::toTTNNShape(*op->out()->desc()->shape()) !=
++            tensor.logical_shape() ||
++        utils::createMemoryConfigIfNeeded(op->memory_config()) !=
++            tensor.memory_config()) {
++      continue;
++    }
++    donated.erase(it);
++    donated.emplace(op->out()->global_id(), root);
++    return tensor;
++  }
++  return std::nullopt;
++}
++
+ void ProgramExecutor::runOperation(const ::tt::target::ttnn::Operation *op) {
+   ZoneScoped;
+@@ -341,6 +394,7 @@
+   }
+   case ::tt::target::ttnn::OpType::EltwiseBinaryOp: {
+-    return operations::eltwise::binary::run(op->type_as_EltwiseBinaryOp(),
+-                                            getContext());
++    const auto *binary = op->type_as_EltwiseBinaryOp();
++    return operations::eltwise::binary::run(binary, getContext(),
++                                            donatedOutput(binary));
+   }
+   case ::tt::target::ttnn::OpType::EltwiseBinaryCompositeOp: {
+diff --git a/runtime/lib/ttnn/operations/eltwise/binary/binary.cpp b/runtime/lib/ttnn/operations/eltwise/binary/binary.cpp
+--- a/runtime/lib/ttnn/operations/eltwise/binary/binary.cpp
++++ b/runtime/lib/ttnn/operations/eltwise/binary/binary.cpp
+@@ -34,5 +34,7 @@
+ template <typename Fn>
+ static void runEltwiseBinaryOp(const ::tt::target::ttnn::EltwiseBinaryOp *op,
+-                               ProgramTensorPool &tensorPool, Fn &&ttnnOp) {
++                               ProgramTensorPool &tensorPool, Fn &&ttnnOp,
++                               const std::optional<::ttnn::Tensor> &reuse =
++                                   std::nullopt) {
+
+   ::ttnn::Tensor *lhs = &(tensorPool.getTTNNTensorAndValidate(op->lhs()));
+@@ -59,5 +61,5 @@
+
+   ::ttnn::Tensor out = ttnnOp(*lhs, *rhs, outputDataType, outputMemoryConfig,
+-                              std::nullopt, outputActivations,
++                              reuse, outputActivations,
+                               inputTensorAActivations, inputTensorBActivations);
+
+@@ -66,5 +68,5 @@
+
+ void run(const ::tt::target::ttnn::EltwiseBinaryOp *op,
+-         ProgramContext &context) {
++         ProgramContext &context, const std::optional<::ttnn::Tensor> &reuse) {
+   ProgramTensorPool &tensorPool = context.getTensorPool();
+   switch (op->type()) {
+@@ -80,5 +82,5 @@
+                        std::forward<decltype(args)>(args)...)
+                  : ::ttnn::add(std::forward<decltype(args)>(args)...);
+-    });
++    }, reuse);
+     break;
+   }
+@@ -86,5 +88,5 @@
+     runEltwiseBinaryOp(op, tensorPool, [](auto &&...args) {
+       return ::ttnn::multiply(std::forward<decltype(args)>(args)...);
+-    });
++    }, reuse);
+     break;
+   }
+@@ -104,5 +106,5 @@
+     runEltwiseBinaryOp(op, tensorPool, [](auto &&...args) {
+       return ::ttnn::subtract(std::forward<decltype(args)>(args)...);
+-    });
++    }, reuse);
+     break;
+   }
+diff --git a/runtime/lib/ttnn/operations/eltwise/binary/binary.h b/runtime/lib/ttnn/operations/eltwise/binary/binary.h
+--- a/runtime/lib/ttnn/operations/eltwise/binary/binary.h
++++ b/runtime/lib/ttnn/operations/eltwise/binary/binary.h
+@@ -12,5 +12,5 @@
+
+ void run(const ::tt::target::ttnn::EltwiseBinaryOp *op,
+-         ProgramContext &context);
++         ProgramContext &context, const std::optional<::ttnn::Tensor> &reuse);
+
+ } // namespace tt::runtime::ttnn::operations::eltwise::binary

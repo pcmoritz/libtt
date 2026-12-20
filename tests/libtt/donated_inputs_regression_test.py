@@ -65,6 +65,28 @@ def test_donating_an_input_that_another_array_shares_keeps_that_array():
     np.testing.assert_array_equal(np.asarray(powered), expected**4)
 
 
+def test_donated_input_with_live_reshape():
+    # The flattened result shares the input storage. The final subtraction
+    # cannot reuse it even when the original value has no more direct uses.
+    x = np.arange(64 * 128, dtype=np.float32).reshape(64, 128)
+    a = jax.device_put(x, jax.devices("tt")[0])
+    same, diff = jax.jit(lambda v: (v.reshape(32, 256), 1 - v), donate_argnums=0)(a)
+    np.testing.assert_array_equal(np.asarray(diff), 1 - x)
+    np.testing.assert_array_equal(np.asarray(same), x.reshape(32, 256))
+
+
+def test_donated_rhs_in_a_chain():
+    def run(x, y):
+        return (x - y) * 2 + 3
+
+    x = np.arange(64 * 128, dtype=np.float32).reshape(64, 128)
+    y = np.flip(x, axis=1).copy()
+    a, b = jax.device_put((x, y), jax.devices("tt")[0])
+    result = jax.jit(run, donate_argnums=1)(a, b)
+    np.testing.assert_array_equal(np.asarray(result), run(x, y))
+    np.testing.assert_array_equal(np.asarray(a), x)
+
+
 def test_conflicting_donation_is_rejected_before_running():
     """A buffer passed both donated and not donated is rejected before the
     program runs, so its error doesn't say that the program failed on the
