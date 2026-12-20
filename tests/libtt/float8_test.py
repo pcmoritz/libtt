@@ -98,6 +98,15 @@ def test_float8_arrays_between_programs(dtype):
     assert_same_bits(gathered, codes.T[rows])
 
 
+def test_e8m0_constant_results():
+    codes = all_codes(ml_dtypes.float8_e8m0fnu)
+    splat = np.full((5,), codes[3, 9], codes.dtype)
+    results = jax.jit(lambda: (jnp.asarray(codes), jnp.asarray(splat)))()
+    for result, expected in zip(results, (codes, splat)):
+        assert result.dtype == expected.dtype
+        np.testing.assert_array_equal(np.asarray(result).view(np.uint8), expected.view(np.uint8))
+
+
 @pytest.mark.parametrize("dtype", FORMATS)
 def test_float8_constants(dtype):
     """Float8 constants, splat or not, keep every code."""

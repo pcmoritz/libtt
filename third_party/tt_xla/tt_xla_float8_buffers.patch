@@ -12,11 +12,13 @@ diff --git a/pjrt_implementation/src/utils/data_type_utils.cc b/pjrt_implementat
    default:
      TT_THROW("Unsupported runtime data type");
    }
-@@ -122,6 +126,11 @@ convertPJRTToRuntimeDataType(PJRT_Buffer_Type pjrt_data_type) {
+@@ -122,6 +126,13 @@ convertPJRTToRuntimeDataType(PJRT_Buffer_Type pjrt_data_type) {
      return tt::target::DataType::Float32;
    case PJRT_Buffer_Type_C128:
      return tt::target::DataType::Float64;
-+  // Float8 tensors keep their types: the hardware reads e4m3 and e5m2.
++  // E8M0 has no native TTNN type. Transfer its encoded bytes unchanged.
++  case PJRT_Buffer_Type_F8E8M0FNU:
++    return tt::target::DataType::UInt8;
 +  case PJRT_Buffer_Type_F8E4M3FN:
 +    return tt::target::DataType::Float8E4M3FN;
 +  case PJRT_Buffer_Type_F8E5M2:
@@ -24,7 +26,7 @@ diff --git a/pjrt_implementation/src/utils/data_type_utils.cc b/pjrt_implementat
    default:
      TT_THROW("PJRT data type: {} does not have runtime data type equivalent",
               getPJRTBufferTypeString(pjrt_data_type));
-@@ -159,6 +168,10 @@ PJRT_Buffer_Type convertMLIRToPJRTDataType(mlir::Type type) {
+@@ -159,6 +170,12 @@ PJRT_Buffer_Type convertMLIRToPJRTDataType(mlir::Type type) {
        return PJRT_Buffer_Type_F16;
      } else if (floatType.isBF16()) {
        return PJRT_Buffer_Type_BF16;
@@ -32,6 +34,8 @@ diff --git a/pjrt_implementation/src/utils/data_type_utils.cc b/pjrt_implementat
 +      return PJRT_Buffer_Type_F8E4M3FN;
 +    } else if (mlir::isa<mlir::Float8E5M2Type>(floatType)) {
 +      return PJRT_Buffer_Type_F8E5M2;
++    } else if (mlir::isa<mlir::Float8E8M0FNUType>(floatType)) {
++      return PJRT_Buffer_Type_F8E8M0FNU;
      } else {
        TT_THROW("Unsupported float type");
      }

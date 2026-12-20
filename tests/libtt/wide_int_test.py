@@ -8,6 +8,10 @@ table sizes near 1e7: every id was wrong when int64 values were stored in 32 bit
 import operator
 
 import jax
+from jax._src.lib.mlir import ir
+from jax._src.lib.mlir.dialects import hlo
+from jax.extend.core import Primitive
+from jax.interpreters import mlir
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -85,6 +89,61 @@ def test_ngram_hash_with_constant_multipliers():
 BIG = np.random.default_rng(1).integers(-(1 << 62), 1 << 62, size=(4, 33), dtype=np.int64)
 BIG[0, :8] = [0, 1, -1, np.iinfo(np.int64).min, np.iinfo(np.int64).max, 1 << 32, -(1 << 32), 0xFFFFFFFF]
 SMALL = np.random.default_rng(2).integers(1, 1 << 20, size=(4, 33), dtype=np.int64)
+
+
+def test_uint64_loop_with_capture():
+    def f(x, mask, remaining):
+        def body(state):
+            n, v = state
+            return n >> 16, (v >> 1) ^ mask
+
+        return jax.lax.while_loop(lambda state: state[0] != 0, body, (remaining, x))[1]
+
+    x = BIG.view(np.uint64)
+    mask = np.flip(x, axis=1).copy()
+    # Only the high word is set initially. Narrowing it would skip all three iterations.
+    expected = x
+    for _ in range(3):
+        expected = (expected >> 1) ^ mask
+    assert_same(run(f, x, mask, np.uint64(1 << 32)), expected)
+    assert_same(run(f, x, mask, np.uint64(0)), x)
+
+
+# lax.cond emits stablehlo.case. Emit stablehlo.if directly to exercise its
+# opposite branch order with the same captured operands.
+_if = Primitive("test_uint64_if")
+_if.def_abstract_eval(lambda pred, x, mask: x)
+
+
+def _lower_if(ctx, pred, x, mask):
+    op = hlo.IfOp([x.type], pred)
+    with ir.InsertionPoint(op.true_branch.blocks.append()):
+        hlo.ReturnOp([hlo.XorOp(x, mask).result])
+    with ir.InsertionPoint(op.false_branch.blocks.append()):
+        hlo.ReturnOp([hlo.AddOp(x, mask).result])
+    return op.results
+
+
+mlir.register_lowering(_if, _lower_if)
+
+
+@pytest.mark.parametrize("use_if", [False, True], ids=["case", "if"])
+def test_uint64_cond_with_capture(use_if):
+    def f(pred, x, mask):
+        if use_if:
+            return _if.bind(pred, x, mask)
+        return jax.lax.cond(pred, lambda v: v ^ mask, lambda v: v + mask, x)
+
+    x = BIG.view(np.uint64)
+    mask = np.flip(x, axis=1).copy()
+    for pred in (False, True):
+        assert_same(run(f, np.bool_(pred), x, mask), x ^ mask if pred else x + mask)
+
+
+def test_uint64_population_count():
+    x = BIG.view(np.uint64)
+    expected = np.bitwise_count(x).astype(np.uint64)
+    assert_same(run(jax.lax.population_count, x), expected)
 
 
 @pytest.mark.parametrize("index", [np.uint8(128), np.uint16(2**15), np.uint32(2**31), np.uint64(2**63), np.int64(2**32)])

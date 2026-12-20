@@ -27,6 +27,8 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace mlir::tt {
@@ -434,36 +436,36 @@ public:
   }
 };
 
-class CaseOpConversionPattern : public OpConversionPattern<stablehlo::CaseOp> {
+template <typename Op>
+class BranchOpConversionPattern : public OpConversionPattern<Op> {
 public:
-  using OpConversionPattern<stablehlo::CaseOp>::OpConversionPattern;
+  using OpConversionPattern<Op>::OpConversionPattern;
 
   // The control flow nested in the outlined programs is converted by the same
   // pattern as part of this rewrite (a loop in a loop, a case in a case).
   // Each application outlines one level of a finite nesting, so the recursion
   // is bounded; without the declaration, dialect conversion leaves the nested
   // clones unconverted.
-  void initialize() { setHasBoundedRewriteRecursion(); }
+  void initialize() { this->setHasBoundedRewriteRecursion(); }
 
   LogicalResult
-  matchAndRewrite(stablehlo::CaseOp caseOp,
-                  stablehlo::CaseOp::Adaptor adaptor,
+  matchAndRewrite(Op op, typename Op::Adaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     SmallVector<Type> resultTypes;
-    if (failed(getTypeConverter()->convertTypes(caseOp.getResultTypes(),
-                                                resultTypes))) {
+    if (failed(this->getTypeConverter()->convertTypes(op->getResultTypes(),
+                                                      resultTypes))) {
       return failure();
     }
 
     llvm::SetVector<Value> captures;
-    collectCaptures(caseOp->getRegions(), captures);
+    collectCaptures(op->getRegions(), captures);
     SmallVector<Value> convertedCaptures;
     if (failed(rewriter.getRemappedValues(captures.getArrayRef(),
                                           convertedCaptures))) {
       return failure();
     }
 
-    for (Region &branch : caseOp.getBranches()) {
+    for (Region &branch : op->getRegions()) {
       if (!branch.hasOneBlock()) {
         return failure();
       }
@@ -482,24 +484,28 @@ public:
     }
 
     SmallVector<Attribute> branchPrograms;
-    branchPrograms.reserve(caseOp.getBranches().size());
-    for (auto [index, branch] : llvm::enumerate(caseOp.getBranches())) {
+    branchPrograms.reserve(op->getRegions().size());
+    for (auto [index, branch] : llvm::enumerate(op->getRegions())) {
       std::string suffix = "_case_branch_" + std::to_string(index);
       // StableHLO case branches have no block arguments: converted captures
       // are the function inputs, and original captures identify uses to remap.
       func::FuncOp branchFunction = outlineRegion(
-          rewriter, caseOp, branch, suffix, convertedCaptures,
+          rewriter, op, branch, suffix, convertedCaptures,
           captures.getArrayRef(), resultTypes, resultIndices);
       branchPrograms.push_back(FlatSymbolRefAttr::get(
           rewriter.getContext(), branchFunction.getSymName()));
     }
 
-    Value branchIndex = adaptor.getIndex();
-    if (caseOp.getBranches().size() == 2) {
+    Value branchIndex = adaptor.getOperands().front();
+    if constexpr (std::is_same_v<Op, stablehlo::IfOp>) {
+      // StableHLO if lists the true region first. Case selects branch 0
+      // for false and branch 1 for true.
+      std::swap(branchPrograms[0], branchPrograms[1]);
+    } else if (op->getNumRegions() == 2) {
       // Recover the Boolean selector before or after its integer conversion
       // has been lowered to ttir.where(predicate, 1, 0).
       if (auto convert =
-              caseOp.getIndex().getDefiningOp<stablehlo::ConvertOp>();
+              op.getIndex().template getDefiningOp<stablehlo::ConvertOp>();
           convert && isScalarI1(convert.getOperand())) {
         if (Value predicate =
                 rewriter.getRemappedValue(convert.getOperand())) {
@@ -515,7 +521,7 @@ public:
     }
 
     rewriter.replaceOpWithNewOp<ttcore::CaseOp>(
-        caseOp, resultTypes, rewriter.getArrayAttr(branchPrograms),
+        op, resultTypes, rewriter.getArrayAttr(branchPrograms),
         branchIndex, convertedCaptures);
     return success();
   }
@@ -526,8 +532,9 @@ public:
 void populateStableHLOControlFlowToTTIRPatterns(
     MLIRContext *context, RewritePatternSet &patterns,
     TypeConverter &typeConverter) {
-  patterns.add<CaseOpConversionPattern, WhileOpConversionPattern>(
-      typeConverter, context);
+  patterns.add<BranchOpConversionPattern<stablehlo::CaseOp>,
+               BranchOpConversionPattern<stablehlo::IfOp>,
+               WhileOpConversionPattern>(typeConverter, context);
 }
 
 namespace ttnn {

@@ -1,0 +1,122 @@
+diff --git ttnn/cpp/ttnn/operations/eltwise/binary/common/binary_op_utils.hpp ttnn/cpp/ttnn/operations/eltwise/binary/common/binary_op_utils.hpp
+--- ttnn/cpp/ttnn/operations/eltwise/binary/common/binary_op_utils.hpp
++++ ttnn/cpp/ttnn/operations/eltwise/binary/common/binary_op_utils.hpp
+@@ -6,4 +6,7 @@
+
+ #include "binary_op_types.hpp"
++#include "ttnn/tensor/shape/shape.hpp"
++#include <algorithm>
++#include <tt_stl/assert.hpp>
+
+ namespace tt::tt_metal {
+@@ -12,4 +15,28 @@
+
+ namespace ttnn::operations::binary::utils {
++// The binary and ternary program factories fold all but the trailing five axes
++// into one dimension with a single stride. Each operand must either match
++// the whole prefix or broadcast a single slice across it.
++inline void validate_collapsed_broadcast(const Shape& a, const Shape& b) {
++    const int rank_a = a.rank();
++    const int rank_b = b.rank();
++    const int rank = std::max(rank_a, rank_b);
++    bool equal = true;
++    bool a_is_one = true;
++    bool b_is_one = true;
++    for (int i = -6; i >= -rank; --i) {
++        const auto da = i >= -rank_a ? a[i] : 1;
++        const auto db = i >= -rank_b ? b[i] : 1;
++        equal &= da == db;
++        a_is_one &= da == 1;
++        b_is_one &= db == 1;
++    }
++    TT_FATAL(
++        equal || a_is_one || b_is_one,
++        "Cannot partially broadcast the collapsed leading dimensions of {} and {}",
++        a,
++        b);
++}
++
+ bool is_typecast(tt::tt_metal::DataType input, tt::tt_metal::DataType output);
+
+diff --git ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_device_operation.cpp ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_device_operation.cpp
+--- ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_device_operation.cpp
++++ ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/binary_ng_device_operation.cpp
+@@ -530,16 +530,6 @@
+             a_dim,
+             b_dim);
+-
+-        if (i <= -7) {
+-            TT_FATAL(
+-                a_dim == b_dim,
+-                "Broadcasting rule violation for rank >= 7 at dimension index {} (output rank {}). "
+-                "Broadcast is supported up to rank 6. dim a: {}, dim b: {}",
+-                i,
+-                larger_rank,
+-                a_dim,
+-                b_dim);
+-        }
+-    }
++    }
++    binary::utils::validate_collapsed_broadcast(input_shape_a, input_shape_b);
+     if (attributes.binary_op_type == BinaryOpType::ISCLOSE) {
+         TT_FATAL(
+diff --git ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_device_operation.cpp ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_device_operation.cpp
+--- ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_device_operation.cpp
++++ ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_device_operation.cpp
+@@ -4,4 +4,5 @@
+
+ #include "ternary_device_operation.hpp"
++#include "ttnn/operations/eltwise/binary/common/binary_op_utils.hpp"
+ #include "ttnn/device_operation.hpp"
+ #include "ternary_op_utils.hpp"
+@@ -122,18 +123,8 @@
+             b_dim);
+
+-        if (i <= -7) {
+-            TT_FATAL(
+-                a_dim == b_dim,
+-                "Broadcasting rule violation for rank >= 7 at dimension index {} (output rank {}). "
+-                "Broadcast is supported up to rank 6. dim a: {}, dim b: {}",
+-                i,
+-                largest_rank,
+-                a_dim,
+-                b_dim);
+-        }
+-
+         uint32_t out_dim = (a_dim == 1) ? b_dim : a_dim;
+         output_shape[i + largest_rank] = out_dim;
+     }
++    binary::utils::validate_collapsed_broadcast(a_shape, b_shape);
+     return ttnn::Shape(output_shape);
+ }
+diff --git ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_op_utils.cpp ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_op_utils.cpp
+--- ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_op_utils.cpp
++++ ttnn/cpp/ttnn/operations/eltwise/ternary/device/ternary_op_utils.cpp
+@@ -4,4 +4,5 @@
+
+ #include "ternary_op_utils.hpp"
++#include "ttnn/operations/eltwise/binary/common/binary_op_utils.hpp"
+ #include <tt_stl/assert.hpp>
+
+@@ -913,18 +914,9 @@
+             dim_c);
+
+-        if (i <= -7) {
+-            TT_FATAL(
+-                dim_a == dim_b && dim_b == dim_c,
+-                "Broadcasting rule violation for rank >= 7 at dimension index {} (output rank {}). "
+-                "Broadcast is supported up to rank 6. dim a: {}, dim b: {}, dim c: {}",
+-                i,
+-                largest_rank,
+-                dim_a,
+-                dim_b,
+-                dim_c);
+-        }
+-
+         output_shape[i + largest_rank] = out_dim;
+     }
++    binary::utils::validate_collapsed_broadcast(a_shape, b_shape);
++    binary::utils::validate_collapsed_broadcast(a_shape, c_shape);
++    binary::utils::validate_collapsed_broadcast(b_shape, c_shape);
+     return ttnn::Shape(output_shape);
+ }
