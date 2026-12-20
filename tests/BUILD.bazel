@@ -163,6 +163,7 @@ TORCH_TPU_SMOKE_TEST_ARGS = [
     "--local-test=$(rlocationpath :libtt_torch_tpu/process_exit_test.py)",
     "--local-test=$(rlocationpath :libtt_torch_tpu/rank_dependent_trace_test.py)",
     "--local-test=$(rlocationpath :libtt_torch_tpu/read_while_input_test.py)",
+    "--local-test=$(rlocationpath :libtt_torch_tpu/unique_dim_test.py)",
     "tests/booleans_test.py",
     "tests/compile/stablehlo_compile_test.py",
     "tests/fused_adam_test.py",
@@ -193,6 +194,7 @@ TORCH_TPU_SMOKE_TEST_ARGS = [
     # unique and unique_consecutive sort with a non-strict comparator,
     # with duplicates, returned inverse indices and counts.
     "tests/ops_unit_test.py::OpsGradUnitTest::test_unique2_distributions",
+    "tests/ops_unit_test.py::OpsGradUnitTest::test_unique_dim5",
     "tests/ops_unit_test.py::OpsUnitTest::test_unique_consecutive_distributions",
     # Programs consume the inputs torch_tpu donates (jax.buffer_donor).
     "tests/compile/compile_api_test.py::CompileApiTest::test_static_compiler_async_with_mutable_custom_op",
@@ -214,6 +216,7 @@ TORCH_TPU_SMOKE_TEST_DATA = [
     "libtt_torch_tpu/process_exit_test.py",
     "libtt_torch_tpu/rank_dependent_trace_test.py",
     "libtt_torch_tpu/read_while_input_test.py",
+    "libtt_torch_tpu/unique_dim_test.py",
 ]
 
 py_test(

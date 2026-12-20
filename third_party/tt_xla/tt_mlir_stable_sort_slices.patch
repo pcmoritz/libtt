@@ -16,17 +16,3 @@ diff --git a/lib/Dialect/TTIR/Transforms/Fusing/TopKFusingPattern.cpp b/lib/Dial
    // Map sort's descending attribute to topk's largest attribute.
    // When slicing from the end, the relationship is inverted.
    bool largest =
-diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
---- a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
-+++ b/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
-@@ -9201,6 +9201,10 @@
-       auto sortOp = rewriter.create<ttir::SortOp>(
-           loc, sortTypes, keys, rewriter.getSI32IntegerAttr(sortDim),
-           rewriter.getBoolAttr(*isDescending), rewriter.getBoolAttr(isStable));
-+      // Preserve the source key domain when boolean types are normalized.
-+      if (keyElemType && keyElemType.getWidth() == 1) {
-+        sortOp->setAttr("ttir.boolean_sort_keys", rewriter.getUnitAttr());
-+      }
-       sortedKeys = sortOp.getValues();
-       if (isNarrowSignedKey) {
-         sortedKeys =
