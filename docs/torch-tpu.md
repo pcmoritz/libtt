@@ -44,8 +44,8 @@ Without the variable, nothing changes.
   With `cache_implementation="static"` it decodes at about 31 tokens/s once
   compiled. The first call of each shape compiles.
 - Training steps with SGD and AdamW, eager and compiled.
-- torch_tpu 0.2.0's op tests (`tests/ops_test.py`, CPU goldens, float32, bfloat16,
-  float16 and integer dtypes): 11,963 of 12,493 sampled cases passed. To run
+- torch_tpu 0.3.0's op tests (`tests/ops_test.py`, CPU goldens, float32, bfloat16,
+  float16 and integer dtypes): 13,081 of 13,690 sampled cases passed. To run
   torch_tpu's tests, see [torch_tpu tests](../README.md#torch_tpu-tests).
 
 float32 matmuls use the matrix unit's TF32 precision by default, like TPUs.
