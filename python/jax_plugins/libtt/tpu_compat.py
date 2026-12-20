@@ -123,6 +123,9 @@ class _PatchModules(importlib.abc.MetaPathFinder):
 
 
 os.environ.setdefault("TPU_LIBRARY_PATH", str(pathlib.Path(__file__).with_name("libtt.so")))
+# TorchTPU 0.3 rewrites x * (1 + weight) as x + x * weight. This changes
+# rounding and hides the weight offset from libtt's fused RMSNorm kernels.
+os.environ.setdefault("TORCH_TPU_INTERNAL_ENABLE_REASSOCIATE_NORM_WEIGHTS", "0")
 # libtt.so reads it too; torch_tpu's tests turn compatibility mode on by import.
 os.environ["LIBTT_TPU_COMPAT"] = "1"
 
