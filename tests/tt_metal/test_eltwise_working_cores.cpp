@@ -108,6 +108,27 @@ TEST_F(EltwiseWorkingCoresTest, BinaryAcrossShapesAndBroadcasts) {
     }
 }
 
+TEST_F(EltwiseWorkingCoresTest, BroadcastCollapsedLeadingDimensions) {
+    const ttnn::Shape shape({1, 2, 1, 3, 1, 4, 1, 5, 1});
+    std::vector<float> p, x, y;
+    const auto mask = random_tensor(p, shape, 301, /*binary=*/true);
+    const auto input = random_tensor(x, shape, 302);
+    const auto slice = random_tensor(y, ttnn::Shape({1, 4, 1, 5, 1}), 303);
+
+    const auto product = ttnn::multiply(slice, mask);
+    ASSERT_EQ(product.logical_shape(), shape);
+    EXPECT_EQ(max_error(product, [&](size_t i) { return y[i % y.size()] * p[i]; }), 0.0);
+    const auto selected = ttnn::where(mask, input, slice);
+    ASSERT_EQ(selected.logical_shape(), shape);
+    EXPECT_EQ(max_error(selected, [&](size_t i) { return p[i] ? x[i] : y[i % y.size()]; }), 0.0);
+
+    // Expanding only the 3 in the collapsed (1, 2, 1, 3) prefix needs two independent strides.
+    std::vector<float> z;
+    const auto partial = random_tensor(z, ttnn::Shape({1, 2, 1, 1, 1, 4, 1, 5, 1}), 304);
+    EXPECT_THROW(ttnn::multiply(input, partial), std::runtime_error);
+    EXPECT_THROW(ttnn::where(mask, partial, slice), std::runtime_error);
+}
+
 TEST_F(EltwiseWorkingCoresTest, TernaryAcrossShapes) {
     uint32_t seed = 200;
     for (const auto& shape : kShapes) {
