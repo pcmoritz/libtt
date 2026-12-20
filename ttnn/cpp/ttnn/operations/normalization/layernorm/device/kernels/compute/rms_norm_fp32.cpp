@@ -1,4 +1,8 @@
+// SPDX-FileCopyrightText: © 2026 libtt authors
 // SPDX-License-Identifier: Apache-2.0
+//
+// Unsharded FP32 RMSNorm. Each core masks padded columns, computes the
+// inverse RMS for each row and applies it across all tiles in the row.
 
 #include "rms_norm_fp32.inc"
 #include "api/compute/eltwise_unary/fill.h"

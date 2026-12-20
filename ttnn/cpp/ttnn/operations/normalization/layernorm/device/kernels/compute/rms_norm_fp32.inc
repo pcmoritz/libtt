@@ -1,4 +1,9 @@
+// SPDX-FileCopyrightText: © 2026 libtt authors
 // SPDX-License-Identifier: Apache-2.0
+//
+// FP32 RMSNorm helpers shared by the unsharded and sharded kernels.
+// DEST tiles 0 and 1 hold the input and scratch space. Tile 2 holds the
+// sum of squares and then the inverse RMS.
 
 #pragma once
 
@@ -28,12 +33,12 @@ ALWI void switch_source(uint32_t from, uint32_t to) {
 }
 
 ALWI void accumulate_square(bool first) {
+    // FP32 multiply and add share the same SFPU setup on Blackhole and Wormhole B0.
     mul_binary_tile_init();
     if (first) {
         mul_binary_tile(data, data, stats);
     } else {
         mul_binary_tile(data, data, scratch);
-        add_binary_tile_init();
         add_binary_tile(stats, scratch, stats);
     }
 }
