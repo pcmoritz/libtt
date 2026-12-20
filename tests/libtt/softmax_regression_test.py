@@ -76,3 +76,14 @@ def test_softmax_of_a_large_constant_row():
     x = np.full((2, 128), 2.0**20 + 256, dtype=np.float32)
     got = np.asarray(jax.jit(jax.nn.softmax)(jax.device_put(x, jax.devices("tt")[0])))
     np.testing.assert_allclose(got, np.full_like(x, 1 / 128), rtol=1e-2)
+
+
+@pytest.mark.parametrize("width", [16, 33])
+def test_softmax_ignores_nonfinite_padding(width):
+    # Dividing two zero-padded tensors leaves 0/0 in the last tile's unused columns.
+    x = np.linspace(-2, 2, 4 * width, dtype=np.float32).reshape(4, width)
+    y = np.full_like(x, 2.0)
+    device = jax.devices("tt")[0]
+    run = jax.jit(lambda a, b: jax.nn.softmax(a / b))
+    got = np.asarray(run(jax.device_put(x, device), jax.device_put(y, device)))
+    np.testing.assert_allclose(got, reference(x / y, -1), rtol=1e-5, atol=1e-7)
