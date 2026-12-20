@@ -17,7 +17,21 @@ diff --git a/lib/Dialect/TTIR/Transforms/TTIRFusing.cpp b/lib/Dialect/TTIR/Trans
      MultiplyOp innerMul =
          ttmlir::utils::findOpThrough<MultiplyOp, TypecastOp>(outerMul.getLhs());
      mlir::Value gammaRaw = outerMul.getRhs();
-@@ -2922,32 +2931,51 @@ public:
+@@ -2914,5 +2923,13 @@ public:
+       xRaw = innerMul.getLhs();
+     }
+     if (!rsqrtOp) {
+       return mlir::failure();
+     }
++    // A saved inverse RMS can be shared through a reshape or broadcast.
++    // Reuse it instead of computing a second, lower-precision scale.
++    for (Operation *op = rsqrtOp; op != innerMul.getOperation();
++         op = *op->user_begin()) {
++      if (!op->hasOneUse()) {
++        return mlir::failure();
++      }
++    }
+@@ -2922,32 +2939,51 @@ public:
        return mlir::failure();
      }
  

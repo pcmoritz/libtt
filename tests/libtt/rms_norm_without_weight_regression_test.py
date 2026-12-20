@@ -55,3 +55,20 @@ def test_weight_after_the_norm_stays_in_it(tmp_path):
     v = x.astype(np.float64)
     want = v / np.sqrt((v * v).mean(-1, keepdims=True) + EPS) * (1 + w)
     np.testing.assert_allclose(actual, want, atol=3e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("shape", [(8,), (4, 64)])
+def test_saved_inverse_rms(shape, tmp_path):
+    # TorchTPU saves the scale with a singleton trailing dimension for backward.
+    def norm(x):
+        inv = jax.lax.rsqrt(jnp.mean(x * x, axis=-1) + EPS)[..., None]
+        return x * inv, inv
+
+    x = np.random.default_rng(7).standard_normal(shape, dtype=np.float32)
+    run = jax.jit(norm, compiler_options={"export_path": str(tmp_path)})
+    y, inv = run(jax.device_put(x, jax.devices("tt")[0]))
+    expected = 1 / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + EPS)
+    np.testing.assert_allclose(inv, expected, rtol=1e-5)
+    np.testing.assert_allclose(y, x * expected, rtol=1e-5)
+    (ir,) = (tmp_path / "irs").glob("ttnn_[0-9]*.mlir")
+    assert '"ttnn.rms_norm"' not in ir.read_text()
