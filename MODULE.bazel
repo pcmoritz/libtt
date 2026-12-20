@@ -470,6 +470,7 @@ http_archive(
     sha256 = "f1620aafc2b6d730e2ee9c33b35a59a2656a11eed10b1ef8049f175eb4fbdd9c",
     patch_args = ["-p1"],
     patches = [
+        "//third_party/stablehlo:stablehlo_complex_pow.patch",
         "//third_party/stablehlo:stablehlo_composite_v2.patch",
         "//third_party/stablehlo:stablehlo_concatenate_bounds.patch",
     ],

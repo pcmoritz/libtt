@@ -1,0 +1,50 @@
+diff --git a/stablehlo/transforms/StablehloComplexMathExpander.cpp b/stablehlo/transforms/StablehloComplexMathExpander.cpp
+--- a/stablehlo/transforms/StablehloComplexMathExpander.cpp
++++ b/stablehlo/transforms/StablehloComplexMathExpander.cpp
+@@ -27,3 +27,40 @@
++// Expand complex powers here so the existing log and exp patterns handle
++// the principal branch before complex tensors become pairs of real values.
++struct ExpandComplexPow : OpRewritePattern<PowOp> {
++  using OpRewritePattern::OpRewritePattern;
++
++  LogicalResult matchAndRewrite(PowOp op,
++                                PatternRewriter &rewriter) const override {
++    Value base = op.getLhs(), exponent = op.getRhs();
++    if (!isa<ComplexType>(getElementTypeOrSelf(base))) return failure();
++
++    Location loc = op.getLoc();
++    Value log = rewriter.create<LogOp>(loc, base);
++    Value product = rewriter.create<MulOp>(loc, exponent, log);
++    Value result = rewriter.create<ExpOp>(loc, product);
++
++    // log(0) has an infinite real part. Avoid 0 * infinity for positive
++    // real exponents, and preserve the identities z^0 = 1 and z^1 = z.
++    auto eq = [&](Value a, Value b) -> Value {
++      return rewriter.create<CompareOp>(loc, a, b, ComparisonDirection::EQ);
++    };
++    Value zero = getConstantLike(rewriter, loc, 0.0, base);
++    Value one = getConstantLike(rewriter, loc, 1.0, base);
++    Value real = rewriter.create<RealOp>(loc, exponent);
++    Value imag = rewriter.create<ImagOp>(loc, exponent);
++    Value realZero = getConstantLike(rewriter, loc, 0.0, real);
++    Value positive = rewriter.create<CompareOp>(loc, real, realZero,
++                                               ComparisonDirection::GT);
++    Value positiveReal =
++        rewriter.create<AndOp>(loc, positive, eq(imag, realZero));
++    Value zeroResult = rewriter.create<AndOp>(loc, eq(base, zero), positiveReal);
++    result = rewriter.create<SelectOp>(loc, zeroResult, zero, result);
++    result = rewriter.create<SelectOp>(loc, eq(exponent, one), base, result);
++    rewriter.replaceOpWithNewOp<SelectOp>(op, eq(exponent, zero), one, result);
++    return success();
++  }
++};
++
+ static Value getConstantLikeMaxFiniteValue(OpBuilder &b, Location loc,
+                                            Value val) {
+   auto ty = cast<FloatType>(getElementTypeOrSelf(val.getType()));
+@@ -79,4 +116,5 @@
+ void populateStablehloComplexMathExpanderPatterns(MLIRContext *context,
+                                                   RewritePatternSet *patterns) {
++  patterns->add<ExpandComplexPow>(context);
+   populateWithGenerated(*patterns);
+ }
