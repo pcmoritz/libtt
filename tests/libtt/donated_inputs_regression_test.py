@@ -14,9 +14,6 @@ import pytest
 
 
 def _fourth_power(x):
-    # x is last used by the first product and y by the second, so a program
-    # that frees donated inputs holds two of x, y and the result at a time,
-    # and one that doesn't holds all three.
     y = x * x
     return y * y
 
@@ -27,6 +24,12 @@ def _small_integers():
 
 
 def test_donated_input_is_freed_after_its_last_use():
+    def update(x):
+        # The first multiply can reuse x. Minimum needs a new buffer, so
+        # the donated storage must be free before the final multiply.
+        y = jnp.minimum(x * x, 2.0)
+        return y * y
+
     device = jax.devices()[0]
     stats = device.memory_stats()
     free = stats["bytes_limit"] - stats["bytes_in_use"]
@@ -36,10 +39,10 @@ def test_donated_input_is_freed_after_its_last_use():
     # The value is an input: a program of constants keeps its result cached
     # (const-eval) and returns a copy, which would take another 40%.
     x = jax.jit(lambda v: jnp.full((rows, cols), v))(jnp.float32(1.5))
-    z = jax.jit(_fourth_power, donate_argnums=0)(x)
+    z = jax.jit(update, donate_argnums=0)(x)
     assert x.is_deleted()
     corner = jax.jit(lambda a: a[-32:, -32:])(z)
-    np.testing.assert_array_equal(np.asarray(corner), np.full((32, 32), 5.0625, np.float32))
+    np.testing.assert_array_equal(np.asarray(corner), np.full((32, 32), 4.0, np.float32))
 
 
 def test_donated_input_returned_unchanged_stays_valid():
