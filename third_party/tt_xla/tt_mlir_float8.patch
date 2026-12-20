@@ -217,7 +217,7 @@ diff --git a/lib/Dialect/StableHLO/Transforms/Float8DataTypeConversion.cpp b/lib
 new file mode 100644
 --- /dev/null
 +++ b/lib/Dialect/StableHLO/Transforms/Float8DataTypeConversion.cpp
-@@ -0,0 +1,330 @@
+@@ -0,0 +1,360 @@
 +// SPDX-FileCopyrightText: (c) 2026 Tenstorrent AI ULC
 +//
 +// SPDX-License-Identifier: Apache-2.0
@@ -503,6 +503,35 @@ new file mode 100644
 +  op.erase();
 +}
 +
++// TorchTPU factories return E8M0 constants directly. PJRT retains the
++// result dtype, but TTNN can only store the encoded bytes. Only change
++// the returned constant, never arithmetic on E8M0 values.
++void lowerE8M0ConstantResults(func::FuncOp func) {
++  if (!func.isPublic() || !llvm::hasSingleElement(func.getBody())) {
++    return;
++  }
++  auto ret = dyn_cast<func::ReturnOp>(func.front().getTerminator());
++  if (!ret) {
++    return;
++  }
++  OpBuilder builder(ret);
++  bool changed = false;
++  for (OpOperand &operand : ret->getOpOperands()) {
++    auto c = operand.get().getDefiningOp<mlir::stablehlo::ConstantOp>();
++    if (!c || !isa<Float8E8M0FNUType>(getElementTypeOrSelf(c.getType()))) {
++      continue;
++    }
++    auto bytes = cast<DenseElementsAttr>(c.getValue()).bitcast(
++        builder.getIntegerType(8, /*isSigned=*/false));
++    operand.set(builder.create<mlir::stablehlo::ConstantOp>(c.getLoc(), bytes));
++    changed = true;
++  }
++  if (changed) {
++    func.setFunctionType(builder.getFunctionType(func.getArgumentTypes(),
++                                                 ret.getOperandTypes()));
++  }
++}
++
 +struct StableHLOFloat8DataTypeConversionPass
 +    : public impl::StableHLOFloat8DataTypeConversionPassBase<
 +          StableHLOFloat8DataTypeConversionPass> {
@@ -526,6 +555,7 @@ new file mode 100644
 +    }
 +
 +    // Then the ops that are rewritten on their own.
++    getOperation()->walk(lowerE8M0ConstantResults);
 +    SmallVector<Operation *> ops;
 +    getOperation()->walk([&](Operation *op) {
 +      if (isa<mlir::stablehlo::CompositeOp, mlir::stablehlo::ConvertOp,
