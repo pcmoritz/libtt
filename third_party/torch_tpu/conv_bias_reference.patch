@@ -1,0 +1,11 @@
+diff --git a/tests/ops_unit_test.py b/tests/ops_unit_test.py
+--- a/tests/ops_unit_test.py
++++ b/tests/ops_unit_test.py
+@@ -19552,2 +19552,7 @@
+     def test_fn(device: torch.device) -> torch.Tensor:
++      if torch.device(device).type == "cpu":
++        # oneDNN lacks low-precision backward on some hosts. The bias
++        # gradient sums the upstream gradient over batch and spatial axes.
++        dims = (0, *range(2, grad_output.ndim))
++        return grad_output.sum(dim=dims, dtype=torch.float32).to(dtype)
+       in_dev = input_.to(device).detach().requires_grad_(True)

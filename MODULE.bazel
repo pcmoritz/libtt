@@ -95,6 +95,7 @@ http_archive(
     ],
     patches = [
         "//third_party/torch_tpu:cpu_goldens.patch",
+        "//third_party/torch_tpu:conv_bias_reference.patch",
         "//third_party/torch_tpu:subprocess_test_main_module.patch",
         "//third_party/torch_tpu:float8_matmul_references.patch",
         "//third_party/torch_tpu:sparse_preprocessing.patch",

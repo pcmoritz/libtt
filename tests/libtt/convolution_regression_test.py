@@ -53,3 +53,13 @@ def test_single_channel_convolutions(shape, kernel):
     got = jax.jit(conv)(*(jax.device_put(a, jax.devices("tt")[0]) for a in (x, w)))
     want = np.asarray(jax.jit(conv, device=jax.devices("cpu")[0])(x, w), np.float64)
     assert_close(got, want)
+
+
+def test_float16_conv2d_split_reader():
+    rng = np.random.default_rng(42)
+    x = rng.integers(-2, 3, (16, 8, 32, 32)).astype(np.float16)
+    w = rng.integers(-2, 3, (8, 8, 3, 3)).astype(np.float16)
+    conv = jax.jit(lambda x, w: lax.conv_general_dilated(x, w, (1, 1), "VALID"))
+    actual = conv(*jax.device_put((x, w), jax.devices("tt")[0]))
+    expected = conv(*jax.device_put((x, w), jax.devices("cpu")[0]))
+    np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
