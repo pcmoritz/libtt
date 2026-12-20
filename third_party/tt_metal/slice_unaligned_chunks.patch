@@ -1,0 +1,83 @@
+diff --git ttnn/cpp/ttnn/operations/data_movement/slice/device/slice_program_factory_rm.cpp ttnn/cpp/ttnn/operations/data_movement/slice/device/slice_program_factory_rm.cpp
+--- ttnn/cpp/ttnn/operations/data_movement/slice/device/slice_program_factory_rm.cpp
++++ ttnn/cpp/ttnn/operations/data_movement/slice/device/slice_program_factory_rm.cpp
+@@ -185,6 +185,5 @@
+ };
+
+-// Chunks sub-row when double-buffered row page overflows L1; gated on misalignment==0
+-// (misalign path uses a whole-stick memmove that doesn't compose with chunk boundaries).
++// Split a row into chunks when double buffering the entire row would overflow L1.
+ SliceDfbSizing compute_dfb_size(
+     const Tensor& input,
+@@ -217,5 +216,5 @@
+     };
+
+-    const bool needs_chunking = (misalignment == 0) && (static_cast<uint64_t>(2u) * stick_size_aligned > l1_budget) &&
++    const bool needs_chunking = (static_cast<uint64_t>(2u) * stick_size_aligned > l1_budget) &&
+                                 (stick_size_aligned > single_alignment);
+     // Must match the host's per-stick stride (`unpadded_row_size_bytes_offset`) so `num_read_per_barrier`
+@@ -255,5 +254,6 @@
+             .last_chunk_size = (remainder == 0) ? max_chunk : remainder,
+         };
+-        s.dfb_entry_size = max_chunk;
++        // Each chunk starts at the same misalignment. Reserve room for the aligned read's prefix.
++        s.dfb_entry_size = aligned_stick_stride(max_chunk, misalignment, single_alignment);
+         stride_for_merge = max_chunk;
+     }
+diff --git ttnn/cpp/ttnn/operations/data_movement/slice/device/kernels/dataflow/slice_reader_unary_unpad_dims_rm_interleaved_start_id.cpp ttnn/cpp/ttnn/operations/data_movement/slice/device/kernels/dataflow/slice_reader_unary_unpad_dims_rm_interleaved_start_id.cpp
+--- ttnn/cpp/ttnn/operations/data_movement/slice/device/kernels/dataflow/slice_reader_unary_unpad_dims_rm_interleaved_start_id.cpp
++++ ttnn/cpp/ttnn/operations/data_movement/slice/device/kernels/dataflow/slice_reader_unary_unpad_dims_rm_interleaved_start_id.cpp
+@@ -35,6 +35,4 @@
+     const uint32_t id_per_dim_seed_base = 2 * num_dims;
+
+-    uint32_t read_size = unpadded_stick_size + misalignment;
+-
+     // The accessor base stays the unshifted buffer base: Metal 2.0 supplies it from the tensor binding
+     // and offers no seam for a pre-offset base. The W-begin shift rides each read as `src_offset_bytes`.
+@@ -60,4 +58,11 @@
+     uint32_t src_stick_id = start_id;
+     uint32_t sticks_read = 0;
++    auto read_slice = [&](uint32_t dst, uint32_t offset, uint32_t size) {
++        tt::data_movement::common::noc_async_read_sharded(noc, dst, s0, src_stick_id, offset, size + misalignment);
++        if (misalignment != 0) {
++            noc.async_read_barrier();
++            tt::data_movement::common::tt_memmove<false, false, false, 0>(noc, dst, dst + misalignment, size);
++        }
++    };
+
+     if (num_chunks_per_stick > 1) {
+@@ -76,7 +81,6 @@
+                     const uint32_t offset = src_offset_bytes + cur * chunk_size;
+                     const uint32_t sz = (cur == num_chunks_per_stick - 1) ? last_chunk_size : chunk_size;
+-                    tt::data_movement::common::noc_async_read_sharded(
+-                        noc, src_buffer_l1_addr, s0, src_stick_id, offset, sz);
+-                    src_buffer_l1_addr += chunk_size;
++                    read_slice(src_buffer_l1_addr, offset, sz);
++                    src_buffer_l1_addr += dfb_in0.get_entry_size();
+                 }
+                 noc.async_read_barrier();
+@@ -105,13 +109,5 @@
+         for (uint32_t i = 0; i < num_read_per_barrier && sticks_read < num_sticks_per_core; ++i) {
+             sticks_read++;
+-            // noc_async_read_sharded splits the read across shards for B/W-sharded inputs;
+-            // falls through to a single noc_async_read for interleaved / HEIGHT-sharded.
+-            tt::data_movement::common::noc_async_read_sharded(
+-                noc, src_buffer_l1_addr, s0, src_stick_id, /*offset=*/src_offset_bytes, /*size=*/read_size);
+-            if (misalignment != 0) {
+-                noc.async_read_barrier();
+-                tt::data_movement::common::tt_memmove<false, false, false, 0>(
+-                    noc, src_buffer_l1_addr, src_buffer_l1_addr + misalignment, unpadded_stick_size);
+-            }
++            read_slice(src_buffer_l1_addr, src_offset_bytes, unpadded_stick_size);
+             src_buffer_l1_addr += stick_size_offset;
+             src_stick_id++;
+diff --git ttnn/cpp/ttnn/operations/data_movement/slice/device/kernels/dataflow/slice_writer_unary_stick_layout_interleaved_start_id.cpp ttnn/cpp/ttnn/operations/data_movement/slice/device/kernels/dataflow/slice_writer_unary_stick_layout_interleaved_start_id.cpp
+--- ttnn/cpp/ttnn/operations/data_movement/slice/device/kernels/dataflow/slice_writer_unary_stick_layout_interleaved_start_id.cpp
++++ ttnn/cpp/ttnn/operations/data_movement/slice/device/kernels/dataflow/slice_writer_unary_stick_layout_interleaved_start_id.cpp
+@@ -49,5 +49,5 @@
+                     const uint32_t sz = (cur == num_chunks_per_stick - 1) ? last_chunk_size : chunk_size;
+                     tt::data_movement::common::noc_async_write_sharded(noc, l1_read_addr, s0, i_stick, offset, sz);
+-                    l1_read_addr += chunk_size;
++                    l1_read_addr += dfb_out0.get_entry_size();
+                 }
+                 noc.async_write_barrier();
