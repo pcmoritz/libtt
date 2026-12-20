@@ -1,0 +1,108 @@
+diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOLegalizeCompositePass.cpp b/lib/Conversion/StableHLOToTTIR/StableHLOLegalizeCompositePass.cpp
+--- a/lib/Conversion/StableHLOToTTIR/StableHLOLegalizeCompositePass.cpp
++++ b/lib/Conversion/StableHLOToTTIR/StableHLOLegalizeCompositePass.cpp
+@@ -2654,6 +2654,86 @@
+   }
+ };
+
++// Unroll a right-looking Cholesky factorization for small real matrices.
++// Each step works on the trailing submatrix of every batch member at once.
++class CholeskyConversionPattern
++    : public OpConversionPattern<mlir::stablehlo::CholeskyOp> {
++public:
++  using OpConversionPattern<mlir::stablehlo::CholeskyOp>::OpConversionPattern;
++
++  LogicalResult
++  matchAndRewrite(mlir::stablehlo::CholeskyOp op, OpAdaptor adaptor,
++                  ConversionPatternRewriter &rewriter) const override {
++    namespace hlo = mlir::stablehlo;
++    Value a = adaptor.getA();
++    auto type = cast<RankedTensorType>(a.getType());
++    if (!type.hasStaticShape() || !isa<FloatType>(type.getElementType()))
++      return failure();
++    Location loc = op.getLoc();
++    int64_t rank = type.getRank();
++    int64_t n = type.getShape().back();
++    if (n <= 1 || type.getNumElements() == 0) {
++      rewriter.replaceOpWithNewOp<hlo::SqrtOp>(op, a);
++      return success();
++    }
++    // Keep the unrolled graph bounded to matrices that fit in one tile.
++    if (n > 32)
++      return rewriter.notifyMatchFailure(op, "matrix too large to unroll");
++
++    // For an upper factor work along rows instead, without transposing A.
++    int64_t rowDim = rank - 2, colDim = rank - 1;
++    if (!op.getLower())
++      std::swap(rowDim, colDim);
++
++    auto dims = llvm::to_vector(llvm::seq<int64_t>(0, rank));
++    auto matrixType = [&](int64_t rows, int64_t cols) {
++      SmallVector<int64_t> shape(type.getShape());
++      shape[rowDim] = rows;
++      shape[colDim] = cols;
++      return type.clone(shape);
++    };
++    auto broadcast = [&](Value v, int64_t rows, int64_t cols) -> Value {
++      return rewriter.create<hlo::BroadcastInDimOp>(
++          loc, matrixType(rows, cols), v, dims);
++    };
++    SmallVector<int64_t> ones(rank, 1);
++    auto slice = [&](int64_t row, int64_t col, int64_t endRow,
++                     int64_t endCol) -> Value {
++      SmallVector<int64_t> start(rank, 0);
++      start[rowDim] = row;
++      start[colDim] = col;
++      return rewriter.create<hlo::SliceOp>(
++          loc, a, start, matrixType(endRow, endCol).getShape(), ones);
++    };
++
++    SmallVector<Value> columns;
++    for (int64_t i = 0; i < n; ++i) {
++      SmallVector<Value> parts;
++      if (i > 0)
++        parts.push_back(rewriter.create<hlo::ConstantOp>(
++            loc, rewriter.getZeroAttr(matrixType(i, 1))));
++      Value pivot = rewriter.create<hlo::SqrtOp>(loc, slice(0, 0, 1, 1));
++      parts.push_back(pivot);
++      int64_t m = n - i - 1;
++      if (m > 0) {
++        // L21 = A21 / sqrt(A11), then A22 -= L21 * L21^T.
++        Value col = rewriter.create<hlo::DivOp>(
++            loc, slice(1, 0, m + 1, 1), broadcast(pivot, m, 1));
++        parts.push_back(col);
++        Value row = rewriter.create<hlo::ReshapeOp>(loc, matrixType(1, m), col);
++        Value update = rewriter.create<hlo::MulOp>(
++            loc, broadcast(col, m, m), broadcast(row, m, m));
++        a = rewriter.create<hlo::SubtractOp>(
++            loc, slice(1, 1, m + 1, m + 1), update);
++      }
++      columns.push_back(
++          rewriter.create<hlo::ConcatenateOp>(loc, parts, rowDim));
++    }
++    rewriter.replaceOpWithNewOp<hlo::ConcatenateOp>(op, columns, colDim);
++    return success();
++  }
++};
++
+ // The gradient of a tensor that a loop reads a slice at a time (PyTorch's
+ // `x[:, :, i]` for each chunk i) is each slice's gradient zero-padded to the
+ // full shape (select_backward), added up. An add of zero-paddings of two
+@@ -2767,7 +2847,8 @@
+                     mlir::stablehlo::MinOp, mlir::stablehlo::MulOp,
+                     mlir::stablehlo::ReduceWindowOp, mlir::stablehlo::ReshapeOp,
+                     mlir::stablehlo::ReturnOp, mlir::stablehlo::SliceOp,
+-                    mlir::stablehlo::SubtractOp,
++                    mlir::stablehlo::SubtractOp, mlir::stablehlo::SqrtOp,
++                    mlir::stablehlo::ConcatenateOp,
+                     mlir::stablehlo::TransposeOp>();
+
+     // Sums of zero-padded slices become concatenations first (see
+@@ -2813,6 +2894,7 @@
+   patterns.add<ChloMulHiConversionPattern>(context);
+   patterns.add<ChloScanConversionPattern>(context);
+   patterns.add<TriangularSolveConversionPattern>(context);
++  patterns.add<CholeskyConversionPattern>(context);
+   patterns.add<TenstorrentAdamWConversionPattern>(context);
+   patterns.add<TenstorrentSDPAForwardConversionPattern>(context);
+   patterns.add<TenstorrentSDPABackwardConversionPattern>(context);
