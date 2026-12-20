@@ -1,42 +1,42 @@
 diff --git a/lib/Dialect/StableHLO/Transforms/ComplexDataTypeConversion.cpp b/lib/Dialect/StableHLO/Transforms/ComplexDataTypeConversion.cpp
 --- a/lib/Dialect/StableHLO/Transforms/ComplexDataTypeConversion.cpp
 +++ b/lib/Dialect/StableHLO/Transforms/ComplexDataTypeConversion.cpp
-@@ -2,6 +2,7 @@
+@@ -2,6 +2,8 @@
  //
  // SPDX-License-Identifier: Apache-2.0
  
 +#include <limits>
++#include <type_traits>
  #include <utility>
  
  #include "ttmlir/Dialect/StableHLO/Transforms/Passes.h"
-@@ -738,6 +739,74 @@ public:
+@@ -738,6 +740,100 @@ public:
  };
  } // namespace
  
-+// Computes hypot(real, imag) with scaling to avoid squaring large components.
++// Share a scaled hypot between complex abs and reciprocal square root.
 +namespace {
-+class ComplexAbsOpConversionPattern
-+    : public OpConversionPattern<mlir::stablehlo::AbsOp> {
-+  using OpConversionPattern::OpConversionPattern;
++template <typename Op>
++class ComplexMagnitudeOpConversionPattern : public OpConversionPattern<Op> {
++  using OpConversionPattern<Op>::OpConversionPattern;
 +
 +public:
 +  LogicalResult matchAndRewrite(
-+      mlir::stablehlo::AbsOp op,
-+      mlir::stablehlo::AbsOp::Adaptor adaptor,
++      Op op, typename Op::Adaptor adaptor,
 +      ConversionPatternRewriter &rewriter) const override {
 +    if (!hasComplexElementType(op.getOperand().getType())) {
 +      return failure();
 +    }
 +
 +    Location loc = op.getLoc();
-+    auto type = mlir::cast<RankedTensorType>(op.getType());
++    auto [real, imag] = unpackRealImag(loc, adaptor.getOperand(), rewriter);
++    auto type = mlir::cast<RankedTensorType>(real.getType());
 +    auto constant = [&](double value) -> Value {
 +      return rewriter.create<mlir::stablehlo::ConstantOp>(
 +          loc, type,
 +          DenseElementsAttr::get(
 +              type, rewriter.getFloatAttr(type.getElementType(), value)));
 +    };
-+    auto [real, imag] = unpackRealImag(loc, adaptor.getOperand(), rewriter);
 +    Value x = rewriter.create<mlir::stablehlo::AbsOp>(loc, real);
 +    Value y = rewriter.create<mlir::stablehlo::AbsOp>(loc, imag);
 +    Value hi = rewriter.create<mlir::stablehlo::MaxOp>(loc, x, y);
@@ -53,7 +53,6 @@ diff --git a/lib/Dialect/StableHLO/Transforms/ComplexDataTypeConversion.cpp b/li
 +    Value squared = rewriter.create<mlir::stablehlo::MulOp>(loc, ratio, ratio);
 +    Value sum = rewriter.create<mlir::stablehlo::AddOp>(loc, constant(1.0), squared);
 +    Value root = rewriter.create<mlir::stablehlo::SqrtOp>(loc, sum);
-+    Value norm = rewriter.create<mlir::stablehlo::MulOp>(loc, hi, root);
 +
 +    // Handle 0/0 and inf/inf, and preserve abs(inf + nan*i) == inf.
 +    Value zero = constant(0.0);
@@ -64,6 +63,34 @@ diff --git a/lib/Dialect/StableHLO/Transforms/ComplexDataTypeConversion.cpp b/li
 +    };
 +    Value isInf =
 +        rewriter.create<mlir::stablehlo::OrOp>(loc, eq(x, inf), eq(y, inf));
++
++    if constexpr (std::is_same_v<Op, mlir::stablehlo::RsqrtOp>) {
++      // Use the scaled radius so even a finite z with |z| > FLT_MAX has
++      // a nonzero reciprocal root. Undo the 2^-64 scale after rsqrt.
++      Value radius = rewriter.create<mlir::stablehlo::MulOp>(loc, scaledHi, root);
++      Value inv = rewriter.create<mlir::stablehlo::RsqrtOp>(loc, radius);
++      Value factor = rewriter.create<mlir::stablehlo::SelectOp>(
++          loc, large, constant(0x1p-32), constant(1.0));
++      Value magnitude = rewriter.create<mlir::stablehlo::MulOp>(loc, inv, factor);
++      // Use the original components for atan2 to preserve imaginary -0.
++      Value angle = rewriter.create<mlir::stablehlo::Atan2Op>(loc, imag, real);
++      Value phase = rewriter.create<mlir::stablehlo::MulOp>(
++          loc, angle, constant(-0.5));
++      Value cosine = rewriter.create<mlir::stablehlo::CosineOp>(loc, phase);
++      Value sine = rewriter.create<mlir::stablehlo::SineOp>(loc, phase);
++      Value re = rewriter.create<mlir::stablehlo::MulOp>(loc, magnitude, cosine);
++      Value im = rewriter.create<mlir::stablehlo::MulOp>(loc, magnitude, sine);
++      Value isZero = eq(hi, zero);
++      Value nan = constant(std::numeric_limits<double>::quiet_NaN());
++      re = rewriter.create<mlir::stablehlo::SelectOp>(loc, isZero, inf, re);
++      im = rewriter.create<mlir::stablehlo::SelectOp>(loc, isZero, nan, im);
++      re = rewriter.create<mlir::stablehlo::SelectOp>(loc, isInf, zero, re);
++      im = rewriter.create<mlir::stablehlo::SelectOp>(loc, isInf, zero, im);
++      rewriter.replaceOp(op, packRealImag(loc, re, im, rewriter));
++      return success();
++    }
++
++    Value norm = rewriter.create<mlir::stablehlo::MulOp>(loc, hi, root);
 +    // TT multiplication saturates on overflow, so detect it before multiplying.
 +    double largest = llvm::APFloat::getLargest(
 +                         mlir::cast<FloatType>(type.getElementType())
@@ -84,10 +111,11 @@ diff --git a/lib/Dialect/StableHLO/Transforms/ComplexDataTypeConversion.cpp b/li
  // Rewrites select(pred, complex_true, complex_false) for the trailing
  // real/imag representation. A non-scalar predicate must be broadcast over the
  // new component dimension before selecting between the converted branches.
-@@ -1164,6 +1233,10 @@ struct StableHLOComplexDataTypeConversionPass
+@@ -1164,6 +1260,11 @@ struct StableHLOComplexDataTypeConversionPass
            return !hasComplexElementType(op.getOperand().getType()) &&
                   !hasComplexElementType(op.getType());
          });
++    target.addDynamicallyLegalOp<mlir::stablehlo::RsqrtOp>(isNotComplexType);
 +    target.addDynamicallyLegalOp<mlir::stablehlo::AbsOp>(
 +        [](mlir::stablehlo::AbsOp op) {
 +          return !hasComplexElementType(op.getOperand().getType());
@@ -95,11 +123,12 @@ diff --git a/lib/Dialect/StableHLO/Transforms/ComplexDataTypeConversion.cpp b/li
      target.addDynamicallyLegalOp<mlir::stablehlo::CompareOp>(
          [](mlir::stablehlo::CompareOp op) {
            return !hasComplexElementType(op.getLhs().getType());
-@@ -1207,6 +1280,7 @@ struct StableHLOComplexDataTypeConversionPass
+@@ -1207,6 +1308,8 @@ struct StableHLOComplexDataTypeConversionPass
  
      RewritePatternSet patterns(&getContext());
      patterns.add<
-+        ComplexAbsOpConversionPattern,
++        ComplexMagnitudeOpConversionPattern<mlir::stablehlo::AbsOp>,
++        ComplexMagnitudeOpConversionPattern<mlir::stablehlo::RsqrtOp>,
          ComplexBroadcastInDimOpConversionPattern,
          ComplexCompareOpConversionPattern,
          ComplexConstantOpConversionPattern, ComplexConvertOpConversionPattern,
