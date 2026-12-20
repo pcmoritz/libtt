@@ -845,8 +845,12 @@ constexpr int64_t kMaxUnrolledApply = 1024;
 class ScatterConversionPattern
     : public OpConversionPattern<mlir::stablehlo::ScatterOp> {
   using OpConversionPattern<mlir::stablehlo::ScatterOp>::OpConversionPattern;
+  bool allowUnbatched = false;
 
 public:
+  ScatterConversionPattern(MLIRContext *ctx, bool allowUnbatched)
+      : OpConversionPattern(ctx), allowUnbatched(allowUnbatched) {}
+
   LogicalResult
   matchAndRewrite(mlir::stablehlo::ScatterOp srcOp,
                   mlir::stablehlo::ScatterOp::Adaptor adaptor,
@@ -948,7 +952,7 @@ public:
     }
     Canonical c = canonicalize(dims);
     // Avoid copying whole matrices to add a unit batch in the wide pass.
-    c.unbatched = !getTypeConverter() && originalRank == 2 && !c.column &&
+    c.unbatched = allowUnbatched && originalRank == 2 && !c.column &&
                   c.componentDims == ArrayRef<int64_t>{0};
     SmallVector<int64_t> indexBatchingDims;
     for (int64_t d = 0; d < originalRank; ++d) {
@@ -1343,7 +1347,7 @@ LogicalResult lowerIntegerScatters(ArrayRef<Operation *> scatters) {
   target.addLegalDialect<ttir::TTIRDialect>();
   target.addLegalOp<mlir::stablehlo::ConvertOp>();
   RewritePatternSet patterns(ctx);
-  patterns.add<ScatterConversionPattern>(ctx);
+  patterns.add<ScatterConversionPattern>(ctx, /*allowUnbatched=*/true);
   return applyPartialConversion(scatters, target, std::move(patterns));
 }
 
