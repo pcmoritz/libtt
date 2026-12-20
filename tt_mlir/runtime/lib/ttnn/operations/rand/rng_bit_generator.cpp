@@ -18,13 +18,15 @@ void run(const ::tt::target::ttnn::RngBitGeneratorOp *op,
   std::optional<::ttnn::MemoryConfig> outputMemoryConfig =
       ::tt::runtime::ttnn::utils::createMemoryConfigIfNeeded(
           ::tt::runtime::ttnn::utils::getTensorRefMemoryConfig(op->out()));
+  const auto dtype = ::tt::runtime::ttnn::utils::toTTNNDataType(
+      op->out()->desc()->layout()->memory_desc()->data_type());
   std::vector<::ttnn::Tensor> outputs = ::ttnn::experimental::rng_bits(
       state,
       ::tt::runtime::ttnn::operations::utils::toTTNNShape(
           *op->out()->desc()->shape()),
       op->philox() ? ::ttnn::experimental::RngAlgorithm::Philox
                    : ::ttnn::experimental::RngAlgorithm::Threefry,
-      outputMemoryConfig);
+      outputMemoryConfig, dtype);
   tensorPool.insertTTNNTensorAndValidate(op->output_state(), outputs[1]);
   tensorPool.insertTTNNTensorAndValidate(op->out(), outputs[0]);
 }

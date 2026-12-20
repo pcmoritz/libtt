@@ -2,7 +2,7 @@
 or Philox-4x32-10 (PHILOX) words from native uint64 state. The references
 below specify libtt's key/counter mapping.
 The second state element advances once per nonempty call, modulo 2^64.
-Narrow outputs keep the low bits; uint64 outputs have 32 random low bits.
+Narrow outputs keep the low bits; uint64 outputs use the first two words of each counter.
 """
 
 import jax
@@ -98,16 +98,23 @@ def philox4x32(key, counters):
     return x
 
 
-def expected(algorithm, state, elements):
+def counter_words(algorithm, state, elements):
     """The 32-bit words that libtt draws from a state, in row-major order."""
     seed, offset = map(int, state)
     i, n = np.arange(elements), elements
     if algorithm == "PHILOX":
         return philox4x32(
             (seed & M32, seed >> 32), [i, np.full(n, offset & M32), np.zeros(n), np.full(n, offset >> 32)]
-        )[0]
+        )
     key = threefry2x32((seed & M32, seed >> 32), [offset >> 32, 0x1BD11BDA])
-    return threefry2x32(key, [i, np.full(n, offset & M32)])[0]
+    return threefry2x32(key, [i, np.full(n, offset & M32)])
+
+
+def expected(algorithm, state, elements, dtype=np.uint32):
+    low, high = counter_words(algorithm, state, elements)[:2]
+    if dtype == np.uint64:
+        return low.astype(np.uint64) | (high.astype(np.uint64) << 32)
+    return low.astype(dtype, copy=False)
 
 
 def advanced(old, elements):
@@ -141,22 +148,68 @@ def test_references_match_known_answers(generator, key, counters, words):
 @pytest.mark.parametrize("algorithm", ALGORITHMS)
 @pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.uint32, np.uint64])
 def test_bits_match_reference(algorithm, dtype):
-    """Narrow outputs keep the low bits; uint64 outputs zero-extend the words."""
     old = state(0xDEADBEEF, 3)
     new, values = bits(old, (5, 7), dtype, algorithm)
-    np.testing.assert_array_equal(values, expected(algorithm, old, 35).astype(dtype).reshape(5, 7))
+    np.testing.assert_array_equal(values, expected(algorithm, old, 35, dtype).reshape(5, 7))
     assert values.dtype == np.dtype(dtype)
     np.testing.assert_array_equal(new, advanced(old, 35))
 
 
 @pytest.mark.parametrize("algorithm", ALGORITHMS)
 @pytest.mark.parametrize("shape", [(), (1,), (3, 5, 7), (2, 1, 33)])
-def test_shapes(algorithm, shape):
+@pytest.mark.parametrize("dtype", [np.uint32, np.uint64])
+def test_shapes(algorithm, shape, dtype):
     old = state(0xDEADBEEF, 3)
     elements = int(np.prod(shape))
-    new, values = bits(old, shape, np.uint32, algorithm)
-    np.testing.assert_array_equal(values, expected(algorithm, old, elements).reshape(shape))
+    new, values = bits(old, shape, dtype, algorithm)
+    assert values.shape == shape
+    np.testing.assert_array_equal(values, expected(algorithm, old, elements, dtype).reshape(shape))
     np.testing.assert_array_equal(new, advanced(old, elements))
+
+
+def test_scalar_uint64_stays_on_device(tmp_path):
+    # Reshaping a one-element vector to a scalar used to tilize it on the host.
+    with jax.enable_x64(True):
+        draw = jax.jit(
+            lambda s: jax.lax.rng_bit_generator(s, (), np.uint64),
+            compiler_options={"export_path": str(tmp_path)},
+        )
+        _, value = draw(jax.device_put(state(7, 1), jax.devices("tt")[0]))
+        assert value.shape == () and value.dtype == np.uint64
+    (ir,) = (tmp_path / "irs").glob("ttnn_[0-9]*.mlir")
+    assert '"ttnn.from_device"' not in ir.read_text()
+
+
+@pytest.mark.parametrize("algorithm", ["THREE_FRY", "PHILOX"])
+def test_uint64_prefix(algorithm):
+    """Draw size and row boundaries must not change either word of a counter."""
+    old = state(0xCDA0128987654321, M64)
+    shape = (2, 3, 513)
+    new, values = bits(old, shape, np.uint64, algorithm)
+    np.testing.assert_array_equal(values.ravel(), expected(algorithm, old, values.size, np.uint64))
+    np.testing.assert_array_equal(new, advanced(old, values.size))
+    _, low = bits(old, shape, np.uint32, algorithm)
+    np.testing.assert_array_equal(values.astype(np.uint32), low)
+    for smaller in [(129, 1), (65, 7), (65, 8), (65, 9), (5, 511), (5, 512)]:
+        _, prefix = bits(old, smaller, np.uint64, algorithm)
+        np.testing.assert_array_equal(prefix.ravel(), values.ravel()[:prefix.size])
+
+
+@pytest.mark.parametrize("size, trace", [(100_000, True), (1 << 20, False), (1 << 20, True)])
+def test_large_uint64_vector(size, trace):
+    # Two 800 KB rows exceed L1 during trace output copies. At 2**20
+    # elements the compiler also tries to fold vectors to reduce tile padding.
+    old = state(7, M32)
+    with jax.enable_x64(True):
+        draw = jax.jit(
+            lambda s: jax.lax.rng_bit_generator(s, (size,), np.uint64),
+            compiler_options={"optimization_level": "O1", "enable_trace": str(trace).lower()},
+        )
+        new, first = draw(jnp.asarray(old))
+        _, second = draw(new)
+        # Fetch both after the replay, which must leave the first result alone.
+        np.testing.assert_array_equal(np.asarray(first), expected("DEFAULT", old, size, np.uint64))
+        np.testing.assert_array_equal(np.asarray(second), expected("DEFAULT", advanced(old, size), size, np.uint64))
 
 
 @pytest.mark.parametrize("algorithm", ALGORITHMS)
@@ -236,13 +289,12 @@ def test_counter_wraps(algorithm):
 
 
 @pytest.mark.parametrize("algorithm", ALGORITHMS)
-@pytest.mark.parametrize("dtype, width", [(np.uint8, 8), (np.uint16, 16), (np.uint32, 32), (np.uint64, 32)])
-def test_bits_are_balanced(algorithm, dtype, width):
-    """Each random bit is set half the time. 64-bit elements have 32 random
-    bits."""
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.uint32, np.uint64])
+def test_bits_are_balanced(algorithm, dtype):
+    """Each random bit is set half the time."""
+    width = np.iinfo(dtype).bits
     _, values = bits(state(3, 5), (256, 256), dtype, algorithm)
     values = values.astype(np.uint64).ravel()
-    assert np.all(values >> np.uint64(width) == 0)
     ones = np.array([np.mean((values >> np.uint64(b)) & np.uint64(1)) for b in range(width)])
     # 65536 samples per bit: the standard deviation of the mean is 0.002.
     np.testing.assert_allclose(ones, 0.5, atol=0.01)
@@ -271,7 +323,7 @@ def test_sharded_output_matches_unsharded(algorithm, dtype):
         )
         new, values = draw(jax.device_put(jnp.asarray(old), replicated))
         new, values = np.asarray(new), np.asarray(values)
-    np.testing.assert_array_equal(values.ravel(), expected(algorithm, old, values.size).astype(dtype))
+    np.testing.assert_array_equal(values.ravel(), expected(algorithm, old, values.size, dtype))
     np.testing.assert_array_equal(new, advanced(old, values.size))
 
 
