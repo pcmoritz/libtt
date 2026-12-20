@@ -1,4 +1,4 @@
-"""Check FP32 RMSNorm on single-tile, multi-tile and streamed rows."""
+"""Check FP32 RMSNorm on single-tile, multi-tile, streamed and sharded rows."""
 
 import jax
 import jax.numpy as jnp
@@ -16,7 +16,7 @@ def rms_norm(x, w):
 @pytest.mark.parametrize("level", ["O0", "O1"])
 @pytest.mark.parametrize(
     "dtype,width",
-    [(np.float32, w) for w in (4, 8, 16, 17, 31, 32, 33, 64, 129, 512, 1024, 8193)]
+    [(np.float32, w) for w in (4, 8, 16, 17, 31, 32, 33, 64, 129, 512, 1024, 4096, 5120, 8193)]
     + [(np.float16, 4), (np.float16, 64)],
 )
 def test_rms_norm_precision(level, dtype, width, tmp_path):
@@ -36,7 +36,9 @@ def test_rms_norm_precision(level, dtype, width, tmp_path):
         assert "xbf16" not in ir  # A fused norm can still narrow the weight.
 
 
-@pytest.mark.parametrize("shape", [(8193, 19), (8193, 97), (65, 8193)])
+@pytest.mark.parametrize(
+    "shape", [(8193, 19), (8193, 97), (64, 4096), (65, 4096), (256, 8192), (65, 8193)]
+)
 def test_rms_norm_without_weight(shape, tmp_path):
     # Exercise the partial tile mask, scale reuse and an epsilon-dominated row.
     x = np.random.default_rng(0).normal(size=shape).astype(np.float32)

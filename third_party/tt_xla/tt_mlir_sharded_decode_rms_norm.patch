@@ -12,7 +12,7 @@ diff --git a/runtime/lib/ttnn/operations/normalization/rms_norm.cpp b/runtime/li
  #include "tt/runtime/detail/ttnn/operations/utils.h"
  #include "tt/runtime/detail/ttnn/utils.h"
  
-@@ -36,14 +40,57 @@ void run(const ::tt::target::ttnn::RMSNormOp *op, ProgramContext &context) {
+@@ -36,14 +40,82 @@ void run(const ::tt::target::ttnn::RMSNormOp *op, ProgramContext &context) {
          utils::createDeviceComputeKernelConfig(op->compute_config());
    }
  
@@ -21,37 +21,62 @@ diff --git a/runtime/lib/ttnn/operations/normalization/rms_norm.cpp b/runtime/li
 +  ::ttnn::Tensor rmsInput = input;
 +  std::optional<::ttnn::MemoryConfig> rmsMemoryConfig = memoryConfig;
 +  std::optional<::ttnn::prim::LayerNormProgramConfig> programConfig;
-+  bool useShardedRMSNorm = false;
++  bool convertToWidthSharded = false;
 +
 +  if (inputShape.rank() >= 2) {
 +    const uint32_t width = static_cast<uint32_t>(inputShape[-1]);
 +    const uint64_t rows = input.logical_volume() / width;
-+    constexpr uint32_t kShardCores = 16;
-+    useShardedRMSNorm =
++    const bool fp32 = utils::getDataType(op->out()) == ::ttnn::DataType::FLOAT32;
++    // The FP32 SFPU path benefits from a wider split. Use 32 cores when
++    // each gets whole tiles, keeping the 16-core split for other widths.
++    const uint32_t shardRows =
++        fp32 && width % (32 * tt::constants::TILE_WIDTH) == 0 ? 4 : 2;
++    const uint32_t shardCores = 8 * shardRows;
++    const bool canShard =
 +        !input.is_sharded() && input.layout() == ::ttnn::Layout::TILE &&
 +        input.storage_type() == ::ttnn::StorageType::DEVICE &&
-+        width >= 2048 && rows <= 64 &&
-+        width % (kShardCores * tt::constants::TILE_WIDTH) == 0;
-+    if (useShardedRMSNorm) {
++        width >= (fp32 ? 512u : 2048u);
++    convertToWidthSharded =
++        canShard && rows <= 64 &&
++        width % (shardCores * tt::constants::TILE_WIDTH) == 0;
++    if (convertToWidthSharded) {
 +      if (inputShape.rank() > 2) {
 +        rmsInput = ::ttnn::reshape(
 +            input, ::ttnn::Shape({static_cast<uint32_t>(rows), width}),
 +            input.memory_config());
 +      }
 +      const auto grid = ::tt::tt_metal::CoreRangeSet(
-+          {::tt::tt_metal::CoreRange({0, 0}, {7, 1})});
++          {::tt::tt_metal::CoreRange({0, 0}, {7, shardRows - 1})});
 +      rmsMemoryConfig = ::ttnn::MemoryConfig(
 +          ::ttnn::TensorMemoryLayout::WIDTH_SHARDED, ::ttnn::BufferType::L1,
 +          ::tt::tt_metal::ShardSpec(
 +              grid,
 +              {static_cast<uint32_t>(
 +                   rmsInput.tensor_spec().physical_shape().height()),
-+               width / kShardCores},
++               width / shardCores},
 +              ::tt::tt_metal::ShardOrientation::ROW_MAJOR));
 +      rmsInput = ::ttnn::to_memory_config(rmsInput, *rmsMemoryConfig);
 +      programConfig = ::ttnn::prim::create_layernorm_program_config(
 +          rmsInput.shard_spec(), rmsInput.tensor_spec().tile().get_height(),
 +          rmsInput.tensor_spec().tile().get_width());
++    } else if (canShard && fp32 && rows > 64 && rows <= 256) {
++      // One tile row per row of eight cores bounds L1 use as the batch
++      // grows. TTNN reads and writes the interleaved tensors directly.
++      const auto grid = input.device()->compute_with_storage_grid_size();
++      const auto shape = input.tensor_spec().physical_shape();
++      const bool canUseInterleavedIO =
++          width <= 8192 && width % (8 * tt::constants::TILE_WIDTH) == 0 &&
++          (!memoryConfig || !memoryConfig->is_sharded()) && grid.x >= 8 &&
++          shape.width() == width &&
++          shape.height() <= grid.y * tt::constants::TILE_HEIGHT;
++      if (canUseInterleavedIO) {
++        programConfig = ::ttnn::prim::LayerNormShardedMultiCoreProgramConfig{
++            .compute_with_storage_grid_size = grid,
++            .subblock_w = 1,
++            .block_h = 1,
++            .block_w = width / (8 * tt::constants::TILE_WIDTH),
++            .inplace = false};
++      }
 +    }
 +  }
 +
@@ -65,7 +90,7 @@ diff --git a/runtime/lib/ttnn/operations/normalization/rms_norm.cpp b/runtime/li
 +      rmsInput, epsilon, weight, bias,
 +      /*residual_input_tensor=*/std::nullopt, rmsMemoryConfig, programConfig,
 +      computeConfig);
-+  if (useShardedRMSNorm) {
++  if (convertToWidthSharded) {
 +    const auto outMemCfg = memoryConfig.value_or(input.memory_config());
 +    if (inputShape.rank() > 2) {
 +      output = ::ttnn::to_memory_config(output, input.memory_config());

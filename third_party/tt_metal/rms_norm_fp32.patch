@@ -33,3 +33,61 @@ diff --git ttnn/cpp/ttnn/operations/normalization/layernorm/device/layernorm_op_
 +        }
          if (welford_fp32_alias) {
              unpack_to_dest.push_back(X_WELFORD);
+diff --git ttnn/cpp/ttnn/operations/normalization/layernorm/device/sharded_layernorm_factory_helpers.hpp ttnn/cpp/ttnn/operations/normalization/layernorm/device/sharded_layernorm_factory_helpers.hpp
+--- ttnn/cpp/ttnn/operations/normalization/layernorm/device/sharded_layernorm_factory_helpers.hpp
++++ ttnn/cpp/ttnn/operations/normalization/layernorm/device/sharded_layernorm_factory_helpers.hpp
+@@ -276,4 +276,5 @@
+     // transpose_tile does not truncate Float32 input to TF32 on the SrcA path.
+     bool welford_fp32_alias = false;
++    bool fp32_rms = false;
+     // The cross-core reduce runs in two stages. Only then does the non-distributed Var[x] reduce have a
+     // first-stage result for the reader to gather, so only then does it need the ex2 buffer.
+diff --git ttnn/cpp/ttnn/operations/normalization/layernorm/device/layernorm_op_multi_core_sharded.cpp ttnn/cpp/ttnn/operations/normalization/layernorm/device/layernorm_op_multi_core_sharded.cpp
+--- ttnn/cpp/ttnn/operations/normalization/layernorm/device/layernorm_op_multi_core_sharded.cpp
++++ ttnn/cpp/ttnn/operations/normalization/layernorm/device/layernorm_op_multi_core_sharded.cpp
+@@ -385,4 +385,17 @@
+         .compute_hw = to_compute_hardware_config(compute_kernel_config),
+     };
++    // Only split complete FP32 rows. The distributed and column-masked
++    // variants have different statistics and dataflow contracts.
++    if (rms_norm && !is_pre_all_gather && !is_post_all_gather && !use_welford && fp32_dest_acc_en &&
++        !use_row_major_kernel && !b && !beta && !operation_attributes.fused_activation &&
++        (device->arch() == tt::ARCH::BLACKHOLE || device->arch() == tt::ARCH::WORMHOLE_B0) &&
++        logical_K == grid.num_blocks * block_wt * tile_width &&
++        out_data_format == tt::DataFormat::Float32 &&
++        (gamma ? (in_data_format == tt::DataFormat::Float32 && gamma_dfb_data_format == tt::DataFormat::Float32)
++               : (in_data_format == tt::DataFormat::Float32 || in_data_format == tt::DataFormat::Float16_b))) {
++        config.fp32_rms = true;
++        config.compute_path = "ttnn/cpp/ttnn/operations/normalization/layernorm/device/kernels/compute/"
++                              "rms_norm_fp32_sharded.cpp";
++    }
+     if (operation_attributes.fused_activation.has_value()) {
+         const auto& act = operation_attributes.fused_activation.value();
+diff --git ttnn/cpp/ttnn/operations/normalization/layernorm/device/sharded_layernorm_factory_helpers.cpp ttnn/cpp/ttnn/operations/normalization/layernorm/device/sharded_layernorm_factory_helpers.cpp
+--- ttnn/cpp/ttnn/operations/normalization/layernorm/device/sharded_layernorm_factory_helpers.cpp
++++ ttnn/cpp/ttnn/operations/normalization/layernorm/device/sharded_layernorm_factory_helpers.cpp
+@@ -1121,4 +1121,9 @@
+         args.emplace("last_block_wt", last_block_wt);
+     }
++    if (c.fp32_rms) {
++        args.emplace("W", c.logical_K);
++        args.emplace("bf16_input", c.in_data_format == tt::DataFormat::Float16_b);
++        args.emplace("epsilon", std::bit_cast<uint32_t>(c.eps));
++    }
+     return args;
+ }
+@@ -1260,4 +1265,14 @@
+ void set_compute_unpack_modes(m2::KernelSpec& kernel, const m2::ProgramSpec& spec, const SpecConfig& c) {
+     auto& modes = std::get<m2::ComputeHardwareConfig>(kernel.hw_config).unpack_modes;
++    if (c.fp32_rms) {
++        if (c.in_data_format == tt::DataFormat::Float32) {
++            modes.emplace(IN0, UnpackMode::UnpackToDest);
++        }
++        modes.emplace(EX_EXTERNAL2, UnpackMode::UnpackToDest);
++        modes.emplace(EX_GLOBAL, UnpackMode::UnpackToDest);
++        if (c.has_gamma) {
++            modes.emplace(GAMMA, UnpackMode::UnpackToDest);
++        }
++    }
+     if (c.welford_fp32_alias) {
+         modes.emplace(X_WELFORD, UnpackMode::UnpackToDest);
