@@ -1,42 +1,28 @@
 diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_binary_pow.h tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_binary_pow.h
 --- tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_binary_pow.h
 +++ tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_binary_pow.h
-@@ -17,6 +17,19 @@ using namespace sfpi;
- namespace ckernel {
- namespace sfpu {
- 
-+/**
-+ * @brief pow(NaN, pow) is NaN, apart from pow(NaN, +/-0) = 1. The log2/exp2 bodies below read
-+ * a NaN base as 2**128 times its mantissa, so pow(NaN, 2) came out +inf.
-+ */
-+sfpi_inline sfpi::vFloat _sfpu_binary_power_nan_base_(sfpi::vFloat base, sfpi::vFloat pow, sfpi::vFloat y) {
+@@ -167,2 +167,8 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_21f_(sfpi::vFloat base, sfpi::vFloat
++    // Restore NaNs after bfloat16 rounding, which turns a NaN into infinity.
 +    v_if(sfpi::abs(pow) != 0.f) {
 +        v_and(sfpi::is_nan(base));
 +        y = std::numeric_limits<float>::quiet_NaN();
 +    }
 +    v_endif;
-+    return y;
-+}
-+
- /**
-  * @brief Computes base raised to the power of pow (base**pow)
-  *
-@@ -164,7 +177,8 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_21f_(sfpi::vFloat base, sfpi::vFloat
-         y = sfpi::convert<sfpi::vFloat16b>(y, sfpi::RoundMode::Nearest);
-     }
- 
--    return y;
-+    // After the rounding above, which turns a NaN into an infinity.
-+    return _sfpu_binary_power_nan_base_(base, pow, y);
+     return y;
  }
- 
- /**
-@@ -261,7 +275,7 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_f32_(sfpi::vFloat base, sfpi::vFloat
-     }
-     v_endif;
- 
--    return y;
-+    return _sfpu_binary_power_nan_base_(base, pow, y);
- }
- 
- template <bool is_fp32_dest_acc_en>
+@@ -251,6 +257,15 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_f32_(sfpi::vFloat base, sfpi::vFloat
+     // Both fills take their sign from y rather than writing a positive constant, because
+     // IEEE keeps the sign of a zero base through an odd integer exponent.
+     sfpi::vFloat abs_end = sfpi::abs(base);
++    // The log2 reduction reads non-finite bases as finite. Reuse the zero-base
++    // cases below for inf^p = 0^(-p) and propagate NaN through the exponent.
++    v_if(!sfpi::is_finite(base) && abs_pow != 0.f) {
++        abs_end = 0.f;
++        pow = -pow;
++        v_and(sfpi::exman(base) != 0);
++        pow = base;
++    }
++    v_endif;
+     v_if(abs_end == 0.f) {
+         v_if(abs_pow != 0.f) {
+             y = sfpi::copysgn(sfpi::vFloat(0.0f), y);
