@@ -90,7 +90,9 @@ bazel test //tests:jax_test_suite \
   --test_arg=-v
 ```
 
-Baseline (November 2026, v0.2.1): **1663 failed, 26110 passed, 6737 skipped.**
+On one Blackhole P150a with JAX 0.11.2, `f7d91bae` (December 2026) had
+**26,257 passed, 1,516 failed and 6,738 skipped**. Compared with `v0.2.2`,
+146 tests went from failing to passing and none regressed.
 
 ## torch_tpu tests
 
