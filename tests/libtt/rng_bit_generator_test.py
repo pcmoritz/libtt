@@ -162,8 +162,22 @@ def test_shapes(algorithm, shape, dtype):
     old = state(0xDEADBEEF, 3)
     elements = int(np.prod(shape))
     new, values = bits(old, shape, dtype, algorithm)
+    assert values.shape == shape
     np.testing.assert_array_equal(values, expected(algorithm, old, elements, dtype).reshape(shape))
     np.testing.assert_array_equal(new, advanced(old, elements))
+
+
+def test_scalar_uint64_stays_on_device(tmp_path):
+    # Reshaping a one-element vector to a scalar used to tilize it on the host.
+    with jax.enable_x64(True):
+        draw = jax.jit(
+            lambda s: jax.lax.rng_bit_generator(s, (), np.uint64),
+            compiler_options={"export_path": str(tmp_path)},
+        )
+        _, value = draw(jax.device_put(state(7, 1), jax.devices("tt")[0]))
+        assert value.shape == () and value.dtype == np.uint64
+    (ir,) = (tmp_path / "irs").glob("ttnn_[0-9]*.mlir")
+    assert '"ttnn.from_device"' not in ir.read_text()
 
 
 @pytest.mark.parametrize("algorithm", ["THREE_FRY", "PHILOX"])

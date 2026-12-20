@@ -887,23 +887,15 @@ void lowerRng(shlo::RngBitGeneratorOp op) {
     bits = builder.create<shlo::ConstantOp>(
         loc, DenseElementsAttr::get(outType, ArrayRef<APInt>{}));
   } else {
-    SmallVector<int64_t> shape(outType.getShape());
-    if (shape.empty()) {
-      shape.push_back(1);
-    }
-    Type wordType =
-        elementType.getWidth() == 64 ? elementType : u32Type(op.getContext());
-    auto bitsType = RankedTensorType::get(shape, wordType);
+    auto bitsType = elementType.getWidth() == 64
+                        ? outType
+                        : outType.clone(u32Type(op.getContext()));
     auto rng = builder.create<ttir::RngBitGeneratorOp>(
         loc, stateType, bitsType, state,
         builder.getBoolAttr(op.getRngAlgorithm() ==
                             shlo::RngAlgorithm::PHILOX));
     state = rng.getOutputState();
     bits = rng.getOutput();
-    if (outType.getRank() == 0) {
-      bits = builder.create<shlo::ReshapeOp>(
-          loc, RankedTensorType::get({}, wordType), bits);
-    }
     if (elementType.getWidth() < 32) {
       bits = builder.create<shlo::ConvertOp>(loc, outType, bits);
     }

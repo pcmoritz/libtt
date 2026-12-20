@@ -39,7 +39,6 @@ void RngBitsOperation::validate_on_program_cache_miss(const operation_attributes
         state.buffer()->num_pages() == 1, "rng_bits: the state must be one page, got {}", state.buffer()->num_pages());
 
     TT_FATAL(attrs.dtype == DataType::UINT32 || attrs.dtype == DataType::UINT64, "expected UINT32 or UINT64");
-    TT_FATAL(attrs.shape.rank() >= 1, "rng_bits: the bits need rank 1 or more, got {}", attrs.shape);
     TT_FATAL(attrs.shape.volume() > 0, "rng_bits: the bits must not be empty, got {}", attrs.shape);
     TT_FATAL(
         attrs.shape.volume() < (uint64_t{1} << 32), "rng_bits: the bits must be fewer than 2^32 elements, got {}",

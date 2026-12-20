@@ -34,7 +34,7 @@ ttnn::device_operation::ProgramArtifacts RngBitsProgramFactory::create_program_a
     const auto& logical = bits.logical_shape();
     const auto& padded = bits.padded_shape();
     const bool wide = params.dtype == DataType::UINT64;
-    const uint32_t W = logical[-1];
+    const uint32_t W = logical.rank() == 0 ? 1 : logical[-1];
     const uint32_t H = wide ? logical.volume() / W : (logical.rank() >= 2 ? logical[-2] : 1);
     const uint32_t Wt = wide ? 1 + (W - 1) / 512 : padded[-1] / TILE_WIDTH;
     const uint32_t Ht = wide ? 1 : padded[-2] / TILE_HEIGHT;
