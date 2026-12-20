@@ -181,6 +181,23 @@ def test_uint64_prefix(algorithm):
         np.testing.assert_array_equal(prefix.ravel(), values.ravel()[:prefix.size])
 
 
+@pytest.mark.parametrize("size, trace", [(100_000, True), (1 << 20, False), (1 << 20, True)])
+def test_large_uint64_vector(size, trace):
+    # Two 800 KB rows exceed L1 during trace output copies. At 2**20
+    # elements the compiler also tries to fold vectors to reduce tile padding.
+    old = state(7, M32)
+    with jax.enable_x64(True):
+        draw = jax.jit(
+            lambda s: jax.lax.rng_bit_generator(s, (size,), np.uint64),
+            compiler_options={"optimization_level": "O1", "enable_trace": str(trace).lower()},
+        )
+        new, first = draw(jnp.asarray(old))
+        _, second = draw(new)
+        # Fetch both after the replay, which must leave the first result alone.
+        np.testing.assert_array_equal(np.asarray(first), expected("DEFAULT", old, size, np.uint64))
+        np.testing.assert_array_equal(np.asarray(second), expected("DEFAULT", advanced(old, size), size, np.uint64))
+
+
 @pytest.mark.parametrize("algorithm", ALGORITHMS)
 def test_large_output(algorithm):
     """16M elements, as torch.rand(4096, 4096) draws."""

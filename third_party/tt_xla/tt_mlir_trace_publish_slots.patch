@@ -81,7 +81,7 @@ diff --git a/runtime/lib/ttnn/operations/trace/capture_or_execute_trace.cpp b/ru
 diff --git a/runtime/lib/ttnn/runtime.cpp b/runtime/lib/ttnn/runtime.cpp
 --- a/runtime/lib/ttnn/runtime.cpp
 +++ b/runtime/lib/ttnn/runtime.cpp
-@@ -3014,13 +3014,15 @@ submit(Device deviceHandle, Binary executableHandle, std::uint32_t programIndex,
+@@ -3014,15 +3014,22 @@ submit(Device deviceHandle, Binary executableHandle, std::uint32_t programIndex,
        executor->gatherOutputTensors();
    executor.reset();
  
@@ -100,4 +100,12 @@ diff --git a/runtime/lib/ttnn/runtime.cpp b/runtime/lib/ttnn/runtime.cpp
 +    if ((wrapper.isConstEvalOutput() || wrapper.isTraceOutput()) &&
          tensor.storage_type() == ::ttnn::StorageType::DEVICE) {
        output = utils::createRuntimeTensorFromTTNN(
-           ::ttnn::clone(tensor, std::nullopt, std::nullopt, std::nullopt));
+-          ::ttnn::clone(tensor, std::nullopt, std::nullopt, std::nullopt));
++          // For 64-bit rows, assign can copy in chunks when clone's two
++          // full rows would exceed L1.
++          (tensor.dtype() == ::ttnn::DataType::UINT64 ||
++           tensor.dtype() == ::ttnn::DataType::INT64)
++              ? ::ttnn::assign(tensor, tensor.memory_config())
++              : ::ttnn::clone(tensor, std::nullopt, std::nullopt, std::nullopt));
+     }
+   }

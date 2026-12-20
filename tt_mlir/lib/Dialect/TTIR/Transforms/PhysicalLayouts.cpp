@@ -56,7 +56,8 @@ RankedTensorType withShape(RankedTensorType type, ArrayRef<int64_t> shape) {
 
 // The shape the rule stores a tensor of `type` in, if not its own.
 std::optional<std::array<int64_t, 2>> compactShape(RankedTensorType type) {
-  if (!type || !type.hasStaticShape()) {
+  // 64-bit integers are row-major. They have no tile padding to remove.
+  if (!type || !type.hasStaticShape() || type.getElementType().isInteger(64)) {
     return std::nullopt;
   }
   return ttmlir::physical_layouts::compactShape(type.getShape());
@@ -397,7 +398,7 @@ bool wholeOnDevice(ttcore::LocalShapeAttr local, RankedTensorType type) {
 // padding, its elements not being a multiple of 32.
 void reportUnaligned(func::FuncOp func, StringRef kind, unsigned index,
                      RankedTensorType type) {
-  if (type.hasStaticShape() &&
+  if (type.hasStaticShape() && !type.getElementType().isInteger(64) &&
       ttmlir::physical_layouts::largeEnoughToFold(type.getShape())) {
     llvm::errs() << "ttir-physical-layouts: " << kind << " " << index << " of @"
                  << func.getSymName() << ", " << type
