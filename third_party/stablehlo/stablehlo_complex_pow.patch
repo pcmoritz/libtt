@@ -5,7 +5,7 @@ diff --git a/stablehlo/transforms/StablehloComplexMathExpander.cpp b/stablehlo/t
 +#include <complex>
 +#include <limits>
  #include <utility>
-@@ -41,3 +43,98 @@
+@@ -41,3 +43,93 @@
 +// Look through the scalar broadcasts and conversions used by pow.
 +static bool isKnownReal(Value exponent) {
 +  while (isa<ComplexType>(getElementTypeOrSelf(exponent))) {
@@ -71,18 +71,13 @@ diff --git a/stablehlo/transforms/StablehloComplexMathExpander.cpp b/stablehlo/t
 +    Value positive = rewriter.create<CompareOp>(loc, c, realZero,
 +                                               ComparisonDirection::GT);
 +
-+    // Keep a real result on the positive real axis, even when r^c overflows.
-+    // Device pow treats +inf as 2^128, so handle that base explicitly.
-+    Value inf = getConstantLikeInfValue(rewriter, loc, a, false);
-+    Value infPower = rewriter.create<SelectOp>(loc, positive, inf, realZero);
-+    Value axisPower =
-+        rewriter.create<SelectOp>(loc, eq(a, inf), infPower, power);
++    // Avoid 0 * log(inf) in the phase and inf * sin(0) on real overflow.
 +    Value axis = rewriter.create<CompareOp>(loc, a, realZero,
 +                                           ComparisonDirection::GT);
 +    axis = rewriter.create<AndOp>(loc, axis, eq(b, realZero));
 +    if (d) axis = rewriter.create<AndOp>(loc, axis, eq(d, realZero));
 +    axis = rewriter.create<AndOp>(loc, axis, eq(c, c));  // Exclude NaN.
-+    real = rewriter.create<SelectOp>(loc, axis, axisPower, real);
++    real = rewriter.create<SelectOp>(loc, axis, power, real);
 +    imag = rewriter.create<SelectOp>(loc, axis, realZero, imag);
 +
 +    // At zero, skipping d * log(r) would turn 0^(-1) into inf + NaN*i.
@@ -104,7 +99,7 @@ diff --git a/stablehlo/transforms/StablehloComplexMathExpander.cpp b/stablehlo/t
  //===----------------------------------------------------------------------===//
  // Pass
  //===----------------------------------------------------------------------===//
-@@ -79,4 +176,5 @@
+@@ -79,4 +171,5 @@
  void populateStablehloComplexMathExpanderPatterns(MLIRContext *context,
                                                    RewritePatternSet *patterns) {
 +  patterns->add<ExpandComplexPow>(context);
