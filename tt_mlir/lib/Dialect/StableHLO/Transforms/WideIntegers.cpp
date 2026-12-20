@@ -471,22 +471,6 @@ SmallVector<Value> mapHalves(Operation *op, TypeRange resultTypes,
   return results;
 }
 
-// Read the low and high words from two views of one uint32 tensor. Bitcasts
-// interleave the words, while the RNG emits two consecutive blocks.
-Value joinWords(OpBuilder &builder, Location loc, RankedTensorType out,
-                Value words, int64_t stride, int64_t highOffset) {
-  auto strides = contiguousStrides(out.getShape());
-  for (int64_t &s : strides) {
-    s *= stride;
-  }
-  SmallVector<int64_t> views(strides);
-  views.append(strides);
-  return builder.create<ttir::WideIntOp>(
-      loc, out, ValueRange{words, words},
-      static_cast<int32_t>(Opcode::JoinWords),
-      /*is_signed=*/false, ArrayRef<int64_t>{0, highOffset}, views);
-}
-
 // uint64 <-> two 32-bit words, low word first.
 Value lowerBitcast(shlo::BitcastConvertOp op) {
   auto in = cast<RankedTensorType>(op.getOperand().getType());
@@ -509,8 +493,16 @@ Value lowerBitcast(shlo::BitcastConvertOp op) {
   }
   if (in.getElementType().isInteger(32) && isU64(out) &&
       in.getRank() == out.getRank() + 1 && in.getShape().back() == 2) {
-    return joinWords(builder, loc, out, op.getOperand(), /*stride=*/2,
-                     /*highOffset=*/1);
+    auto strides = contiguousStrides(out.getShape());
+    for (int64_t &stride : strides) {
+      stride *= 2;
+    }
+    SmallVector<int64_t> views(strides);
+    views.append(strides);
+    return builder.create<ttir::WideIntOp>(
+        loc, out, ValueRange{op.getOperand(), op.getOperand()},
+        static_cast<int32_t>(Opcode::JoinWords), /*is_signed=*/false,
+        ArrayRef<int64_t>{0, 1}, views);
   }
   return {};
 }
@@ -883,9 +875,8 @@ void lowerRng(shlo::RngBitGeneratorOp op) {
         << outType.getElementType();
     return;
   }
-  const bool wide = elementType.getWidth() == 64;
-  if (outType.getNumElements() >= (int64_t{1} << (wide ? 31 : 32))) {
-    op.emitOpError("generates fewer than 2^32 random words");
+  if (outType.getNumElements() >= (int64_t{1} << 32)) {
+    op.emitOpError("generates fewer than 2^32 elements");
     return;
   }
   OpBuilder builder(op);
@@ -900,24 +891,18 @@ void lowerRng(shlo::RngBitGeneratorOp op) {
     if (shape.empty()) {
       shape.push_back(1);
     }
-    // Keep the original low words and draw the high words from the next
-    // N counters in the same call. Float64 sampling needs both halves.
-    if (wide) {
-      shape.front() *= 2;
-    }
-    auto bitsType = RankedTensorType::get(shape, u32Type(op.getContext()));
+    Type wordType =
+        elementType.getWidth() == 64 ? elementType : u32Type(op.getContext());
+    auto bitsType = RankedTensorType::get(shape, wordType);
     auto rng = builder.create<ttir::RngBitGeneratorOp>(
         loc, stateType, bitsType, state,
         builder.getBoolAttr(op.getRngAlgorithm() ==
                             shlo::RngAlgorithm::PHILOX));
     state = rng.getOutputState();
     bits = rng.getOutput();
-    if (wide) {
-      bits = joinWords(builder, loc, outType, bits, /*stride=*/1,
-                       /*highOffset=*/outType.getNumElements());
-    } else if (outType.getRank() == 0) {
+    if (outType.getRank() == 0) {
       bits = builder.create<shlo::ReshapeOp>(
-          loc, RankedTensorType::get({}, u32Type(op.getContext())), bits);
+          loc, RankedTensorType::get({}, wordType), bits);
     }
     if (elementType.getWidth() < 32) {
       bits = builder.create<shlo::ConvertOp>(loc, outType, bits);

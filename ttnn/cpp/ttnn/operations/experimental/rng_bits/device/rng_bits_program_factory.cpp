@@ -29,16 +29,17 @@ ttnn::device_operation::ProgramArtifacts RngBitsProgramFactory::create_program_a
     const auto& new_state = tensor_return_value.at(1).mesh_tensor();
     const auto& device = state.device();
 
-    // The bits are [batch..., H, W] (H = 1 for a vector), in tiles of the
-    // padded [..., Ht * 32, Wt * 32]. Element (r, c) of tile (b, tr, tc) is
-    // element (b * H + tr * 32 + r) * W + tc * 32 + c in row-major order.
+    // UINT32 uses padded 32x32 tiles. UINT64 uses the four faces in
+    // memory order as 64 rows of 8 pairs, or one run of up to 512 pairs.
     const auto& logical = bits.logical_shape();
     const auto& padded = bits.padded_shape();
+    const bool wide = params.dtype == DataType::UINT64;
     const uint32_t W = logical[-1];
-    const uint32_t H = logical.rank() >= 2 ? logical[-2] : 1;
-    const uint32_t Wt = padded[-1] / TILE_WIDTH;
-    const uint32_t Ht = padded[-2] / TILE_HEIGHT;
-    const uint32_t num_tiles = bits.physical_volume() / (TILE_HEIGHT * TILE_WIDTH);
+    const uint32_t H = wide ? logical.volume() / W : (logical.rank() >= 2 ? logical[-2] : 1);
+    const uint32_t Wt = wide ? 1 + (W - 1) / 512 : padded[-1] / TILE_WIDTH;
+    const uint32_t Ht = wide ? 1 : padded[-2] / TILE_HEIGHT;
+    const uint32_t num_tiles = wide ? (W <= 8 ? 1 + (H - 1) / 64 : H * Wt)
+                                    : bits.physical_volume() / (TILE_HEIGHT * TILE_WIDTH);
 
     const auto grid = device.compute_with_storage_grid_size();
     const auto [num_cores, all_cores, core_group_1, core_group_2, tiles_per_core_1, tiles_per_core_2] =
@@ -55,7 +56,8 @@ ttnn::device_operation::ProgramArtifacts RngBitsProgramFactory::create_program_a
     // Keep the input and updated state in separate aligned pages of one entry.
     const uint32_t state_page_bytes = tensor_args.state.buffer()->aligned_page_size();
     // Rows in the top halves of their tiles are packed and written as 16x32 tiles (see top_half_tile).
-    const std::optional<tt::tt_metal::Tile> half_tile = ttnn::operations::top_half_tile(bits.tensor_spec());
+    const std::optional<tt::tt_metal::Tile> half_tile =
+        wide ? std::nullopt : ttnn::operations::top_half_tile(bits.tensor_spec());
     const uint32_t tile_bytes = ttnn::operations::tile_size_of(half_tile, tt::DataFormat::UInt32);
     Group<DataflowBufferSpec> dataflow_buffers = {
         {.unique_id = STATE_DFB,
@@ -87,7 +89,7 @@ ttnn::device_operation::ProgramArtifacts RngBitsProgramFactory::create_program_a
                 TensorBinding{.tensor_parameter_name = BITS, .accessor_name = "bits"},
                 TensorBinding{.tensor_parameter_name = NEW_STATE, .accessor_name = "new_state"},
             },
-        .compile_time_args = {{"state_page_bytes", state_page_bytes}},
+        .compile_time_args = {{"state_page_bytes", state_page_bytes}, {"wide", wide}},
         .runtime_arg_schema =
             {.runtime_arg_names = {"first_tile", "num_tiles", "write_state"},
              .common_runtime_arg_names = common_arg_names},
@@ -113,7 +115,7 @@ ttnn::device_operation::ProgramArtifacts RngBitsProgramFactory::create_program_a
                     .dfb_spec_name = STATE_DFB, .accessor_name = "state", .endpoint_type = DFBEndpointType::CONSUMER},
                 DFBBinding{.dfb_spec_name = OUT_DFB, .accessor_name = "out", .endpoint_type = DFBEndpointType::PRODUCER},
             },
-        .compile_time_args = {{"philox", static_cast<uint32_t>(philox)}},
+        .compile_time_args = {{"philox", static_cast<uint32_t>(philox)}, {"wide", wide}},
         .runtime_arg_schema =
             {.runtime_arg_names = {"first_tile", "num_tiles"}, .common_runtime_arg_names = common_arg_names},
         .hw_config = ttnn::to_compute_hardware_config(compute_kernel_config),

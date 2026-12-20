@@ -12,11 +12,13 @@ std::vector<ttnn::Tensor> rng_bits(
     const ttnn::Tensor& state,
     const ttnn::Shape& shape,
     RngAlgorithm algorithm,
-    const std::optional<ttnn::MemoryConfig>& memory_config) {
+    const std::optional<ttnn::MemoryConfig>& memory_config,
+    ttnn::DataType dtype) {
     using Op = prim::RngBitsOperation;
     return ttnn::device_operation::launch<Op>(
         {.shape = shape,
          .algorithm = algorithm,
+         .dtype = dtype,
          .output_mem_config = memory_config.value_or(ttnn::DRAM_MEMORY_CONFIG)},
         {.state = state});
 }

@@ -10,11 +10,11 @@ diff --git a/include/ttmlir/Dialect/TTIR/IR/TTIROps.td b/include/ttmlir/Dialect/
 +  let description = [{
 +    stablehlo.rng_bit_generator with a state of two uint64 values.
 +    For low words w0, w1 and high words h0, h1,
-+    element i of `output` is the first word of Threefry-2x32-20 with counter
++    element i of `output` comes from Threefry-2x32-20 with counter
 +    (i, w1) and key Threefry((w0, h0), (h1, 0x1BD11BDA)), or with `philox`,
 +    Philox-4x32-10 with key (w0, h0) and counter (i, w1, 0, h1).
 +    `output_state` increments the second uint64 element by one modulo 2^64.
-+    `output` contains uint32 words.
++    Output uses word 0 for uint32 and words 0 and 1 (low, high) for uint64.
 +  }];
 +
 +  let arguments = (ins AnyRankedTensor:$initial_state,
@@ -30,7 +30,7 @@ diff --git a/include/ttmlir/Dialect/TTIR/IR/TTIROps.td b/include/ttmlir/Dialect/
 diff --git a/include/ttmlir/Dialect/TTNN/IR/TTNNOps.td b/include/ttmlir/Dialect/TTNN/IR/TTNNOps.td
 --- a/include/ttmlir/Dialect/TTNN/IR/TTNNOps.td
 +++ b/include/ttmlir/Dialect/TTNN/IR/TTNNOps.td
-@@ -3749,6 +3749,34 @@ def TTNN_RandOp : TTNN_CreationOp<"rand", [TTCore_NonCacheableTrait]> {
+@@ -3749,6 +3749,35 @@ def TTNN_RandOp : TTNN_CreationOp<"rand", [TTCore_NonCacheableTrait]> {
    let hasVerifier = 1;
  }
  
@@ -39,7 +39,7 @@ diff --git a/include/ttmlir/Dialect/TTNN/IR/TTNNOps.td b/include/ttmlir/Dialect/
 +    let description = [{
 +      ttnn::experimental::rng_bits: see ttir.rng_bit_generator. The kernels
 +      read a row-major uint64 state on the device. The updated state is
-+      row-major too; the uint32 bits are tiled.
++      row-major too. Only uint32 results use tiled layout.
 +    }];
 +
 +    let arguments = (ins AnyRankedTensor:$initial_state,
@@ -57,7 +57,8 @@ diff --git a/include/ttmlir/Dialect/TTNN/IR/TTNNOps.td b/include/ttmlir/Dialect/
 +        return wa::TTNNOperandsWorkarounds::createEmptyTTNNOperandsWorkarounds()
 +            .addInputOperandWorkaround(state)
 +            .addOutputOperandWorkaround(state)
-+            .addOutputOperandWorkaround(tile);
++            .addOutputOperandWorkaround(
++                getOutput().getType().getElementType().isInteger(64) ? state : tile);
 +      }
 +    }];
 +}

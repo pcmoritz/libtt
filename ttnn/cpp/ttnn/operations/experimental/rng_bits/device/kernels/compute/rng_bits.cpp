@@ -21,21 +21,41 @@
 #include "sfpi.h"
 
 namespace rng {
+// Each wide vector generates adjacent low and high words. A face stores
+// 16 rows of 8 pairs in memory order, so one tile holds 512 results.
+constexpr bool wide = get_arg(args::wide);
+constexpr uint32_t step = wide ? 2 : 1;
 
 // An SFPU load at DST offset 2 * d (d = 0..7) of a face gives lane l (0..31) the
 // element at face row 4 * (d / 2) + l / 8 and column 2 * (l % 8) + d % 2, and
 // the tile-id register holds 2 * l. Each lane's offset, in elements of a
 // row-major [..., W] tensor, from the element of its vector's first lane:
-// (l / 8) * W + 2 * (l % 8).
+// (l / 8) * W + 2 * (l % 8) for words, (l / 8) * W + l % 8 for pairs.
 sfpi_inline sfpi::vUInt lane_offsets(uint32_t W) {
     const sfpi::vUInt tile_id = sfpi::vUInt(sfpi::vInt(sfpi::vConstTileId));
     sfpi::vUInt offset = tile_id & 14u;
+    if constexpr (wide) {
+        offset = offset >> 1;
+    }
     const sfpi::vInt row = sfpi::vInt(tile_id >> 4);
     v_if((row & 1) != 0) { offset += sfpi::vUInt(W); }
     v_endif;
     v_if((row & 2) != 0) { offset += sfpi::vUInt(W << 1); }
     v_endif;
     return offset;
+}
+
+inline uint32_t face_row(uint32_t face) { return 16 * (wide ? face : face >> 1); }
+
+inline uint32_t face_offset(uint32_t face, uint32_t W) {
+    return face_row(face) * W + (wide ? 0 : 16 * (face & 1));
+}
+
+sfpi_inline void advance_vector() {
+    sfpi::dst_reg++;
+    if constexpr (wide) {
+        sfpi::dst_reg++;
+    }
 }
 
 // The index of the element of lane 0 of vector d of a face whose first element
@@ -91,17 +111,19 @@ inline void threefry_tile(
     _llk_math_eltwise_sfpu_start_(dst);
     const sfpi::vUInt lanes = lane_offsets(W);
     for (uint32_t face = 0; face < 4; ++face) {
-        const uint32_t face_row = 16 * (face >> 1);
-        const uint32_t face_index = base + face_row * W + 16 * (face & 1);
-        for (uint32_t d = 0; d < 8; ++d) {
-            if (face_row + 4 * (d >> 1) < rows_valid) {
+        const uint32_t face_index = base + face_offset(face, W);
+        for (uint32_t d = 0; d < 8; d += step) {
+            if (face_row(face) + 4 * (d >> 1) < rows_valid) {
                 // Counter (i, w1) plus the first key words (ks0, ks1).
                 sfpi::vUInt x0 = lanes + sfpi::vUInt(vector_index(face_index, W, d) + ks0);
                 sfpi::vUInt x1 = sfpi::vUInt(w1 + ks1);
                 threefry(x0, x1, ks0, ks1, ks2);
                 sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>() = sfpi::vInt(x0);
+                if constexpr (wide) {
+                    sfpi::dst_reg[1].mode<sfpi::DataLayout::I32>() = sfpi::vInt(x1);
+                }
             }
-            sfpi::dst_reg++;
+            advance_vector();
         }
         _llk_math_eltwise_sfpu_inc_dst_face_addr_();
     }
@@ -113,11 +135,11 @@ inline void index_tile(uint32_t dst, uint32_t base, uint32_t W) {
     _llk_math_eltwise_sfpu_start_(dst);
     const sfpi::vUInt lanes = lane_offsets(W);
     for (uint32_t face = 0; face < 4; ++face) {
-        const uint32_t face_index = base + 16 * (face >> 1) * W + 16 * (face & 1);
-        for (uint32_t d = 0; d < 8; ++d) {
+        const uint32_t face_index = base + face_offset(face, W);
+        for (uint32_t d = 0; d < 8; d += step) {
             sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>() =
                 sfpi::vInt(lanes + sfpi::vUInt(vector_index(face_index, W, d)));
-            sfpi::dst_reg++;
+            advance_vector();
         }
         _llk_math_eltwise_sfpu_inc_dst_face_addr_();
     }
@@ -151,18 +173,20 @@ inline void philox_half_round(uint32_t word, uint32_t other, uint32_t key, uint3
     _llk_math_eltwise_sfpu_start_(0);
     for (uint32_t face = 0; face < 4; ++face) {
 #pragma GCC unroll 8
-        for (uint32_t d = 0; d < 8; ++d) {
-            if (16 * (face >> 1) + 4 * (d >> 1) < rows_valid) {
+        for (uint32_t d = 0; d < 8; d += step) {
+            if (face_row(face) + 4 * (d >> 1) < rows_valid) {
                 sfpi::vUInt hi, lo;
                 mulhilo<multiplier>(sfpi::vUInt(sfpi::dst_reg[32 * word]), hi, lo);
                 if constexpr (!last_round) {
                     sfpi::dst_reg[32 * word].mode<sfpi::DataLayout::I32>() = sfpi::vInt(lo);
+                } else if constexpr (wide) {
+                    sfpi::dst_reg[32 * other + 1].mode<sfpi::DataLayout::I32>() = sfpi::vInt(lo);
                 }
                 hi ^= sfpi::vUInt(sfpi::dst_reg[32 * other]);
                 hi ^= sfpi::vUInt(key);
                 sfpi::dst_reg[32 * other].mode<sfpi::DataLayout::I32>() = sfpi::vInt(hi);
             }
-            sfpi::dst_reg++;
+            advance_vector();
         }
         _llk_math_eltwise_sfpu_inc_dst_face_addr_();
     }
@@ -207,23 +231,37 @@ void kernel_main() {
     });
 
     for (uint32_t tile = first_tile; tile < first_tile + num_tiles; ++tile) {
-        // Tile (b, tr, tc) starts at element (b * H + tr * 32) * W + tc * 32.
-        const uint32_t tc = tile % Wt;
-        const uint32_t tr = (tile / Wt) % Ht;
-        const uint32_t b = tile / (Wt * Ht);
-        const uint32_t base = (b * H + tr * 32) * W + tc * 32;
+        uint32_t base, rows_valid, stride;
+        if constexpr (get_arg(args::wide)) {
+            if (W <= 8) {
+                base = tile * 64 * W;
+                stride = W;
+                rows_valid = H - tile * 64;
+            } else {
+                const uint32_t start = (tile % Wt) * 512;
+                base = (tile / Wt) * W + start;
+                stride = 8;
+                rows_valid = (W - start - 1) / 8 + 1;
+            }
+        } else {
+            const uint32_t tc = tile % Wt;
+            const uint32_t tr = (tile / Wt) % Ht;
+            const uint32_t b = tile / (Wt * Ht);
+            base = (b * H + tr * 32) * W + tc * 32;
+            stride = W;
+            rows_valid = H - tr * 32;
+        }
         uint32_t out_dst = 0;
-        const uint32_t rows_valid = H - tr * 32 < 32 ? H - tr * 32 : 32;
 
         tile_regs_acquire();
         if constexpr (!philox) {
             MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-            MATH((rng::threefry_tile(0, base, W, rows_valid, ks0, ks1, ks0 ^ ks1 ^ 0x1BD11BDA, w1)));
+            MATH((rng::threefry_tile(0, base, stride, rows_valid, ks0, ks1, ks0 ^ ks1 ^ 0x1BD11BDA, w1)));
         } else {
             // The four counter words, renamed after each round.
             uint32_t x[4] = {0, 1, 2, 3};
             MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-            MATH((rng::index_tile(x[0], base, W)));
+            MATH((rng::index_tile(x[0], base, stride)));
             fill_tile_init();
             fill_tile_int<DataFormat::UInt32>(x[1], w1);
             fill_tile_int<DataFormat::UInt32>(x[2], 0);
@@ -242,7 +280,7 @@ void kernel_main() {
                 x[2] = x[3];
                 x[3] = low0;
             }
-            // Only the first word of the final Philox round is returned.
+            // This half of the final round produces both words used by UINT64.
             MATH((rng::philox_half_round<0xCD9E8D57, true>(x[2], x[1], k0, rows_valid)));
             out_dst = x[1];
         }

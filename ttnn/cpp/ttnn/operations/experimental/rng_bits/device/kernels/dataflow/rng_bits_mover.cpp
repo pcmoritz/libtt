@@ -49,7 +49,24 @@ void kernel_main() {
     const uint32_t tile_bytes = out_dfb.get_entry_size();
     for (uint32_t tile = first_tile; tile < first_tile + num_tiles; ++tile) {
         out_dfb.wait_front(1);
-        noc.async_write(out_dfb, bits, tile_bytes, {.offset_bytes = 0}, {.page_id = tile});
+        if constexpr (get_arg(args::wide)) {
+            const uint32_t W = get_arg(args::W);
+            if (W <= 8) {
+                // Each face row starts on a NoC-aligned boundary, even for odd W.
+                const uint32_t rows = std::min<uint32_t>(64, get_arg(args::H) - tile * 64);
+                for (uint32_t i = 0; i < rows; ++i) {
+                    noc.async_write(out_dfb, bits, W * 8, {.offset_bytes = i * 64}, {.page_id = tile * 64 + i});
+                }
+            } else {
+                const uint32_t Wt = get_arg(args::Wt);
+                const uint32_t start = (tile % Wt) * 512;
+                const uint32_t n = std::min<uint32_t>(512, W - start);
+                noc.async_write(
+                    out_dfb, bits, n * 8, {.offset_bytes = 0}, {.page_id = tile / Wt, .offset_bytes = start * 8});
+            }
+        } else {
+            noc.async_write(out_dfb, bits, tile_bytes, {.offset_bytes = 0}, {.page_id = tile});
+        }
         noc.async_writes_flushed();
         out_dfb.pop_front(1);
     }

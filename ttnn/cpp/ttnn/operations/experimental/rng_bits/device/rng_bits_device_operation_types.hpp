@@ -11,6 +11,7 @@ namespace ttnn::experimental::prim {
 struct RngBitsParams {
     ttnn::Shape shape;
     RngAlgorithm algorithm;
+    ttnn::DataType dtype;
     tt::tt_metal::MemoryConfig output_mem_config;
 };
 
