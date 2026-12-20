@@ -56,6 +56,8 @@
 #include "llvm/Support/raw_ostream.h"
 
 namespace mlir::tt::stablehlo {
+LogicalResult lowerIntegerScatters(ArrayRef<Operation *> scatters);
+
 namespace {
 
 namespace shlo = ::mlir::stablehlo;
@@ -134,7 +136,7 @@ SmallVector<int64_t> contiguousStrides(ArrayRef<int64_t> shape) {
 
 bool isView(Operation *op) {
   return isa<shlo::ReshapeOp, shlo::BroadcastInDimOp, shlo::TransposeOp,
-             shlo::SliceOp>(op);
+             shlo::SliceOp, ttir::ReshapeOp, ttir::PermuteOp>(op);
 }
 
 Type u32Type(MLIRContext *ctx) {
@@ -235,7 +237,8 @@ Value lowerElementwise(Operation *op, Type resultType, ValueRange inputs,
       isSigned = true;
     }
   }
-  if (!isa<shlo::BroadcastInDimOp, shlo::TransposeOp, shlo::SliceOp>(op)) {
+  if (!isa<shlo::BroadcastInDimOp, shlo::TransposeOp, ttir::PermuteOp,
+           shlo::SliceOp>(op)) {
     // Reshapes also read the input in contiguous order.
     return elementwise(builder, op->getLoc(), resultType, inputs, opcode,
                        isSigned);
@@ -252,8 +255,11 @@ Value lowerElementwise(Operation *op, Type resultType, ValueRange inputs,
         strides[outDim] = inStrides[inDim];
       }
     }
-  } else if (auto transpose = dyn_cast<shlo::TransposeOp>(op)) {
-    for (auto [outDim, inDim] : llvm::enumerate(transpose.getPermutation())) {
+  } else if (isa<shlo::TransposeOp, ttir::PermuteOp>(op)) {
+    auto permutation = isa<shlo::TransposeOp>(op)
+                           ? cast<shlo::TransposeOp>(op).getPermutation()
+                           : cast<ttir::PermuteOp>(op).getPermutation();
+    for (auto [outDim, inDim] : llvm::enumerate(permutation)) {
       strides[outDim] = inStrides[inDim];
     }
   } else {
@@ -376,7 +382,7 @@ bool movesData(Operation *op) {
 }
 
 bool isIndexOperand(Operation *op, unsigned i) {
-  if (isa<shlo::GatherOp, shlo::ScatterOp>(op)) {
+  if (isa<shlo::GatherOp, shlo::ScatterOp, ttir::RowsScatterOp>(op)) {
     return i == 1;
   }
   return (isa<shlo::DynamicSliceOp>(op) && i >= 1) ||
@@ -632,8 +638,8 @@ private:
         // Unsupported ops (scatter indices, sort keys, dots, custom calls)
         // always take the low word.
         Demand d = kSaturate;
-        if (isa<func::ReturnOp, ttir::WideIntOp>(op)) {
-          d = kAll;
+        if (isa<func::ReturnOp, ttir::WideIntOp, ttir::RowsScatterOp>(op)) {
+          d = isIndexOperand(op, operand.getOperandNumber()) ? kSaturate : kAll;
         } else if (Value to = forwardedTo(operand)) {
           d = demand.lookup(to);
         } else if (supported) {
@@ -686,7 +692,8 @@ private:
     }
     if (movesData(op) ||
         isa<shlo::AndOp, shlo::OrOp, shlo::XorOp, shlo::NotOp, shlo::MinOp,
-            shlo::MaxOp, shlo::ClampOp, shlo::SelectOp>(op)) {
+            shlo::MaxOp, shlo::ClampOp, shlo::SelectOp,
+            ttir::RowsScatterOp>(op)) {
       return llvm::all_of(op->getOpOperands(), [&](OpOperand &operand) {
         return isIndexOperand(op, operand.getOperandNumber()) ||
                fits32(operand.get());
@@ -738,6 +745,14 @@ private:
         fits.insert(result);
         continue;
       }
+      if (auto scatter = dyn_cast<ttir::RowsScatterOp>(op)) {
+        // Min/max compare full values even for a narrow consumer. The table
+        // and source views inserted by IndexedRows also extend narrow inputs.
+        wideValues.insert(scatter.getTable());
+        wideValues.insert(scatter.getSource());
+        wideValues.insert(result);
+        continue;
+      }
       if (auto constant = dyn_cast<shlo::ConstantOp>(op)) {
         auto attr = dyn_cast<DenseIntElementsAttr>(constant.getValue());
         if (!attr) {
@@ -777,7 +792,8 @@ private:
     if (Value to = forwardedTo(use)) {
       return wideValues.contains(to);
     }
-    return isa<ttir::WideIntOp>(user);
+    return isa<ttir::WideIntOp, ttir::RowsScatterOp>(user) &&
+           !isIndexOperand(user, use.getOperandNumber());
   }
 
   // All narrow users of a wide value share one low-word copy.
@@ -829,7 +845,7 @@ private:
         op->erase();
       }
     }
-    // Only entry arguments and shard_map arguments and results remain.
+    // Retype function arguments, shard_map values and row reductions in place.
     for (Value value : wideValues) {
       Type type = value.getType();
       value.setType(toWide(type));
@@ -997,7 +1013,8 @@ void lowerLowWord(Operation *op) {
 }
 
 WalkResult lowerUnsigned(Operation *op) {
-  if (!isa_and_nonnull<shlo::StablehloDialect>(op->getDialect())) {
+  if (!isa_and_nonnull<shlo::StablehloDialect>(op->getDialect()) &&
+      !isa<ttir::ReshapeOp, ttir::PermuteOp>(op)) {
     return WalkResult::advance();
   }
   if (auto rng = dyn_cast<shlo::RngBitGeneratorOp>(op)) {
@@ -1032,18 +1049,24 @@ WalkResult lowerUnsigned(Operation *op) {
   return WalkResult::skip();
 }
 
-// A wide_int reader already understands strided inputs. Fold single-use
-// views into the reader, keeping type conversions explicit.
+// Drop identity copies and fold single-use views into strided reads.
+// Keep type conversions explicit.
 void foldViews(func::FuncOp func) {
   func.walk([](ttir::WideIntOp view) {
-    if (view.getOpcode() != static_cast<uint32_t>(Opcode::Copy) ||
-        !view->hasOneUse()) {
+    if (view.getOpcode() != static_cast<uint32_t>(Opcode::Copy)) {
       return;
     }
     Value source = view.getInputs().front();
     auto type = cast<RankedTensorType>(view.getType());
-    if (cast<RankedTensorType>(source.getType()).getElementType() !=
-        type.getElementType()) {
+    if (source.getType() == type && view.getOffsets().front() == 0 &&
+        llvm::equal(view.getStrides(), contiguousStrides(type.getShape()))) {
+      view.replaceAllUsesWith(source);
+      view.erase();
+      return;
+    }
+    if (!view->hasOneUse() ||
+        cast<RankedTensorType>(source.getType()).getElementType() !=
+            type.getElementType()) {
       return;
     }
     OpOperand &use = *view->use_begin();
@@ -1127,7 +1150,19 @@ public:
       if (decompositions.contains(func.getSymName())) {
         continue;
       }
-      walkInScope(func, lowerUpdateSlice);
+      SmallVector<Operation *> scatters;
+      walkInScope(func, [&](Operation *op) {
+        if (isa<shlo::ScatterOp>(op) && op->getNumResults() == 1 &&
+            (isU64(op->getResult(0).getType()) ||
+             (wideSigned && isNarrowI64(op->getResult(0).getType()))) &&
+            llvm::all_of(op->getOperandTypes(), kernelType)) {
+          scatters.push_back(op);
+        }
+        lowerUpdateSlice(op);
+      });
+      if (!scatters.empty() && failed(lowerIntegerScatters(scatters))) {
+        return signalPassFailure();
+      }
       if (wideSigned) {
         WideIntegers(func).run();
       }

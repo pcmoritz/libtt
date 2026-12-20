@@ -51,6 +51,8 @@ uint32_t elem_kind(tt::tt_metal::DataType dtype) {
         case DataType::UINT16: return 7;
         case DataType::INT8: return 8;
         case DataType::UINT8: return 9;
+        case DataType::INT64: return 10;
+        case DataType::UINT64: return 11;
         default: return 0;
     }
 }

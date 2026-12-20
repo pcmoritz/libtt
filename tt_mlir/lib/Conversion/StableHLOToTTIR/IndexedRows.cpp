@@ -100,39 +100,30 @@ struct Canonical {
   SmallVector<OperandDim> dims;
   int64_t B = 1, N = 1, W = 1; // W: over the row components
   int64_t columnWindow = 1;
+  bool unbatched = false;
 
-  // The table's shape: [B, N, row dims...], or [B, N, R] with a column
-  // component (R the last dimension's extent).
-  SmallVector<int64_t> tableShape() const {
-    SmallVector<int64_t> shape{B, N};
-    if (column) {
-      shape.push_back(sizes.back());
-    } else {
-      for (int64_t d : rowDims) {
-        shape.push_back(dims[d].size);
-      }
-      if (rowDims.empty()) {
-        shape.push_back(1);
-      }
+  // Table and updates share all dimensions except the number of rows.
+  SmallVector<int64_t> rowsShape(int64_t rows) const {
+    if (unbatched) {
+      return {rows, dims.back().size};
+    }
+    SmallVector<int64_t> shape{B, rows};
+    for (int64_t d : rowDims) {
+      shape.push_back(dims[d].size);
+    }
+    if (rowDims.empty()) {
+      shape.push_back(1);
     }
     return shape;
   }
 
-  // The shape of `positions` gathered rows: [B, positions * W, row dims...],
-  // or [B, positions * W * columnWindow] with a column component.
+  SmallVector<int64_t> tableShape() const {
+    return column ? SmallVector<int64_t>{B, N, sizes.back()} : rowsShape(N);
+  }
+
   SmallVector<int64_t> gatheredShape(int64_t positions) const {
-    SmallVector<int64_t> shape{B, positions * W};
-    if (column) {
-      shape.back() *= columnWindow;
-    } else {
-      for (int64_t d : rowDims) {
-        shape.push_back(dims[d].size);
-      }
-      if (rowDims.empty()) {
-        shape.push_back(1);
-      }
-    }
-    return shape;
+    return column ? SmallVector<int64_t>{B, positions * W * columnWindow}
+                  : rowsShape(positions * W);
   }
 };
 
@@ -956,6 +947,9 @@ public:
       }
     }
     Canonical c = canonicalize(dims);
+    // Avoid copying whole matrices to add a unit batch in the wide pass.
+    c.unbatched = !getTypeConverter() && originalRank == 2 && !c.column &&
+                  c.componentDims == ArrayRef<int64_t>{0};
     SmallVector<int64_t> indexBatchingDims;
     for (int64_t d = 0; d < originalRank; ++d) {
       if (auto *it = llvm::find(inputBatchingDims, d);
@@ -966,9 +960,14 @@ public:
     }
 
     Value table = buildTable(rewriter, loc, operand, c);
-    IndexLayout layout =
-        buildIndices(rewriter, loc, adaptor.getScatterIndices(), indexVectorDim,
-                     indexBatchingDims, c);
+    Value indices = adaptor.getScatterIndices();
+    if (indicesType.getElementType().isUnsignedInteger(64)) {
+      // Rows use 32-bit indices. Narrow before reshaping the index pages.
+      indices = rewriter.create<mlir::stablehlo::ConvertOp>(
+          loc, indicesType.clone(rewriter.getIntegerType(32, false)), indices);
+    }
+    IndexLayout layout = buildIndices(rewriter, loc, indices, indexVectorDim,
+                                      indexBatchingDims, c);
     if (layout.Bi != 1 && layout.Bi != c.B) {
       return rewriter.notifyMatchFailure(
           srcOp, "index batches do not match the table's");
@@ -1327,6 +1326,28 @@ public:
 };
 
 } // namespace
+
+namespace stablehlo {
+
+// Expose integer scatter reductions before the wide integer pass so that
+// their inputs, views and results all participate in its range analysis.
+LogicalResult lowerIntegerScatters(ArrayRef<Operation *> scatters) {
+  MLIRContext *ctx = scatters.front()->getContext();
+  ConversionTarget target(*ctx);
+  using Scatter = mlir::stablehlo::ScatterOp;
+  target.addDynamicallyLegalOp<Scatter>([](Scatter op) {
+    auto update = classifyUpdateComputation(op.getUpdateComputation());
+    return !update || (update->reduce != ttcore::ReduceType::Min &&
+                       update->reduce != ttcore::ReduceType::Max);
+  });
+  target.addLegalDialect<ttir::TTIRDialect>();
+  target.addLegalOp<mlir::stablehlo::ConvertOp>();
+  RewritePatternSet patterns(ctx);
+  patterns.add<ScatterConversionPattern>(ctx);
+  return applyPartialConversion(scatters, target, std::move(patterns));
+}
+
+} // namespace stablehlo
 
 void populateIndexedRowsToTTIRPatterns(MLIRContext *ctx,
                                        RewritePatternSet &patterns,
