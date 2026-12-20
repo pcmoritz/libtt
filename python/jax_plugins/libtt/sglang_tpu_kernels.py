@@ -188,6 +188,17 @@ def _ragged_paged_attention(module):
                 sm_scale,
             )
             return out.astype(out_dtype or queries.dtype), cache
+
+        # Gather only the query chunk and its lookback. Allow for the first
+        # key to start partway through a page, then round up to whole pages.
+        if sliding_window is not None and causal:
+            keep = (tokens + sliding_window - 1 + 2 * (page_size - 1)) // page_size
+            if keep < pages_per_seq:
+                first = jnp.clip(-(-kv_lens // page_size) - keep, 0, pages_per_seq - keep)
+                columns = jnp.arange(seqs, dtype=jnp.int32) * pages_per_seq + first
+                table = page_indices[columns[:, None] + jnp.arange(keep, dtype=jnp.int32)]
+                position = position - first[seq] * page_size
+                pages_per_seq = keep
         context = cache[table]
         k = context[:, :, :kv_heads, :, :head_dim]
         v = context[:, :, :kv_heads, :, cache_head_dim : cache_head_dim + head_dim]
