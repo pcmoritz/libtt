@@ -761,6 +761,7 @@ git_repository(
         "//third_party/tt_xla:tt_mlir_empty_concat.patch",
         "//third_party/tt_xla:tt_mlir_triangular_solve.patch",
         "//third_party/tt_xla:tt_mlir_pad_sum_concat.patch",
+        "//third_party/tt_xla:tt_mlir_cholesky.patch",
         "//third_party/tt_xla:tt_mlir_matmul_epilogues.patch",
         "//third_party/tt_xla:tt_mlir_physical_layouts.patch",
         "//third_party/tt_xla:tt_mlir_cross_entropy_fw_f32.patch",

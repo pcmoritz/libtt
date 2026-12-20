@@ -175,6 +175,9 @@ TORCH_TPU_SMOKE_TEST_ARGS = [
     "tests/ops_test.py::TestOps::test_aminmax",
     "tests/ops_test.py::TestOps::test_softmax",
     "tests/ops_test.py::TestOps::test_safe_softmax",
+    # Upper Cholesky factors with multiple batch dimensions and a failed pivot.
+    "tests/ops_unit_test.py::OpsUnitTest::test_linalg_cholesky_ex25",
+    "tests/ops_unit_test.py::OpsUnitTest::test_linalg_cholesky_ex_non_positive_definite1",
     # Large int64 values in arithmetic, random ranges, overflow checks and scatter.
     "tests/ops_test.py::TestOps::test_abs",
     "tests/ops_unit_test.py::OpsUnitTest::test_arange_large_int",
