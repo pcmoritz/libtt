@@ -63,3 +63,21 @@ diff --git ttnn/cpp/ttnn/operations/functions.hpp ttnn/cpp/ttnn/operations/funct
                        .to_layout(layout);
      if (device != nullptr) {
          output = output.to_device(device, output_mem_config);
+diff --git ttnn/cpp/ttnn/operations/reduction/prod/prod.cpp ttnn/cpp/ttnn/operations/reduction/prod/prod.cpp
+--- ttnn/cpp/ttnn/operations/reduction/prod/prod.cpp
++++ ttnn/cpp/ttnn/operations/reduction/prod/prod.cpp
+@@ -54,10 +54,12 @@ inline Tensor compute_prod_nc(const Tensor& temp, int64_t dim, const MemoryConfig
+     return tt::operations::primary::prod_nc(
+         formatted_input_tensor,
+-        ttnn::zeros(
++        // prod_nc writes every output tile. Zero-filling here would issue
++        // a host write, which is illegal during device trace capture.
++        ttnn::empty(
+             ttnn_shape,
+             formatted_input_tensor.dtype(),
+             formatted_input_tensor.layout(),
+-            *ttnn_device,
++            ttnn_device,
+             output_mem_config),
+         dimension,
+         output_mem_config);

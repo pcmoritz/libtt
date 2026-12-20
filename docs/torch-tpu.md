@@ -29,6 +29,10 @@ and then loads `jax_plugins/libtt/tpu_compat.py`, which runs before torch_tpu:
 
 - `TPU_LIBRARY_PATH` defaults to the wheel's `libtt.so`, which torch_tpu loads
   as its PJRT plugin.
+- `TORCH_TPU_INTERNAL_ENABLE_REASSOCIATE_NORM_WEIGHTS` defaults to `0`.
+  This keeps the weight offset in `x * (1 + weight)` so libtt can fuse
+  Gemma-style RMSNorm and preserve the order of the FP32 operations.
+  Set it to `1` to use torch_tpu 0.3's rewrite.
 - torch_tpu only opens a device when its PCI scan finds a Google TPU; its
   device count reports the Tenstorrent chips instead.
 - torch_tpu's flash attention is a Pallas kernel that only TPUs run, so it is
