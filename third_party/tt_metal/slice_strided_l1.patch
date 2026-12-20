@@ -1,0 +1,18 @@
+diff --git ttnn/cpp/ttnn/operations/data_movement/slice/device/slice_program_factory_rm_stride.cpp ttnn/cpp/ttnn/operations/data_movement/slice/device/slice_program_factory_rm_stride.cpp
+--- ttnn/cpp/ttnn/operations/data_movement/slice/device/slice_program_factory_rm_stride.cpp
++++ ttnn/cpp/ttnn/operations/data_movement/slice/device/slice_program_factory_rm_stride.cpp
+@@ -5,2 +5,3 @@
++#include "ttnn/operations/data_movement/common/common.hpp"
+ #include "ttnn/operations/data_movement/slice/device/slice_device_operation.hpp"
+ #include "ttnn/operations/data_movement/slice/device/slice_program_factory_rm_stride.hpp"
+@@ -74,6 +75,9 @@
++    // The reader compacts each input row in place. Both kernels consume
++    // one entry at a time, so a second row is optional when L1 is tight.
++    const auto l1_budget = ttnn::operations::data_movement::get_max_l1_space(input_tensor);
+     DataflowBufferSpec dfb_in{
+         .unique_id = STRIDE_IN,
+         .entry_size = dfb_entry_size_aligned,
+-        .num_entries = 2,
++        .num_entries = dfb_entry_size_aligned <= l1_budget / 2 ? 2u : 1u,
+         .data_format_metadata = dfb_data_format,
+     };
