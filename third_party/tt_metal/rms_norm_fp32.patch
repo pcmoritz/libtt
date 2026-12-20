@@ -1,0 +1,35 @@
+diff --git ttnn/cpp/ttnn/operations/normalization/layernorm/device/layernorm_op_multi_core.cpp ttnn/cpp/ttnn/operations/normalization/layernorm/device/layernorm_op_multi_core.cpp
+--- ttnn/cpp/ttnn/operations/normalization/layernorm/device/layernorm_op_multi_core.cpp
++++ ttnn/cpp/ttnn/operations/normalization/layernorm/device/layernorm_op_multi_core.cpp
+@@ -1068,4 +1068,17 @@
+         compute.compiler_options.defines.emplace("FUSE_BETA", "1");
+     }
++    const bool fp32_rms =
++        rms_norm && compensated_finalizer_arch && fp32_dest_acc_en && !input_is_row_major && !use_row_major_kernel &&
++        !fuse_pre_add && !beta && !operation_attributes.fused_activation &&
++        out_data_format == tt::DataFormat::Float32 &&
++        (gamma ? (in_data_format == tt::DataFormat::Float32 && gamma_data_format == tt::DataFormat::Float32)
++               : (in_data_format == tt::DataFormat::Float32 || in_data_format == tt::DataFormat::Float16_b));
++    if (fp32_rms) {
++        compute.source = "ttnn/cpp/ttnn/operations/normalization/layernorm/device/kernels/compute/rms_norm_fp32.cpp";
++        compute.compile_time_args.emplace("streaming", large_tensor_needed);
++        compute.compile_time_args.emplace("bf16_input", in_data_format == tt::DataFormat::Float16_b);
++        // The reader's epsilon tile is BF16. Pass the original FP32 bits to the SFPU.
++        compute.compile_time_args.emplace("epsilon", std::bit_cast<uint32_t>(eps));
++    }
+     if (rms_norm) {
+         compute.compiler_options.defines.emplace("RMSNORM", "1");
+@@ -1204,4 +1217,13 @@
+             unpack_to_dest.push_back(ACCUMULATE);
+         }
++        if (fp32_rms) {
++            if (in_data_format == tt::DataFormat::Float32) {
++                unpack_to_dest.push_back(IN);
++            }
++            unpack_to_dest.push_back(EX2PE);
++            if (gamma) {
++                unpack_to_dest.push_back(GAMMA);
++            }
++        }
+         if (welford_fp32_alias) {
+             unpack_to_dest.push_back(X_WELFORD);
