@@ -659,6 +659,18 @@ diff --git a/lib/Dialect/D2M/Transforms/GenericFusion.cpp b/lib/Dialect/D2M/Tran
    if (!producer.hasCompatibleBlocking(consumer)) {
      return false;
    }
+diff --git a/lib/Dialect/D2M/Utils/GridSelectionUtils.cpp b/lib/Dialect/D2M/Utils/GridSelectionUtils.cpp
+--- a/lib/Dialect/D2M/Utils/GridSelectionUtils.cpp
++++ b/lib/Dialect/D2M/Utils/GridSelectionUtils.cpp
+@@ -178,7 +178,7 @@ computeOptimalVirtualGrid(ArrayRef<int64_t> physicalShape,
+       }
+       if (dim == factors.size()) {
+         if (currentVolume > bestGridVolume && isLegalVolume(currentVolume)) {
+-          bestGrid.assign(candidateGrid.begin(), candidateGrid.end());
++          bestGrid = candidateGrid;
+           bestGridVolume = currentVolume;
+         }
+         return;
 diff --git a/lib/Dialect/D2M/Utils/Utils.cpp b/lib/Dialect/D2M/Utils/Utils.cpp
 --- a/lib/Dialect/D2M/Utils/Utils.cpp
 +++ b/lib/Dialect/D2M/Utils/Utils.cpp
