@@ -24,6 +24,8 @@ cc_library(
 filegroup(
     name = "kernels",
     srcs = glob(KERNELS) + [
+        # The program factory and both kernels share the UINT64 tile layout.
+        "cpp/ttnn/operations/experimental/rng_bits/device/rng_bits_tile.hpp",
         # The opcode enum is shared by the compiler, host and device kernels.
         "cpp/ttnn/operations/experimental/wide_int/wide_int_op.hpp",
     ],

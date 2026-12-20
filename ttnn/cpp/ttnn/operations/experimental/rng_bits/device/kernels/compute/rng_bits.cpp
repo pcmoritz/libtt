@@ -16,13 +16,13 @@
 #include "api/compute/reg_api.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
+#include "ttnn/operations/experimental/rng_bits/device/rng_bits_tile.hpp"
 
 #ifdef TRISC_MATH
 #include "sfpi.h"
 
 namespace rng {
-// Each wide vector generates adjacent low and high words. A face stores
-// 16 rows of 8 pairs in memory order, so one tile holds 512 results.
+// Each wide vector generates adjacent low and high words.
 constexpr bool wide = get_arg(args::wide);
 constexpr uint32_t step = wide ? 2 : 1;
 
@@ -233,16 +233,10 @@ void kernel_main() {
     for (uint32_t tile = first_tile; tile < first_tile + num_tiles; ++tile) {
         uint32_t base, rows_valid, stride;
         if constexpr (get_arg(args::wide)) {
-            if (W <= 8) {
-                base = tile * 64 * W;
-                stride = W;
-                rows_valid = H - tile * 64;
-            } else {
-                const uint32_t start = (tile % Wt) * 512;
-                base = (tile / Wt) * W + start;
-                stride = 8;
-                rows_valid = (W - start - 1) / 8 + 1;
-            }
+            const auto region = rng::wide_tile(tile, W, H, Wt);
+            base = region.base(W);
+            stride = region.stride(W);
+            rows_valid = region.compute_rows();
         } else {
             const uint32_t tc = tile % Wt;
             const uint32_t tr = (tile / Wt) % Ht;

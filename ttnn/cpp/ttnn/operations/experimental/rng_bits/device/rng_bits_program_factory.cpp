@@ -9,12 +9,14 @@
 #include <vector>
 
 #include <tt-metalium/constants.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/work_split.hpp>
 
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
+#include "ttnn/operations/experimental/rng_bits/device/rng_bits_tile.hpp"
 #include "ttnn/operations/top_half_tile.hpp"
 
 using namespace tt::constants;
@@ -29,17 +31,26 @@ ttnn::device_operation::ProgramArtifacts RngBitsProgramFactory::create_program_a
     const auto& new_state = tensor_return_value.at(1).mesh_tensor();
     const auto& device = state.device();
 
-    // UINT32 uses padded 32x32 tiles. UINT64 uses the four faces in
-    // memory order as 64 rows of 8 pairs, or one run of up to 512 pairs.
     const auto& logical = bits.logical_shape();
-    const auto& padded = bits.padded_shape();
     const bool wide = params.dtype == DataType::UINT64;
     const uint32_t W = logical.rank() == 0 ? 1 : logical[-1];
-    const uint32_t H = wide ? logical.volume() / W : (logical.rank() >= 2 ? logical[-2] : 1);
-    const uint32_t Wt = wide ? 1 + (W - 1) / 512 : padded[-1] / TILE_WIDTH;
-    const uint32_t Ht = wide ? 1 : padded[-2] / TILE_HEIGHT;
-    const uint32_t num_tiles = wide ? (W <= 8 ? 1 + (H - 1) / 64 : H * Wt)
-                                    : bits.physical_volume() / (TILE_HEIGHT * TILE_WIDTH);
+    uint32_t H, Wt, Ht, num_tiles;
+    std::optional<tt::tt_metal::Tile> half_tile;
+    if (wide) {
+        // Row-major output flattens all leading dimensions into pages.
+        H = logical.volume() / W;
+        Wt = tt::div_up(W, rng::pairs_per_tile);
+        Ht = tt::div_up(H, rng::rows_per_tile(W));
+        num_tiles = Ht * Wt;
+    } else {
+        // Tiled output keeps the batch dimensions separate.
+        const auto& padded = bits.padded_shape();
+        H = logical.rank() >= 2 ? logical[-2] : 1;
+        Wt = padded[-1] / TILE_WIDTH;
+        Ht = padded[-2] / TILE_HEIGHT;
+        num_tiles = bits.physical_volume() / (TILE_HEIGHT * TILE_WIDTH);
+        half_tile = ttnn::operations::top_half_tile(bits.tensor_spec());
+    }
 
     const auto grid = device.compute_with_storage_grid_size();
     const auto [num_cores, all_cores, core_group_1, core_group_2, tiles_per_core_1, tiles_per_core_2] =
@@ -55,9 +66,6 @@ ttnn::device_operation::ProgramArtifacts RngBitsProgramFactory::create_program_a
 
     // Keep the input and updated state in separate aligned pages of one entry.
     const uint32_t state_page_bytes = tensor_args.state.buffer()->aligned_page_size();
-    // Rows in the top halves of their tiles are packed and written as 16x32 tiles (see top_half_tile).
-    const std::optional<tt::tt_metal::Tile> half_tile =
-        wide ? std::nullopt : ttnn::operations::top_half_tile(bits.tensor_spec());
     const uint32_t tile_bytes = ttnn::operations::tile_size_of(half_tile, tt::DataFormat::UInt32);
     Group<DataflowBufferSpec> dataflow_buffers = {
         {.unique_id = STATE_DFB,

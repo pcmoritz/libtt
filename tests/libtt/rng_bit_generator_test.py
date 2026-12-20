@@ -190,7 +190,7 @@ def test_uint64_prefix(algorithm):
     np.testing.assert_array_equal(new, advanced(old, values.size))
     _, low = bits(old, shape, np.uint32, algorithm)
     np.testing.assert_array_equal(values.astype(np.uint32), low)
-    for smaller in [(129, 1), (65, 7), (5, 511), (5, 512)]:
+    for smaller in [(129, 1), (65, 7), (65, 8), (65, 9), (5, 511), (5, 512)]:
         _, prefix = bits(old, smaller, np.uint64, algorithm)
         np.testing.assert_array_equal(prefix.ravel(), values.ravel()[:prefix.size])
 

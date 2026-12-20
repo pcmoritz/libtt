@@ -13,6 +13,7 @@
 #include "api/dataflow/noc.h"
 #include "api/tensor/noc_traits.h"
 #include "experimental/kernel_args.h"
+#include "ttnn/operations/experimental/rng_bits/device/rng_bits_tile.hpp"
 
 void kernel_main() {
     constexpr uint32_t state_page_bytes = get_arg(args::state_page_bytes);
@@ -50,19 +51,15 @@ void kernel_main() {
     for (uint32_t tile = first_tile; tile < first_tile + num_tiles; ++tile) {
         out_dfb.wait_front(1);
         if constexpr (get_arg(args::wide)) {
-            const uint32_t W = get_arg(args::W);
-            if (W <= 8) {
-                // Each face row starts on a NoC-aligned boundary, even for odd W.
-                const uint32_t rows = std::min<uint32_t>(64, get_arg(args::H) - tile * 64);
-                for (uint32_t i = 0; i < rows; ++i) {
-                    noc.async_write(out_dfb, bits, W * 8, {.offset_bytes = i * 64}, {.page_id = tile * 64 + i});
-                }
-            } else {
-                const uint32_t Wt = get_arg(args::Wt);
-                const uint32_t start = (tile % Wt) * 512;
-                const uint32_t n = std::min<uint32_t>(512, W - start);
+            const auto region = rng::wide_tile(tile, get_arg(args::W), get_arg(args::H), get_arg(args::Wt));
+            constexpr uint32_t pair_bytes = sizeof(uint64_t);
+            for (uint32_t i = 0; i < region.rows; ++i) {
                 noc.async_write(
-                    out_dfb, bits, n * 8, {.offset_bytes = 0}, {.page_id = tile / Wt, .offset_bytes = start * 8});
+                    out_dfb,
+                    bits,
+                    region.columns * pair_bytes,
+                    {.offset_bytes = i * rng::pairs_per_row * pair_bytes},
+                    {.page_id = region.page + i, .offset_bytes = region.start * pair_bytes});
             }
         } else {
             noc.async_write(out_dfb, bits, tile_bytes, {.offset_bytes = 0}, {.page_id = tile});
