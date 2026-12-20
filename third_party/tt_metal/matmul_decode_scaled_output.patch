@@ -545,7 +545,7 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/matmul_device_operation_types.
 diff --git ttnn/cpp/ttnn/operations/matmul/matmul.cpp ttnn/cpp/ttnn/operations/matmul/matmul.cpp
 --- ttnn/cpp/ttnn/operations/matmul/matmul.cpp
 +++ ttnn/cpp/ttnn/operations/matmul/matmul.cpp
-@@ -528,6 +528,98 @@ Tensor matmul_swiglu(
+@@ -528,6 +528,116 @@ Tensor matmul_swiglu(
          .at(0);
  }
  
@@ -585,6 +585,24 @@ diff --git ttnn/cpp/ttnn/operations/matmul/matmul.cpp ttnn/cpp/ttnn/operations/m
 +        if (decode != nullptr && decode->k_splits == 1) {
 +            decode->fuse_swiglu = true;
 +            decode->exact_swiglu = true;
++            // The planner sizes reads before pairing gate and up tiles. For
++            // long K on Blackhole, keep each read to at most eight FP8 tiles
++            // across both halves when all pairs fit in one pass.
++            if (!transpose_b && input_tensor_a.dtype() == DataType::FP8_E4M3 &&
++                input_tensor_b.dtype() == DataType::FP8_E4M3 &&
++                input_tensor_a.device()->arch() == tt::ARCH::BLACKHOLE) {
++                const auto grid = decode->compute_with_storage_grid_size;
++                const uint32_t cores = grid.x * grid.y;
++                const uint32_t pairs = input_tensor_b.padded_shape()[-1] / (2 * tt::constants::TILE_WIDTH);
++                const uint32_t pairs_per_core = tt::div_up(pairs, cores);
++                const uint32_t k_tiles = input_tensor_a.padded_shape()[-1] / tt::constants::TILE_WIDTH;
++                if (k_tiles >= 128 && (pairs_per_core == 2 || pairs_per_core == 3)) {
++                    const uint32_t block_w = 8 / (2 * pairs_per_core);
++                    if (block_w < decode->in0_block_w && k_tiles % block_w == 0) {
++                        decode->in0_block_w = block_w;
++                    }
++                }
++            }
 +        } else {
 +            decode = nullptr;
 +        }

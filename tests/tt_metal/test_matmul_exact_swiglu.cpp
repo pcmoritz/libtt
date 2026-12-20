@@ -166,6 +166,18 @@ TEST_F(MatmulExactSwiGLUTest, Float8Scaled) {
     }
 }
 
+// The fused projection can read shorter blocks than the unfused one.
+// Glimmer 1.5 on four chips uses these three decode batch sizes.
+TEST_F(MatmulExactSwiGLUTest, Float8ScaledWideGate) {
+    for (uint32_t M : {1u, 2u, 4u}) {
+        EXPECT_EQ(fp8_mismatches(M, 6656, 4992, Col::Column), 0u) << M;
+    }
+    // Qwen3.8-27B on four and two chips.
+    for (uint32_t N : {4352u, 8704u}) {
+        EXPECT_EQ(fp8_mismatches(1, 5120, N, Col::Row), 0u) << N;
+    }
+}
+
 // Qwen3-0.6B's gate and up projection on four chips, [1024, 1536]: too narrow
 // for the decode program unsplit over K.
 TEST_F(MatmulExactSwiGLUTest, SplitOverKRunsTheOpsApart) {
