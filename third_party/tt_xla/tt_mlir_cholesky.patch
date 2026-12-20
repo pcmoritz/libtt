@@ -27,8 +27,8 @@ diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOLegalizeCompositePass.cpp b
 +      rewriter.replaceOpWithNewOp<hlo::SqrtOp>(op, a);
 +      return success();
 +    }
-+    // Keep the unrolled graph bounded to matrices that fit in one tile.
-+    if (n > 32)
++    // Bound code size since each column adds a rank-one update.
++    if (n > 256)
 +      return rewriter.notifyMatchFailure(op, "matrix too large to unroll");
 +
 +    // For an upper factor work along rows instead, without transposing A.
@@ -57,30 +57,30 @@ diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOLegalizeCompositePass.cpp b
 +          loc, a, start, matrixType(endRow, endCol).getShape(), ones);
 +    };
 +
++    // Keep a fixed shape so all iterations reuse the same device kernels.
++    // Only the trailing submatrix is read by subsequent pivots. Entries
++    // above the diagonal are independent and masked out once at the end.
 +    SmallVector<Value> columns;
 +    for (int64_t i = 0; i < n; ++i) {
-+      SmallVector<Value> parts;
-+      if (i > 0)
-+        parts.push_back(rewriter.create<hlo::ConstantOp>(
-+            loc, rewriter.getZeroAttr(matrixType(i, 1))));
-+      Value pivot = rewriter.create<hlo::SqrtOp>(loc, slice(0, 0, 1, 1));
-+      parts.push_back(pivot);
-+      int64_t m = n - i - 1;
-+      if (m > 0) {
-+        // L21 = A21 / sqrt(A11), then A22 -= L21 * L21^T.
-+        Value col = rewriter.create<hlo::DivOp>(
-+            loc, slice(1, 0, m + 1, 1), broadcast(pivot, m, 1));
-+        parts.push_back(col);
-+        Value row = rewriter.create<hlo::ReshapeOp>(loc, matrixType(1, m), col);
++      Value pivot = rewriter.create<hlo::SqrtOp>(loc, slice(i, i, i + 1, i + 1));
++      Value col = rewriter.create<hlo::DivOp>(
++          loc, slice(0, i, n, i + 1), broadcast(pivot, n, 1));
++      columns.push_back(col);
++      if (i + 1 < n) {
++        Value row = rewriter.create<hlo::ReshapeOp>(loc, matrixType(1, n), col);
 +        Value update = rewriter.create<hlo::MulOp>(
-+            loc, broadcast(col, m, m), broadcast(row, m, m));
-+        a = rewriter.create<hlo::SubtractOp>(
-+            loc, slice(1, 1, m + 1, m + 1), update);
++            loc, broadcast(col, n, n), broadcast(row, n, n));
++        a = rewriter.create<hlo::SubtractOp>(loc, a, update);
 +      }
-+      columns.push_back(
-+          rewriter.create<hlo::ConcatenateOp>(loc, parts, rowDim));
 +    }
-+    rewriter.replaceOpWithNewOp<hlo::ConcatenateOp>(op, columns, colDim);
++    auto indices = type.clone(rewriter.getI32Type());
++    Value rows = rewriter.create<hlo::IotaOp>(loc, indices, rowDim);
++    Value cols = rewriter.create<hlo::IotaOp>(loc, indices, colDim);
++    Value keep = rewriter.create<hlo::CompareOp>(
++        loc, rows, cols, hlo::ComparisonDirection::GE);
++    Value factor = rewriter.create<hlo::ConcatenateOp>(loc, columns, colDim);
++    Value zero = rewriter.create<hlo::ConstantOp>(loc, rewriter.getZeroAttr(type));
++    rewriter.replaceOpWithNewOp<hlo::SelectOp>(op, keep, factor, zero);
 +    return success();
 +  }
 +};
@@ -88,17 +88,18 @@ diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOLegalizeCompositePass.cpp b
  // The gradient of a tensor that a loop reads a slice at a time (PyTorch's
  // `x[:, :, i]` for each chunk i) is each slice's gradient zero-padded to the
  // full shape (select_backward), added up. An add of zero-paddings of two
-@@ -2767,7 +2847,8 @@
+@@ -2767,7 +2847,9 @@
                      mlir::stablehlo::MinOp, mlir::stablehlo::MulOp,
                      mlir::stablehlo::ReduceWindowOp, mlir::stablehlo::ReshapeOp,
                      mlir::stablehlo::ReturnOp, mlir::stablehlo::SliceOp,
 -                    mlir::stablehlo::SubtractOp,
 +                    mlir::stablehlo::SubtractOp, mlir::stablehlo::SqrtOp,
-+                    mlir::stablehlo::ConcatenateOp,
++                    mlir::stablehlo::ConcatenateOp, mlir::stablehlo::IotaOp,
++                    mlir::stablehlo::CompareOp, mlir::stablehlo::SelectOp,
                      mlir::stablehlo::TransposeOp>();
 
      // Sums of zero-padded slices become concatenations first (see
-@@ -2813,6 +2894,7 @@
+@@ -2813,6 +2895,7 @@
    patterns.add<ChloMulHiConversionPattern>(context);
    patterns.add<ChloScanConversionPattern>(context);
    patterns.add<TriangularSolveConversionPattern>(context);
