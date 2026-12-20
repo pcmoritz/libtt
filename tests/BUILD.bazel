@@ -166,6 +166,7 @@ TORCH_TPU_SMOKE_TEST_ARGS = [
     "tests/scan_test.py",
     "tests/untyped_storage_test.py",
     "tests/view_test.py::SqueezeTest",
+    "tests/view_test.py::CompileTest::test_to_copy_branches_and_layouts_table23",
     "tests/ops_unit_test.py::OpsUnitTest::test_min_max_nan_propagation",
     "tests/ops_unit_test.py::OpsUnitTest::test_min_max_nan_selected_index",
     "tests/ops_test.py::TestOps::test_aminmax",
