@@ -997,8 +997,22 @@ void lowerLowWord(Operation *op) {
   }
 }
 
-// A loop with only 32-bit state can still use uint64 internally (e.g. JAX
-// random counters). Descend unless the op itself handles its regions below.
+// Count both words of a uint64. The sum fits in 32 bits, even for all ones.
+Value lowerPopulationCount(shlo::PopulationCountOp op) {
+  OpBuilder builder(op);
+  Location loc = op.getLoc();
+  Type wordType = withElement(op.getType(), u32Type(op.getContext()));
+  auto count = [&](Opcode opcode) -> Value {
+    Value word = elementwise(builder, loc, wordType, {op.getOperand()}, opcode,
+                             /*isSigned=*/false);
+    return builder.create<shlo::PopulationCountOp>(loc, word);
+  };
+  Value sum = builder.create<shlo::AddOp>(loc, count(Opcode::Copy),
+                                          count(Opcode::HighWord));
+  return elementwise(builder, loc, op.getType(), {sum}, Opcode::Copy,
+                     /*isSigned=*/false);
+}
+
 WalkResult lowerUnsigned(Operation *op) {
   if (!isa_and_nonnull<shlo::StablehloDialect>(op->getDialect())) {
     return WalkResult::advance();
@@ -1010,6 +1024,18 @@ WalkResult lowerUnsigned(Operation *op) {
   if (!llvm::any_of(op->getOperandTypes(), isU64) &&
       !llvm::any_of(op->getResultTypes(), isU64)) {
     return WalkResult::advance();
+  }
+  // Keep loop state at full width. The body can capture uint64 values
+  // from outside the loop, so narrowing its arguments alone breaks users
+  // that combine them with captures (e.g. torch.lcm).
+  if (isa<shlo::WhileOp>(op) ||
+      (isa<shlo::ReturnOp>(op) && isa<shlo::WhileOp>(op->getParentOp()))) {
+    return WalkResult::advance();
+  }
+  if (auto count = dyn_cast<shlo::PopulationCountOp>(op)) {
+    count.replaceAllUsesWith(lowerPopulationCount(count));
+    count.erase();
+    return WalkResult::skip();
   }
   if (auto composite = dyn_cast<shlo::CompositeOp>(op)) {
     lowerComposite(composite);

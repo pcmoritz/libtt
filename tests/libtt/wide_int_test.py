@@ -87,6 +87,25 @@ BIG[0, :8] = [0, 1, -1, np.iinfo(np.int64).min, np.iinfo(np.int64).max, 1 << 32,
 SMALL = np.random.default_rng(2).integers(1, 1 << 20, size=(4, 33), dtype=np.int64)
 
 
+def test_uint64_loop_with_capture():
+    # The loop argument and the value captured from outside must both keep their high words.
+    def f(x, mask):
+        return jax.lax.fori_loop(0, 3, lambda _, v: (v >> 1) ^ mask, x)
+
+    x = BIG.view(np.uint64)
+    mask = np.flip(x, axis=1).copy()
+    expected = x
+    for _ in range(3):
+        expected = (expected >> 1) ^ mask
+    assert_same(run(f, x, mask), expected)
+
+
+def test_uint64_population_count():
+    x = BIG.view(np.uint64)
+    expected = np.array([int(v).bit_count() for v in x.flat], dtype=np.uint64).reshape(x.shape)
+    assert_same(run(jax.lax.population_count, x), expected)
+
+
 @pytest.mark.parametrize("index", [np.uint8(128), np.uint16(2**15), np.uint32(2**31), np.uint64(2**63), np.int64(2**32)])
 @pytest.mark.parametrize("constant", [True, False])
 def test_uint64_update_slice_clamps_before_narrowing(index, constant):
