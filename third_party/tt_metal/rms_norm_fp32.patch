@@ -33,3 +33,74 @@ diff --git ttnn/cpp/ttnn/operations/normalization/layernorm/device/layernorm_op_
 +        }
          if (welford_fp32_alias) {
              unpack_to_dest.push_back(X_WELFORD);
+diff --git ttnn/cpp/ttnn/operations/normalization/layernorm/device/sharded_layernorm_factory_helpers.hpp ttnn/cpp/ttnn/operations/normalization/layernorm/device/sharded_layernorm_factory_helpers.hpp
+--- ttnn/cpp/ttnn/operations/normalization/layernorm/device/sharded_layernorm_factory_helpers.hpp
++++ ttnn/cpp/ttnn/operations/normalization/layernorm/device/sharded_layernorm_factory_helpers.hpp
+@@ -276,4 +276,5 @@
+     // transpose_tile does not truncate Float32 input to TF32 on the SrcA path.
+     bool welford_fp32_alias = false;
++    bool fp32_rms = false;
+     // The cross-core reduce runs in two stages. Only then does the non-distributed Var[x] reduce have a
+     // first-stage result for the reader to gather, so only then does it need the ex2 buffer.
+diff --git ttnn/cpp/ttnn/operations/normalization/layernorm/device/layernorm_op_multi_core_sharded.cpp ttnn/cpp/ttnn/operations/normalization/layernorm/device/layernorm_op_multi_core_sharded.cpp
+--- ttnn/cpp/ttnn/operations/normalization/layernorm/device/layernorm_op_multi_core_sharded.cpp
++++ ttnn/cpp/ttnn/operations/normalization/layernorm/device/layernorm_op_multi_core_sharded.cpp
+@@ -327,9 +327,21 @@
+     //                      Spec configuration
+     ////////////////////////////////////////////////////////////////////////////
++    // Only split complete FP32 rows. The distributed and column-masked
++    // variants have different statistics and dataflow contracts.
++    const bool fp32_rms =
++        rms_norm && !is_pre_all_gather && !is_post_all_gather && !use_welford && fp32_dest_acc_en &&
++        !use_row_major_kernel && !b && !beta && !operation_attributes.fused_activation &&
++        (device->arch() == tt::ARCH::BLACKHOLE || device->arch() == tt::ARCH::WORMHOLE_B0) &&
++        logical_K == grid.num_blocks * block_wt * tile_width &&
++        out_data_format == tt::DataFormat::Float32 &&
++        (in_data_format == tt::DataFormat::Float32 || (in_data_format == tt::DataFormat::Float16_b && !gamma)) &&
++        (!gamma || gamma_dfb_data_format == in_data_format);
+     SpecConfig config{
+         .reader_sender_path = kernel_paths.reader_sender,
+         .reader_receiver_path = kernel_paths.reader_receiver,
+         .writer_path = kernel_paths.writer,
+-        .compute_path = kernel_paths.compute,
++        .compute_path = fp32_rms ? "ttnn/cpp/ttnn/operations/normalization/layernorm/device/kernels/compute/"
++                                   "rms_norm_fp32_sharded.cpp"
++                                 : kernel_paths.compute,
+         .is_pre_all_gather = is_pre_all_gather,
+         .is_post_all_gather = is_post_all_gather,
+@@ -347,4 +359,5 @@
+         // RMSNorm doesn't use Welford in this kernel path.
+         .welford_fp32_alias = use_welford && !rms_norm && in_data_format == tt::DataFormat::Float32 && fp32_dest_acc_en,
++        .fp32_rms = fp32_rms,
+         .use_two_stage_reduce = grid.use_two_stage_reduce,
+         .interleaved_input = interleaved_input,
+diff --git ttnn/cpp/ttnn/operations/normalization/layernorm/device/sharded_layernorm_factory_helpers.cpp ttnn/cpp/ttnn/operations/normalization/layernorm/device/sharded_layernorm_factory_helpers.cpp
+--- ttnn/cpp/ttnn/operations/normalization/layernorm/device/sharded_layernorm_factory_helpers.cpp
++++ ttnn/cpp/ttnn/operations/normalization/layernorm/device/sharded_layernorm_factory_helpers.cpp
+@@ -1091,5 +1091,9 @@
+     };
+-
+-    if (c.use_welford) {
++
++    if (c.fp32_rms) {
++        args.emplace("W", c.logical_K);
++        args.emplace("bf16_input", c.in_data_format == tt::DataFormat::Float16_b);
++        args.emplace("epsilon", std::bit_cast<uint32_t>(c.eps));
++    } else if (c.use_welford) {
+         // Number of valid (logical) columns in the final tile of the width. The kernel uses this
+         // both to bound the partial Welford tile and, via last_block_w, to weight the final width
+@@ -1260,4 +1264,14 @@
+ void set_compute_unpack_modes(m2::KernelSpec& kernel, const m2::ProgramSpec& spec, const SpecConfig& c) {
+     auto& modes = std::get<m2::ComputeHardwareConfig>(kernel.hw_config).unpack_modes;
++    if (c.fp32_rms) {
++        if (c.in_data_format == tt::DataFormat::Float32) {
++            modes.emplace(IN0, UnpackMode::UnpackToDest);
++        }
++        modes.emplace(EX_EXTERNAL2, UnpackMode::UnpackToDest);
++        modes.emplace(EX_GLOBAL, UnpackMode::UnpackToDest);
++        if (c.has_gamma) {
++            modes.emplace(GAMMA, UnpackMode::UnpackToDest);
++        }
++    }
+     if (c.welford_fp32_alias) {
+         modes.emplace(X_WELFORD, UnpackMode::UnpackToDest);
