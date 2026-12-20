@@ -8,8 +8,8 @@ diff --git ttnn/cpp/ttnn/operations/normalization/layernorm/device/layernorm_op_
 +        rms_norm && compensated_finalizer_arch && fp32_dest_acc_en && !input_is_row_major && !use_row_major_kernel &&
 +        !fuse_pre_add && !beta && !operation_attributes.fused_activation &&
 +        out_data_format == tt::DataFormat::Float32 &&
-+        (in_data_format == tt::DataFormat::Float32 || (in_data_format == tt::DataFormat::Float16_b && !gamma)) &&
-+        (!gamma || gamma_data_format == in_data_format);
++        (gamma ? (in_data_format == tt::DataFormat::Float32 && gamma_data_format == tt::DataFormat::Float32)
++               : (in_data_format == tt::DataFormat::Float32 || in_data_format == tt::DataFormat::Float16_b));
 +    if (fp32_rms) {
 +        compute.source = "ttnn/cpp/ttnn/operations/normalization/layernorm/device/kernels/compute/rms_norm_fp32.cpp";
 +        compute.compile_time_args.emplace("streaming", large_tensor_needed);
