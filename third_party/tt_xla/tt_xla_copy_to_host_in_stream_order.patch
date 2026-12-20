@@ -255,7 +255,12 @@ diff --git a/pjrt_implementation/src/api/tensor.cc b/pjrt_implementation/src/api
  #include <memory>
  #include <optional>
  #include <unordered_map>
-@@ -95,17 +96,19 @@ PjrtTensor::PjrtTensor(Private, std::vector<BufferInstance *> shards,
+@@ -29,3 +30,4 @@
+ #include "api/tensor_pool.h"
+ #include "utils/assert.h"
++#include "utils/data_type_utils.h"
+ #include "utils/logging.h"
+@@ -95,17 +97,19 @@ PjrtTensor::PjrtTensor(Private, std::vector<BufferInstance *> shards,
  
  PjrtTensor::~PjrtTensor() { TensorPool::erase(this); }
  
@@ -279,7 +284,7 @@ diff --git a/pjrt_implementation/src/api/tensor.cc b/pjrt_implementation/src/api
    }
  
    const bool retain = tt::runtime::getTensorRetain(*m_runtime_tensor);
-@@ -122,6 +125,67 @@ void PjrtTensor::ensure_layout(const tt::runtime::Device &device,
+@@ -122,6 +126,65 @@ void PjrtTensor::ensure_layout(const tt::runtime::Device &device,
        shard->fireDoneWithHostBufferEvent();
      }
    }
@@ -317,16 +322,14 @@ diff --git a/pjrt_implementation/src/api/tensor.cc b/pjrt_implementation/src/api
 +    const tt::runtime::Tensor source =
 +        on_every_chip() ? tt::runtime::getDeviceTensors(*m_runtime_tensor)[0]
 +                        : *m_runtime_tensor;
-+    // Untilizing a dense weight on the device needs a second allocation as
-+    // large as the weight. Read complete tiles asynchronously and unpack them
-+    // in the copy thread. Keep device unpadding for partial tiles.
-+    constexpr size_t minReadBytes = 16 * 1024 * 1024;
-+    constexpr auto type = tt::target::DataType::Float32;
++    // Read complete tiles directly. The copy thread unpacks them into the
++    // caller's rows. Padding removal and casts still need row-major data.
++    const auto type =
++        data_type_utils::convertPJRTToRuntimeDataType(shard->getDataType());
 +    const bool readTiles =
-+        shard->getDataType() == PJRT_Buffer_Type_F32 &&
 +        tt::runtime::getCurrentDeviceRuntime() ==
 +            tt::runtime::DeviceRuntime::TTNN &&
-+        tt::runtime::getTensorVolume(source) >= minReadBytes / sizeof(float) &&
++        tt::runtime::getTensorDataType(source) == type &&
 +        tt::runtime::getTensorVolume(source) ==
 +            tt::runtime::getTensorLogicalVolume(source) &&
 +        tt::runtime::hasLayout(source, tt::runtime::getDeviceLayout(type));
@@ -347,7 +350,7 @@ diff --git a/pjrt_implementation/src/api/tensor.cc b/pjrt_implementation/src/api
  }
  
  // Moves pjrt tensor to host.
-@@ -150,6 +214,9 @@ void PjrtTensor::ensure_layout(const tt::runtime::Device &device,
+@@ -150,6 +213,9 @@ void PjrtTensor::ensure_layout(const tt::runtime::Device &device,
  // remove_shard().
  void PjrtTensor::move_to_host() noexcept {
    ZoneScoped;

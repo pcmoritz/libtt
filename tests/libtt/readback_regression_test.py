@@ -1,6 +1,6 @@
 """Reading device results back gives their exact values.
 
-Large dense FP32 results can be unpacked directly into the host destination.
+Complete tiles can be unpacked directly into the host destination.
 Padded tensors are still untilized on device.
 """
 
@@ -24,20 +24,13 @@ def _values(dtype, shape, rng):
 
 
 @pytest.mark.parametrize("dtype", [np.float32, jnp.bfloat16, np.float16, np.int32, np.uint32, np.uint16, np.uint8])
-@pytest.mark.parametrize("shape", [(1,), (7, 1000), (3, 5, 33), (6, 248320)])
+@pytest.mark.parametrize("shape", [(1,), (7, 1000), (3, 5, 33), (6, 248320), (96, 64, 2)])
 def test_readback_is_exact(dtype, shape):
     dtype = np.dtype(dtype)
     x = _values(dtype, shape, np.random.default_rng(0))
     # A transpose moves the data on the device, so the result is a device tensor.
     out = jax.jit(lambda a: jnp.swapaxes(a, 0, -1))(jax.device_put(x, jax.devices("tt")[0]))
     np.testing.assert_array_equal(np.asarray(out), np.swapaxes(x, 0, -1))
-
-
-def test_readback_of_complete_tiles_preserves_bits():
-    # Cross the 16 MiB threshold with several batches and both tile axes.
-    bits = np.random.default_rng(2).integers(2**32, size=(4, 512, 2048), dtype=np.uint32)
-    device = jax.device_put(bits.view(np.float32), jax.devices("tt")[0])
-    np.testing.assert_array_equal(np.asarray(device).view(np.uint32), bits)
 
 
 def test_sharded_and_replicated_readback_is_exact():

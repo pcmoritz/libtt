@@ -1,5 +1,6 @@
 """The allocator remembers peaks even when no one samples the live buffers."""
 
+import pytest
 import torch
 
 
@@ -25,3 +26,21 @@ def test_peak_memory_between_queries():
 
     memory.reset_peak_memory_stats()
     assert memory.max_memory_allocated() == current
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.int32, torch.uint32])
+def test_read_complete_tiles_without_device_staging(dtype):
+    # Several batches and both tile axes, including arbitrary NaN payloads.
+    bits = torch.randint(256, (2, 64, 96 * dtype.itemsize), dtype=torch.uint8)
+    memory = torch.accelerator.memory
+    torch.accelerator.synchronize()
+    before = memory.memory_allocated()
+    x = bits.view(dtype).to("tpu")
+    torch.accelerator.synchronize()
+    resident = memory.memory_allocated()
+    assert resident >= before + x.nbytes
+
+    memory.reset_peak_memory_stats()
+    result = x.cpu()
+    assert torch.equal(result.view(torch.uint8), bits)
+    assert memory.max_memory_allocated() == resident
