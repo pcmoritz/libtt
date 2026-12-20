@@ -56,6 +56,9 @@ TORCH_TPU_TEST_ARGS = PLUGIN_TEST_ARGS + [
     # stack traces in the error messages.
     "--env=*errors_test.py:TORCH_TPU_ENABLE_DEBUG_CHECKS=1",
     "--env=*errors_test.py:TORCH_SHOW_CPP_STACKTRACES=0",
+    # Match the host and API settings of the upstream device test targets.
+    "--env=tests/device/legacy_device_apis_test.py:TORCH_TPU_ALLOW_LEGACY_DEVICE_APIS=1",
+    "--env=tests/device/device_module_no_tpu_test.py:LIBTT_TPU_COMPAT=0",
     # torchcomms isn't on PyPI (torch_tpu's open source build leaves these out
     # too), and the profiler tests import tsl's protos, which torch_tpu builds
     # from the tsl repository and no package provides.
