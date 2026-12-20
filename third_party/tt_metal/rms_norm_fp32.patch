@@ -15,7 +15,7 @@ diff --git ttnn/cpp/ttnn/operations/normalization/layernorm/device/layernorm_op_
 +        compute.compile_time_args.emplace("streaming", large_tensor_needed);
 +        compute.compile_time_args.emplace("bf16_input", in_data_format == tt::DataFormat::Float16_b);
 +        // The reader's epsilon tile is BF16. Pass the original FP32 bits to the SFPU.
-+        compute.runtime_arg_schema.runtime_arg_names.push_back("epsilon");
++        compute.compile_time_args.emplace("epsilon", std::bit_cast<uint32_t>(eps));
 +    }
      if (rms_norm) {
          compute.compiler_options.defines.emplace("RMSNORM", "1");
@@ -33,12 +33,3 @@ diff --git ttnn/cpp/ttnn/operations/normalization/layernorm/device/layernorm_op_
 +        }
          if (welford_fp32_alias) {
              unpack_to_dest.push_back(X_WELFORD);
-@@ -1328,3 +1350,7 @@
-         m2::AddRuntimeArgsForNode(compute_run_args.runtime_arg_values, core, {{"NCHt", num_tile_rows_per_core}});
--
-+        if (fp32_rms) {
-+            m2::AddRuntimeArgsForNode(
-+                compute_run_args.runtime_arg_values, core, {{"epsilon", std::bit_cast<uint32_t>(eps)}});
-+        }
-+
-         curr_row += num_tile_rows_per_core;
