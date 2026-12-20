@@ -1,18 +1,19 @@
 diff --git ttnn/cpp/ttnn/operations/normalization/softmax/device/kernels/attention/compute/softmax.cpp ttnn/cpp/ttnn/operations/normalization/softmax/device/kernels/attention/compute/softmax.cpp
 --- ttnn/cpp/ttnn/operations/normalization/softmax/device/kernels/attention/compute/softmax.cpp
 +++ ttnn/cpp/ttnn/operations/normalization/softmax/device/kernels/attention/compute/softmax.cpp
-@@ -7,6 +7,10 @@
+@@ -7,6 +7,9 @@
  #include "api/compute/eltwise_binary.h"
  #include "api/compute/tile_move_copy.h"
  #include "api/compute/bcast.h"
 +#include "api/compute/eltwise_binary_sfpu.h"
 +#include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
-+#include "ttnn/cpp/ttnn/kernel_lib/eltwise/binary/sfpu/basic.hpp"
 +#include "ttnn/cpp/ttnn/kernel_lib/eltwise/broadcast/bcast.hpp"
  #include "api/compute/softmax.h"
  #include "api/compute/reduce.h"
  #include "api/dataflow/dataflow_buffer.h"
-@@ -21,3 +25,47 @@
+@@ -20,4 +23,49 @@
+ #include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/math.hpp"
++#include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/special.hpp"
  #include "ttnn/cpp/ttnn/kernel_lib/eltwise/core/optional.hpp"
 
  namespace ckl = compute_kernel_lib;
@@ -100,13 +101,13 @@ diff --git ttnn/cpp/ttnn/operations/normalization/softmax/device/kernels/attenti
              ckl::eltwise_chain(
                  ckl::IterationShape::one_tile(),
 +#ifdef EXACT_FP32_STABLE
-+                // Add the mask in DEST so the last tile keeps its FP32 logits.
++                // Select -inf for padding. Adding -inf to NaN or +inf would poison the row.
 +                ckl::CopyTile<ckl::input(dfb_in0)>{dfb_in0_obj},
 +                ckl::UnaryBcast<
 +                    ckl::BroadcastDim::Row,
 +                    ckl::input(dfb_mask_padded, ckl::WaitPolicy::Upfront, ckl::PopPolicy::None),
 +                    ckl::Dst::D1>{dfb_mask_padded_obj},
-+                ckl::AddBinary<>{},
++                ckl::Where<DataFormat::Float32, ckl::Dst::D1, ckl::Dst::D1, ckl::Dst::D0>{},
 +#else
                  ckl::BinaryFpu<
                      ckl::BinaryFpuOp::Add,
