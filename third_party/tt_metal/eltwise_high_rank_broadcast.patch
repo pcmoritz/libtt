@@ -9,7 +9,7 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary/common/binary_op_utils.hpp tt
 +#include <tt_stl/assert.hpp>
 
  namespace tt::tt_metal {
-@@ -12,4 +15,31 @@
+@@ -12,4 +15,28 @@
 
  namespace ttnn::operations::binary::utils {
 +// The binary and ternary program factories fold all but the trailing five axes
@@ -19,9 +19,6 @@ diff --git ttnn/cpp/ttnn/operations/eltwise/binary/common/binary_op_utils.hpp tt
 +    const int rank_a = a.rank();
 +    const int rank_b = b.rank();
 +    const int rank = std::max(rank_a, rank_b);
-+    if (rank <= 6) {
-+        return;
-+    }
 +    bool equal = true;
 +    bool a_is_one = true;
 +    bool b_is_one = true;

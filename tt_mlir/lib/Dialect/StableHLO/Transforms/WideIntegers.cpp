@@ -411,10 +411,10 @@ Demand operandDemand(Operation *op, unsigned index, Demand resultDemand) {
   return kAll;
 }
 
-// Run the same data movement on each word, with identical indices. The
+// Run the same operation on each word, sharing any index operands. The
 // high word of a narrow signed input comes from its sign extension.
-SmallVector<Value> moveHalves(Operation *op, TypeRange resultTypes,
-                              bool isSigned) {
+SmallVector<Value> mapHalves(Operation *op, TypeRange resultTypes,
+                             bool isSigned) {
   OpBuilder builder(op);
   Location loc = op->getLoc();
   Type u32 = u32Type(op->getContext());
@@ -456,10 +456,17 @@ SmallVector<Value> moveHalves(Operation *op, TypeRange resultTypes,
   auto highs = onHalf(hi, highType);
   SmallVector<Value> results;
   for (auto [type, l, h] : llvm::zip_equal(resultTypes, lows, highs)) {
-    results.push_back(is64BitInteger(type)
-                          ? elementwise(builder, loc, type, {l, h},
-                                        Opcode::JoinWords, isSigned)
-                          : l);
+    if (!is64BitInteger(type)) {
+      results.push_back(l);
+    } else if (isa<shlo::PopulationCountOp>(op)) {
+      // The total number of set bits fits in one word.
+      Value sum = builder.create<shlo::AddOp>(loc, l, h);
+      results.push_back(elementwise(builder, loc, type, {sum}, Opcode::Copy,
+                                    isSigned));
+    } else {
+      results.push_back(elementwise(builder, loc, type, {l, h},
+                                    Opcode::JoinWords, isSigned));
+    }
   }
   return results;
 }
@@ -506,8 +513,9 @@ Value lowerWide(Operation *op, Type type, bool isSigned) {
     if (isa<DenseIntElementsAttr>(constant.getValue())) {
       return lowerConstant(constant, type, isSigned);
     }
-  } else if (movesData(op) && is64BitInteger(type)) {
-    return moveHalves(op, TypeRange{type}, isSigned).front();
+  } else if (is64BitInteger(type) &&
+             (movesData(op) || isa<shlo::PopulationCountOp>(op))) {
+    return mapHalves(op, TypeRange{type}, isSigned).front();
   } else if (auto opcode = elementwiseOpcode(op)) {
     return lowerElementwise(op, type, op->getOperands(), *opcode, isSigned);
   } else if (auto bitcast = dyn_cast<shlo::BitcastConvertOp>(op)) {
@@ -955,7 +963,7 @@ void lowerComposite(shlo::CompositeOp op) {
   }
   op.setDecomposition(name);
   op->replaceAllUsesWith(
-      moveHalves(op, op->getResultTypes(), /*isSigned=*/false));
+      mapHalves(op, op->getResultTypes(), /*isSigned=*/false));
   op.erase();
 }
 
@@ -997,22 +1005,6 @@ void lowerLowWord(Operation *op) {
   }
 }
 
-// Count both words of a uint64. The sum fits in 32 bits, even for all ones.
-Value lowerPopulationCount(shlo::PopulationCountOp op) {
-  OpBuilder builder(op);
-  Location loc = op.getLoc();
-  Type wordType = withElement(op.getType(), u32Type(op.getContext()));
-  auto count = [&](Opcode opcode) -> Value {
-    Value word = elementwise(builder, loc, wordType, {op.getOperand()}, opcode,
-                             /*isSigned=*/false);
-    return builder.create<shlo::PopulationCountOp>(loc, word);
-  };
-  Value sum = builder.create<shlo::AddOp>(loc, count(Opcode::Copy),
-                                          count(Opcode::HighWord));
-  return elementwise(builder, loc, op.getType(), {sum}, Opcode::Copy,
-                     /*isSigned=*/false);
-}
-
 WalkResult lowerUnsigned(Operation *op) {
   if (!isa_and_nonnull<shlo::StablehloDialect>(op->getDialect())) {
     return WalkResult::advance();
@@ -1031,11 +1023,6 @@ WalkResult lowerUnsigned(Operation *op) {
   if (isa<shlo::WhileOp>(op) ||
       (isa<shlo::ReturnOp>(op) && isa<shlo::WhileOp>(op->getParentOp()))) {
     return WalkResult::advance();
-  }
-  if (auto count = dyn_cast<shlo::PopulationCountOp>(op)) {
-    count.replaceAllUsesWith(lowerPopulationCount(count));
-    count.erase();
-    return WalkResult::skip();
   }
   if (auto composite = dyn_cast<shlo::CompositeOp>(op)) {
     lowerComposite(composite);

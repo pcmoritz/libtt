@@ -102,7 +102,7 @@ def test_uint64_loop_with_capture():
 
 def test_uint64_population_count():
     x = BIG.view(np.uint64)
-    expected = np.array([int(v).bit_count() for v in x.flat], dtype=np.uint64).reshape(x.shape)
+    expected = np.bitwise_count(x).astype(np.uint64)
     assert_same(run(jax.lax.population_count, x), expected)
 
 
