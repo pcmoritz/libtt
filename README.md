@@ -127,10 +127,26 @@ Bazel gives tests a fresh home directory, so tt-metal rebuilds its kernel cache
 in every run. Add `--test_env=TT_METAL_CACHE=$HOME/.cache` to reuse
 `~/.cache/tt-metal-cache` instead.
 
-Baseline (November 2026, v0.2.1, torch_tpu 0.2.0, one Blackhole p150a): **115 of 200 files
-passed; 7324 passed, 1677 failed, 14 errors, 242 skipped, 13099 subtests
-passed**, in about an hour and a half. Most failures are multi-device,
-TPU-only or dynamic-shape tests.
+December 2026 results on one Blackhole P150a with torch_tpu 0.3.0 and
+PyTorch 2.14.0. Both runs used `f7d91bae`'s test runner and `tpu_compat.py`
+so torch_tpu could discover the device with the `v0.2.2` plugin.
+
+| libtt | Files passed | Passed | Failed | Errors | Skipped | Subtests passed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `v0.2.2` | 145/238 | 10,507 | 2,069 | 34 | 383 | 15,368 |
+| `f7d91bae` | 152/238 | 10,626 | 1,863 | 34 | 383 | 15,461 |
+
+We ran 30 files with multi-device tests separately, allowing 60 seconds per
+test and six minutes per file. Both runs timed out on the same 22 files,
+and `test_pinned_host_oom` aborted `errors_test.py` before it reported results.
+Of 11,939 matched tests, 148 went from failing to passing and 12 regressed.
+Eleven regressions check peak memory, which `v0.2.2` left unset. The other
+is `test_embedding_bag_empty_bag`.
+
+A targeted rerun at `a642cf58` passed 9 of those 12 tests, including
+`test_embedding_bag_empty_bag`. The remaining peak memory failures were
+both modes of `test_peak_memory_of_view_writes` and the `mm_out_rhs`
+subtest of `test_binary_inplace_donates_second_input_peak_memory_in_defer_never`.
 
 ## libtt tests
 
