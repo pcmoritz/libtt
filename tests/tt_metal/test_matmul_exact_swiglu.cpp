@@ -167,25 +167,49 @@ TEST_F(MatmulExactSwiGLUTest, Float8Scaled) {
     }
 }
 
-// Use the 110-core Blackhole grid and the widths chosen before gate/up fusion.
-TEST(MatmulDecodePlanTest, ScaledFp8SwiGLUBlockWidth) {
-    auto resolve = [](uint32_t K, uint32_t N, uint32_t width) {
-        const ttnn::operations::matmul::MatmulDecodeProgramConfig config{
+// Use the 110-core Blackhole grid and the block widths from the initial decode plan.
+TEST(MatmulDecodePlanTest, ScaledFp8WeightStreaming) {
+    auto check = [](uint32_t K, uint32_t N, bool swiglu, uint32_t width, uint32_t expected_w, uint32_t buffers) {
+        SCOPED_TRACE(::testing::Message() << K << "x" << N << " swiglu=" << swiglu << " width=" << width);
+        ttnn::operations::matmul::MatmulDecodeProgramConfig config{
             .compute_with_storage_grid_size = {11, 10},
             .in0_block_w = width,
-            .fuse_swiglu = true,
-            .exact_swiglu = true,
+            .fuse_swiglu = swiglu,
+            .exact_swiglu = swiglu,
         };
-        return ttnn::prim::resolve_fp8_swiglu_block_w(ttnn::Shape({32, K}), ttnn::Shape({K, 2 * N}), config);
+        ttnn::prim::tune_fp8_decode_weights(ttnn::Shape({32, K}), ttnn::Shape({K, swiglu ? 2 * N : N}), config);
+        EXPECT_EQ(config.in0_block_w, expected_w);
+        EXPECT_EQ(config.in1_buffers, buffers);
     };
-    EXPECT_EQ(resolve(6656, 4992, 4), 2u);   // Glimmer TP4
-    EXPECT_EQ(resolve(5120, 4352, 5), 2u);   // Qwen TP4
-    EXPECT_EQ(resolve(5120, 8704, 2), 1u);   // Qwen TP2
-    EXPECT_EQ(resolve(5120, 16384, 2), 2u);  // Five pairs per core need two passes.
-    EXPECT_EQ(resolve(4096, 3072, 8), 8u);   // One pair per core
-    EXPECT_EQ(resolve(1024, 4992, 4), 4u);   // Short K
-    EXPECT_EQ(resolve(4128, 4992, 3), 3u);   // A two-tile block cannot divide K evenly.
-    EXPECT_EQ(resolve(6656, 4992, 1), 1u);   // Never widen an existing block.
+    check(6656, 4992, true, 4, 2, 4);    // Glimmer TP4 gate/up
+    check(4992, 6656, false, 6, 4, 4);   // Glimmer TP4 down
+    check(5120, 4352, true, 5, 2, 4);    // Qwen TP4 gate/up
+    check(4352, 5120, false, 8, 4, 4);   // Qwen TP4 down
+    check(5120, 8704, true, 2, 1, 2);    // Three pairs per core
+    check(5120, 8704, false, 5, 5, 2);   // Three plain outputs per core
+    check(5120, 16384, true, 2, 2, 2);   // Two passes
+    check(4096, 3072, true, 8, 8, 2);    // One pair per core
+    check(1024, 4992, true, 4, 4, 2);    // Short K
+    check(4128, 4992, true, 3, 3, 2);    // K cannot be divided into two-tile blocks.
+    check(4160, 6656, false, 5, 5, 2);   // K cannot be divided into four-tile blocks.
+    check(6656, 4992, true, 1, 1, 2);    // Never widen an existing block.
+}
+
+// Use a single core to exercise two output tiles with a small weight.
+TEST_F(MatmulExactSwiGLUTest, WeightBufferFootprint) {
+    const auto a = random(ttnn::Shape({1, 4096}), DataType::FP8_E4M3, 1, 1.0f);
+    const auto b = random(ttnn::Shape({4096, 64}), DataType::FP8_E4M3, 2, 1.0f);
+    ttnn::operations::matmul::MatmulDecodeProgramConfig config{
+        .compute_with_storage_grid_size = {1, 1}, .in0_block_w = 8};
+    auto bytes = [&] {
+        return ttnn::prim::matmul_decode_cb_bytes(
+            a, b, std::nullopt, /*transpose_b=*/false, DataType::BFLOAT16, config, /*output_scales=*/true);
+    };
+    const auto original = bytes();
+    ttnn::prim::tune_fp8_decode_weights(a.padded_shape(), b.padded_shape(), config);
+    ASSERT_EQ(config.in0_block_w, 4u);
+    ASSERT_EQ(config.in1_buffers, 4u);
+    EXPECT_EQ(bytes(), original);  // Four half-size blocks occupy the same space on each NOC.
 }
 
 // The fused projection can read shorter blocks than the unfused one.

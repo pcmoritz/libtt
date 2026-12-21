@@ -114,6 +114,14 @@ TEST_F(MatmulScaledTest, Float8DecodeShapes) {
     }
 }
 
+// Glimmer TP4 down projection. Its 156 K tiles make 39 four-tile blocks,
+// so the two NOCs consume 20 and 19 blocks and both wrap their buffers.
+TEST_F(MatmulScaledTest, Float8LongDecode) {
+    for (uint32_t M : {1u, 2u, 4u}) {
+        EXPECT_EQ(mismatches(M, 4992, 6656, DataType::FP8_E4M3, false, Col::Column, DataType::BFLOAT16), 0u) << M;
+    }
+}
+
 TEST_F(MatmulScaledTest, WeightLayoutsRowsAndOutputs) {
     for (bool transpose_b : {false, true}) {
         for (uint32_t M : {1u, 2u, 13u, 16u, 32u}) {
