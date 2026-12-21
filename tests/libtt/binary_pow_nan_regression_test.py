@@ -50,3 +50,13 @@ def test_nan_base(dtype):
     got = device_pow(x, y).astype(np.float32)
     expected = np.power(x.astype(np.float32), y.astype(np.float32))
     np.testing.assert_array_equal(got, expected, err_msg=f"pow(NaN, {y.astype(np.float32)})")
+
+
+def test_infinite_base():
+    exponents = [np.nan, np.inf, -np.inf, 0.0, -0.0, 1.0, -1.0, 2.0, -2.0, 0.5, -0.5, 3.0, -3.0]
+    x = np.array([np.inf, -np.inf] * len(exponents), np.float32)
+    y = np.repeat(np.array(exponents, np.float32), 2)
+    got = device_pow(x, y)
+    expected = np.power(x, y)
+    np.testing.assert_array_equal(got, expected)
+    np.testing.assert_array_equal(np.signbit(got[expected == 0]), np.signbit(expected[expected == 0]))
