@@ -13,18 +13,18 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/config/matmul_program_config.c
 diff --git ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_decode_program_factory.cpp ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_decode_program_factory.cpp
 --- ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_decode_program_factory.cpp
 +++ ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_decode_program_factory.cpp
-@@ -62,7 +62,8 @@ DecodePlan plan_decode(
-     const ttnn::Shape& a_padded_shape,
-     const ttnn::Shape& b_padded_shape,
+@@ -64,7 +64,8 @@ DecodePlan plan_decode(
+     const ttnn::Tensor& a,
+     const ttnn::Tensor& b,
      bool transpose_b,
 -    const operations::matmul::MatmulDecodeProgramConfig& config) {
 +    const operations::matmul::MatmulDecodeProgramConfig& config,
-+    bool output_scales = false) {
-     const uint32_t Kt_total = a_padded_shape[-1] / TILE_WIDTH;
++    bool output_scales) {
+     const uint32_t Kt_total = a.padded_shape()[-1] / TILE_WIDTH;
      const uint32_t k_splits = config.k_splits;
      const uint32_t Kt = Kt_total / k_splits;
-@@ -71,8 +72,8 @@ DecodePlan plan_decode(
-     const uint32_t out_Nt = b_padded_shape[transpose_b ? -2 : -1] / TILE_WIDTH / halves;
+@@ -73,14 +74,25 @@ DecodePlan plan_decode(
+     const uint32_t out_Nt = b.padded_shape()[transpose_b ? -2 : -1] / TILE_WIDTH / halves;
      const uint32_t num_worker_cores = config.compute_with_storage_grid_size.x * config.compute_with_storage_grid_size.y;
      // The accumulators of every weight half for one pass share the eight FP32
 -    // DST tiles.
@@ -34,21 +34,37 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_decode_program_
      // A split matmul's shares each have one core per output tile.
      const uint32_t num_cores = k_splits > 1 ? out_Nt : std::min(out_Nt, num_worker_cores);
      const uint32_t max_per_core = tt::div_up(out_Nt, num_cores);
-@@ -107,8 +108,10 @@ uint32_t matmul_decode_cb_bytes(
+     const uint32_t passes = tt::div_up(max_per_core, max_group);
+     const uint32_t group = tt::div_up(max_per_core, passes);
+     uint32_t in0_block_w = config.in0_block_w;
++    // The initial width assumes unfused weights. On Blackhole, shorter reads
++    // (up to eight FP8 tiles across both halves) speed up long-K, single-pass
++    // SwiGLU with multiple pairs per core (Glimmer TP4, Qwen TP2 and TP4).
++    if (output_scales && config.fuse_swiglu && !transpose_b && passes == 1 && group > 1 && Kt >= 128 &&
++        a.dtype() == tt::tt_metal::DataType::FP8_E4M3 && b.dtype() == tt::tt_metal::DataType::FP8_E4M3 &&
++        a.device()->arch() == tt::ARCH::BLACKHOLE) {
++        const uint32_t w = 8 / (halves * group);
++        if (w > 0 && Kt % w == 0) {
++            in0_block_w = std::min(in0_block_w, w);
++        }
++    }
+     uint32_t in0_mcast_w = 8;
+     while (Kt % in0_mcast_w != 0) {
+         in0_mcast_w /= 2;
+@@ -112,8 +124,9 @@ uint32_t matmul_decode_cb_bytes(
      const std::optional<const ttnn::Tensor>& bias,
      const bool transpose_b,
      const tt::tt_metal::DataType output_dtype,
 -    const operations::matmul::MatmulDecodeProgramConfig& config) {
--    const auto plan = plan_decode(input_tensor_a.padded_shape(), input_tensor_b.padded_shape(), transpose_b, config);
+-    const auto plan = plan_decode(input_tensor_a, input_tensor_b, transpose_b, config);
 +    const operations::matmul::MatmulDecodeProgramConfig& config,
 +    const bool output_scales) {
-+    const auto plan =
-+        plan_decode(input_tensor_a.padded_shape(), input_tensor_b.padded_shape(), transpose_b, config, output_scales);
++    const auto plan = plan_decode(input_tensor_a, input_tensor_b, transpose_b, config, output_scales);
      auto tile_bytes = [](tt::tt_metal::DataType dtype) {
          return tt::tile_size(tt_metal::datatype_to_dataformat_converter(dtype));
      };
-@@ -119,7 +122,8 @@ uint32_t matmul_decode_cb_bytes(
-            2 * in1_buffers * weight_block_tiles * tile_bytes(input_tensor_b.dtype()) +
+@@ -123,7 +136,8 @@ uint32_t matmul_decode_cb_bytes(
+            2 * in1_buffers * plan.weight_block_tiles() * tile_bytes(input_tensor_b.dtype()) +
             plan.count_of(0) * out_tile_bytes +
             (plan.k_splits - 1) * tile_bytes(tt::tt_metal::DataType::FLOAT32) +
 -           (bias.has_value() ? plan.count_of(0) * tile_bytes(bias->dtype()) : 0);
@@ -57,7 +73,7 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_decode_program_
  }
  
  ProgramDescriptor MatmulDecodeProgramFactory::create_descriptor(
-@@ -138,9 +142,17 @@ ProgramDescriptor MatmulDecodeProgramFactory::create_descriptor(
+@@ -142,8 +156,17 @@ ProgramDescriptor MatmulDecodeProgramFactory::create_descriptor(
      const bool transpose_b = operation_attributes.transpose_b;
      const auto bias_tensor = tensor_args.optional_input_tensors.empty() ? std::nullopt
                                                                       : tensor_args.optional_input_tensors[0];
@@ -70,13 +86,13 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_decode_program_
 +    const bool col_scalar = output_scales && col_scale->logical_volume() == 1;
 +    const bool col_column = output_scales && !col_scalar && col_scale->logical_shape()[-1] == 1;
      const auto grid = config.compute_with_storage_grid_size;
-     const uint32_t in0_block_w = config.in0_block_w;
--    DecodePlan plan = plan_decode(a.padded_shape(), b.padded_shape(), transpose_b, config);
-+    DecodePlan plan = plan_decode(a.padded_shape(), b.padded_shape(), transpose_b, config, output_scales);
+-    DecodePlan plan = plan_decode(tensor_args.input_tensors[0], tensor_args.input_tensors[1], transpose_b, config);
++    DecodePlan plan =
++        plan_decode(tensor_args.input_tensors[0], tensor_args.input_tensors[1], transpose_b, config, output_scales);
      // An activation of up to 16 rows (decode) travels in tiles of the fewest rows that hold it, 2, 4, 8 or 16:
      // the sender reads just those rows of each tile's top faces from DRAM and the multicast carries them alone,
      // a sixteenth of a full tile for one row; the matmul unpacks the partial faces into srcB. The output tiles
-@@ -195,7 +207,12 @@ ProgramDescriptor MatmulDecodeProgramFactory::create_descriptor(
+@@ -198,7 +221,12 @@ ProgramDescriptor MatmulDecodeProgramFactory::create_descriptor(
  
      const auto in0_format = tt_metal::datatype_to_dataformat_converter(a.dtype());
      const auto in1_format = tt_metal::datatype_to_dataformat_converter(b.dtype());
@@ -90,7 +106,7 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_decode_program_
      ProgramDescriptor desc;
      auto add_cb = [&](uint32_t index,
                        uint32_t tiles,
-@@ -225,6 +242,14 @@ ProgramDescriptor MatmulDecodeProgramFactory::create_descriptor(
+@@ -228,6 +256,14 @@ ProgramDescriptor MatmulDecodeProgramFactory::create_descriptor(
              tt_metal::datatype_to_dataformat_converter(bias_tensor->dtype()),
              all_cores);
      }
@@ -105,7 +121,7 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_decode_program_
      if (split) {
          // The other shares pack their FP32 partial sum (one output tile a
          // core) into c_5, which their writers place in the owner's partials
-@@ -262,6 +287,13 @@ ProgramDescriptor MatmulDecodeProgramFactory::create_descriptor(
+@@ -265,6 +301,13 @@ ProgramDescriptor MatmulDecodeProgramFactory::create_descriptor(
          {"cb_partials", tt::CBIndex::c_4},
          {"cb_partial_out", tt::CBIndex::c_5},
          {"has_bias", bias_tensor.has_value()},
@@ -119,7 +135,7 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_decode_program_
          {"transpose_b", transpose_b},
          {"Kt", plan.Kt},
          {"Kt_total", plan.Kt_total},
-@@ -298,6 +330,10 @@ ProgramDescriptor MatmulDecodeProgramFactory::create_descriptor(
+@@ -301,6 +344,10 @@ ProgramDescriptor MatmulDecodeProgramFactory::create_descriptor(
      if (bias_tensor.has_value()) {
          tt::tt_metal::TensorAccessorArgs(bias_tensor->mesh_tensor()).append_to(reader_args);
      }
@@ -130,7 +146,7 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_decode_program_
      auto reader = make_kernel("reader_matmul_decode.cpp", reader_args, tt_metal::DataMovementProcessor::RISCV_0, in1_noc);
      reader.core_ranges = all_cores;
      std::vector<uint32_t> sender_args;
-@@ -355,6 +391,10 @@ ProgramDescriptor MatmulDecodeProgramFactory::create_descriptor(
+@@ -358,6 +405,10 @@ ProgramDescriptor MatmulDecodeProgramFactory::create_descriptor(
          if (bias_tensor.has_value()) {
              args.emplace_back(bias_tensor->mesh_tensor());
          }
@@ -141,7 +157,7 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_decode_program_
          if (!split) {
              reader.emplace_runtime_args(core_at(0, i), args);
              continue;
-@@ -403,9 +443,12 @@ ProgramDescriptor MatmulDecodeProgramFactory::create_descriptor(
+@@ -406,9 +457,12 @@ ProgramDescriptor MatmulDecodeProgramFactory::create_descriptor(
          .fp32_dest_acc_en = true,
          .dst_full_sync_en = true,
          .math_approx_mode = math_approx_mode};
@@ -545,7 +561,7 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/matmul_device_operation_types.
 diff --git ttnn/cpp/ttnn/operations/matmul/matmul.cpp ttnn/cpp/ttnn/operations/matmul/matmul.cpp
 --- ttnn/cpp/ttnn/operations/matmul/matmul.cpp
 +++ ttnn/cpp/ttnn/operations/matmul/matmul.cpp
-@@ -528,6 +528,116 @@ Tensor matmul_swiglu(
+@@ -528,6 +528,98 @@ Tensor matmul_swiglu(
          .at(0);
  }
  
@@ -585,24 +601,6 @@ diff --git ttnn/cpp/ttnn/operations/matmul/matmul.cpp ttnn/cpp/ttnn/operations/m
 +        if (decode != nullptr && decode->k_splits == 1) {
 +            decode->fuse_swiglu = true;
 +            decode->exact_swiglu = true;
-+            // The planner sizes reads before pairing gate and up tiles. For
-+            // long K on Blackhole, keep each read to at most eight FP8 tiles
-+            // across both halves when all pairs fit in one pass.
-+            if (!transpose_b && input_tensor_a.dtype() == DataType::FP8_E4M3 &&
-+                input_tensor_b.dtype() == DataType::FP8_E4M3 &&
-+                input_tensor_a.device()->arch() == tt::ARCH::BLACKHOLE) {
-+                const auto grid = decode->compute_with_storage_grid_size;
-+                const uint32_t cores = grid.x * grid.y;
-+                const uint32_t pairs = input_tensor_b.padded_shape()[-1] / (2 * tt::constants::TILE_WIDTH);
-+                const uint32_t pairs_per_core = tt::div_up(pairs, cores);
-+                const uint32_t k_tiles = input_tensor_a.padded_shape()[-1] / tt::constants::TILE_WIDTH;
-+                if (k_tiles >= 128 && (pairs_per_core == 2 || pairs_per_core == 3)) {
-+                    const uint32_t block_w = 8 / (2 * pairs_per_core);
-+                    if (block_w < decode->in0_block_w && k_tiles % block_w == 0) {
-+                        decode->in0_block_w = block_w;
-+                    }
-+                }
-+            }
 +        } else {
 +            decode = nullptr;
 +        }
