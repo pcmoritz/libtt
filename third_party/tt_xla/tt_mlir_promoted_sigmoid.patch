@@ -1,0 +1,64 @@
+diff --git a/lib/Dialect/TTNN/Transforms/TTNNFusing.cpp b/lib/Dialect/TTNN/Transforms/TTNNFusing.cpp
+--- a/lib/Dialect/TTNN/Transforms/TTNNFusing.cpp
++++ b/lib/Dialect/TTNN/Transforms/TTNNFusing.cpp
+@@ -210,10 +210,60 @@
+       isFused = true;
+     }
+
++    if (!restrictToMatmulProducer) {
++      for (OpOperand &operand : binaryOp->getOpOperands()) {
++        isFused |= fusePromotedSigmoid(operand, binaryOpWithActivations, rewriter);
++      }
++    }
++
+     return mlir::success(isFused);
+   }
+
+ private:
++  // A promoted gate rounds to BF16 before the binary op. An ordinary BF16
++  // sigmoid activation uses different math, so keep the promotion explicit.
++  bool fusePromotedSigmoid(OpOperand &operand, ElementwiseBinaryActivations op,
++                           PatternRewriter &rewriter) const {
++    auto down = operand.get().getDefiningOp<TypecastOp>();
++    if (!down || !down->hasOneUse() || !elementTypeOf(operand.get()).isBF16() ||
++        !allActivationFusibleTypes(op)) {
++      return false;
++    }
++    auto sigmoid = down.getInput().getDefiningOp<SigmoidOp>();
++    if (!sigmoid || !sigmoid->hasOneUse() ||
++        !elementTypeOf(down.getInput()).isF32()) {
++      return false;
++    }
++    auto up = sigmoid.getInput().getDefiningOp<TypecastOp>();
++    if (!up || !up->hasOneUse() || !elementTypeOf(sigmoid.getInput()).isF32() ||
++        up.getInput().getType() != operand.get().getType() ||
++        hasInterveningWrite(up.getInput(), up, op)) {
++      return false;
++    }
++    auto module = op->getParentOfType<ModuleOp>();
++    auto system = module->getAttrOfType<ttcore::SystemDescAttr>(
++        ttcore::SystemDescAttr::name);
++    if (!system ||
++        system.getChipDesc(0).getArch().getValue() != ttcore::Arch::Blackhole) {
++      return false;
++    }
++
++    // TT-Metal SIGMOID parameters in unary_op_utils.cpp.
++    auto vecModeRC = rewriter.getF32FloatAttr(4.0f);
++    auto fastApproximate = rewriter.getF32FloatAttr(0.0f);
++    auto promote = rewriter.getF32FloatAttr(1.0f);
++    SmallVector<FloatAttr> params{vecModeRC, fastApproximate, promote};
++    rewriter.modifyOpInPlace(op, [&]() {
++      operand.set(up.getInput());
++      if (operand.getOperandNumber() == 0) {
++        op.addInputTensorAActivation(UnaryOpType::Sigmoid, params);
++      } else {
++        op.addInputTensorBActivation(UnaryOpType::Sigmoid, params);
++      }
++    });
++    return true;
++  }
++
+   ElementwiseUnary getFusableUnaryOp(Value operand, Operation *binaryOp) const {
+     if (!operand.hasOneUse()) {
+       return {};
