@@ -1,0 +1,21 @@
+diff --git a/include/ttmlir/Dialect/TTNN/IR/TTNNOps.td b/include/ttmlir/Dialect/TTNN/IR/TTNNOps.td
+--- a/include/ttmlir/Dialect/TTNN/IR/TTNNOps.td
++++ b/include/ttmlir/Dialect/TTNN/IR/TTNNOps.td
+@@ -3751,15 +3751,16 @@
+     let description = [{
+       Tensor empty operation
+     }];
+
+     let arguments = (ins TTNN_Device:$device,
+                          TTNN_ShapeAttr:$shape);
+
+-    let results = (outs AnyRankedTensor:$result);
++    // Each empty tensor owns distinct storage, even for identical shapes.
++    let results = (outs Res<AnyRankedTensor, "allocated tensor", [MemAlloc]>:$result);
+
+     let hasVerifier = 1;
+ }
+
+ def TTNN_ArangeOp : TTNN_CreationOp<"arange", [CanExecuteOnHostTrait]> {
+   let summary = "Arange operation.";
+   let description = [{

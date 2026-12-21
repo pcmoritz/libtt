@@ -1284,17 +1284,30 @@ public:
                       : start.ugt(limit)             ? limit
                                                      : start.getZExtValue();
       if (width % 32 == 0 && begin % 32 == 0) {
+        auto index = [&](int64_t i) {
+          return rewriter.getI32ArrayAttr({static_cast<int32_t>(i)});
+        };
+        // Consecutive writes to a flat buffer share one untouched tail.
+        // Append to the previous prefix instead of slicing its full result.
+        SmallVector<Value> pieces;
+        if (auto prev = operand.getDefiningOp<ttir::ConcatOp>()) {
+          auto inputs = prev.getInputs();
+          auto tail = inputs.back().getDefiningOp<ttir::SliceStaticOp>();
+          if (tail && tail.getInput().getType() == operandType &&
+              tail.getBegins() == index(begin) && tail.getEnds() == index(size) &&
+              tail.getStep() == index(1)) {
+            llvm::append_range(pieces, inputs.drop_back());
+            operand = tail.getInput();
+          }
+        }
         auto slice = [&](int64_t from, int64_t to) -> Value {
           return rewriter.create<ttir::SliceStaticOp>(
               loc,
               RankedTensorType::get({to - from}, operandType.getElementType(),
                                     operandType.getEncoding()),
-              operand, rewriter.getI32ArrayAttr({static_cast<int32_t>(from)}),
-              rewriter.getI32ArrayAttr({static_cast<int32_t>(to)}),
-              rewriter.getI32ArrayAttr({1}));
+              operand, index(from), index(to), index(1));
         };
-        SmallVector<Value> pieces;
-        if (begin > 0) {
+        if (begin > 0 && pieces.empty()) {
           pieces.push_back(slice(0, begin));
         }
         pieces.push_back(update);
