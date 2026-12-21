@@ -404,6 +404,7 @@ http_archive(
         "//third_party/tt_metal:all_gather_padded_rows.patch",
         "//third_party/tt_metal:graph_tracker_thread_teardown.patch",
         "//third_party/tt_metal:moe_compute_weight_dtype.patch",
+        "//third_party/tt_metal:moe_decode_reuse.patch",
         "//third_party/tt_metal:float8_data_movement.patch",
         "//third_party/tt_metal:block_tilize_narrow.patch",
         "//third_party/tt_metal:sdpa_decode_kv_halves.patch",
