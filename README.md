@@ -142,6 +142,11 @@ Of 11,939 matched tests, 148 went from failing to passing and 12 regressed.
 Eleven regressions check peak memory, which `v0.2.2` left unset. The other
 is `test_embedding_bag_empty_bag`.
 
+A targeted rerun at `a642cf58` passed 9 of those 12 tests, including
+`test_embedding_bag_empty_bag`. The remaining peak memory failures were
+both modes of `test_peak_memory_of_view_writes` and the `mm_out_rhs`
+subtest of `test_binary_inplace_donates_second_input_peak_memory_in_defer_never`.
+
 ## libtt tests
 
 Run libtt's regression tests against this checkout's plugin wheel:
