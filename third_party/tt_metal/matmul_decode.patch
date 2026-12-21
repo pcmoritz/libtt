@@ -408,7 +408,7 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_decode_program_
 new file mode 100644
 --- /dev/null
 +++ ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_decode_program_factory.cpp
-@@ -0,0 +1,421 @@
+@@ -0,0 +1,424 @@
 +// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 +//
 +// SPDX-License-Identifier: Apache-2.0
@@ -459,10 +459,12 @@ new file mode 100644
 +    uint32_t out_Nt;
 +    uint32_t num_cores;
 +    uint32_t group;
++    uint32_t passes;
 +    uint32_t in0_mcast_w;
 +    uint32_t base_count;
 +    uint32_t extra;
 +    uint32_t n_step;
++    uint32_t weight_tiles_per_k() const { return halves * group; }
 +    uint32_t count_of(uint32_t core) const { return base_count + (core < extra ? 1 : 0); }
 +    uint32_t start_of(uint32_t core) const {
 +        return n_step > 1 ? core : core * base_count + std::min(core, extra);
@@ -501,6 +503,7 @@ new file mode 100644
 +        .out_Nt = out_Nt,
 +        .num_cores = num_cores,
 +        .group = tt::div_up(max_per_core, passes),
++        .passes = passes,
 +        .in0_mcast_w = in0_mcast_w,
 +        .base_count = out_Nt / num_cores,
 +        .extra = out_Nt % num_cores,
@@ -523,7 +526,7 @@ new file mode 100644
 +    auto tile_bytes = [](tt::tt_metal::DataType dtype) {
 +        return tt::tile_size(tt_metal::datatype_to_dataformat_converter(dtype));
 +    };
-+    const uint32_t weight_block_tiles = config.in0_block_w * plan.halves * plan.group;
++    const uint32_t weight_block_tiles = config.in0_block_w * plan.weight_tiles_per_k();
 +    const uint32_t out_tile_bytes = plan.k_splits > 1 ? tile_bytes(tt::tt_metal::DataType::FLOAT32)
 +                                                     : tile_bytes(output_dtype);
 +    return plan.Kt * tile_bytes(input_tensor_a.dtype()) +
@@ -579,7 +582,7 @@ new file mode 100644
 +    const uint32_t num_cores = plan.num_cores;
 +    const uint32_t k_splits = plan.k_splits;
 +    const bool split = k_splits > 1;
-+    const uint32_t in1_block_num_tiles = in0_block_w * plan.halves * plan.group;
++    const uint32_t in1_block_num_tiles = in0_block_w * plan.weight_tiles_per_k();
 +
 +    // Cores are numbered row-major over the worker grid, each K share on its
 +    // own rows. A share's full rows form one multicast group and a partial
