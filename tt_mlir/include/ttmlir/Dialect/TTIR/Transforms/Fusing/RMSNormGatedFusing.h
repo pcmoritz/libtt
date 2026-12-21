@@ -10,11 +10,11 @@
 
 namespace mlir::tt::ttir::fusing {
 
-// Fuses the gated RMS norm of linear-attention layers, as PyTorch models
-// trace it (SGLang-TorchTPU's Qwen3.5 and Qwen3.8 gated DeltaNet output,
-// after the RMS norm and SiLU fusions):
+// Fuses the gated RMS norm of linear-attention layers after the RMS norm
+// and SiLU fusions. SGLang-JAX flattens the heads before gating, while
+// SGLang-TorchTPU flattens them after gating.
 //
-//   multiply(rms_norm(x, w), silu(z)) [-> typecast] [-> reshape]
+//   multiply([reshape] rms_norm(x, w), silu(z)) [-> typecast] [-> reshape]
 //
 // over the last dimension D (up to 128, a head) into one rms_norm_gated.
 // The op computes in FP32 and reads x where reshapes and BF16 / FP32

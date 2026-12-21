@@ -95,6 +95,37 @@ def test_rms_norm_gated_decode_layer(tokens, tmp_path):
     assert '"ttnn.slice_static"' not in ir, "z was sliced instead of read in place"
 
 
+@pytest.mark.parametrize("heads,tokens", [(12, 1), (24, 1), (12, 6)])
+def test_flatten_heads_before_gate(heads, tokens, tmp_path):
+    # SGLang-JAX applies a separate norm to each head, then multiplies
+    # flattened rows by the gate from the last columns of the projection.
+    width = heads * DIM
+    projection_width = (heads * 8 // 3) * DIM
+
+    def compute(x, projection, w):
+        xf = x.astype(jnp.float32)
+        var = jnp.mean(xf * xf, axis=-1, keepdims=True)
+        norm = xf * (jax.lax.rsqrt(var + EPS) * w.astype(jnp.float32))
+        flat = norm.astype(x.dtype).reshape(tokens, width)
+        return flat * jax.nn.silu(projection[:, -width:])
+
+    run = jax.jit(
+        compute, compiler_options={"optimization_level": "O1", "export_path": str(tmp_path)}
+    )
+    device = jax.devices("tt")[0]
+    rng = np.random.default_rng(42)
+    x = jnp.asarray(rng.normal(size=(tokens, heads, DIM)), jnp.bfloat16)
+    z = jnp.asarray(rng.normal(size=(tokens, projection_width)), jnp.bfloat16)
+    w = jnp.asarray(rng.normal(1, 0.1, DIM), jnp.bfloat16)
+    got = np.asarray(run(*(jax.device_put(a, device) for a in (x, z, w))), np.float64)
+    gate = np.asarray(z, np.float64)[:, -width:].reshape(tokens, heads, DIM)
+    want = reference(x, gate, w).reshape(tokens, width)
+    np.testing.assert_allclose(got, want, rtol=2**-7, atol=1e-6)
+    (ir,) = [p.read_text() for p in (tmp_path / "irs").glob("ttnn_[0-9]*.mlir")]
+    assert ir.count('"ttnn.rms_norm_gated"') == 1
+    assert '"ttnn.slice_static"' not in ir
+
+
 def test_scalar_multiply_compiles():
     # The fusion matches multiplies; a rank-0 one has no last dimension.
     run = jax.jit(lambda s: jnp.ones(()) * s)
