@@ -13,7 +13,7 @@ diff --git a/include/ttmlir/Dialect/TTIR/IR/TTIROps.td b/include/ttmlir/Dialect/
 diff --git a/lib/Dialect/TTIR/IR/TTIROps.cpp b/lib/Dialect/TTIR/IR/TTIROps.cpp
 --- a/lib/Dialect/TTIR/IR/TTIROps.cpp
 +++ b/lib/Dialect/TTIR/IR/TTIROps.cpp
-@@ -6552,6 +6552,115 @@
+@@ -6552,6 +6552,114 @@
    return nullptr;
  }
  
@@ -35,8 +35,8 @@ diff --git a/lib/Dialect/TTIR/IR/TTIROps.cpp b/lib/Dialect/TTIR/IR/TTIROps.cpp
 +// reshapes would not fold.
 +void mlir::tt::ttir::PermuteOp::getCanonicalizationPatterns(
 +    mlir::RewritePatternSet &patterns, mlir::MLIRContext *context) {
-+  // Move the outer permute past the scalar update so the existing folder
-+  // can compose the two permutes or cancel an inverse pair.
++  // A scalar update on a transposed view can run on the original buffer.
++  // Cancel the inverse permutations without reversing the binary operands.
 +  patterns.add(+[](PermuteOp op,
 +                   PatternRewriter &rewriter) -> LogicalResult {
 +    Operation *binary = op.getInput().getDefiningOp();
@@ -47,7 +47,9 @@ diff --git a/lib/Dialect/TTIR/IR/TTIROps.cpp b/lib/Dialect/TTIR/IR/TTIROps.cpp
 +    for (unsigned i : {0u, 1u}) {
 +      auto inner = binary->getOperand(i).getDefiningOp<PermuteOp>();
 +      if (!inner || inner->hasAttr("decomposed") ||
-+          inner.getType() != op.getInput().getType()) {
++          inner.getInput().getType() != op.getType() ||
++          !llvm::is_sorted(ttmlir::utils::applyPermutation(
++              inner.getPermutation(), op.getPermutation()))) {
 +        continue;
 +      }
 +      Value scalar = binary->getOperand(1 - i);
@@ -58,11 +60,8 @@ diff --git a/lib/Dialect/TTIR/IR/TTIROps.cpp b/lib/Dialect/TTIR/IR/TTIROps.cpp
 +      if (!type.hasStaticShape() || type.getNumElements() != 1) {
 +        continue;
 +      }
-+      rewriter.setInsertionPoint(binary);
-+      Value permuted = rewriter.create<PermuteOp>(
-+          op.getLoc(), op.getType(), inner.getResult(), op.getPermutation());
 +      rewriter.modifyOpInPlace(binary, [&] {
-+        binary->setOperand(i, permuted);
++        binary->setOperand(i, inner.getInput());
 +        binary->setOperand(1 - i, scalar);
 +        binary->getResult(0).setType(op.getType());
 +      });
