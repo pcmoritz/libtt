@@ -772,6 +772,7 @@ git_repository(
         "//third_party/tt_xla:tt_mlir_conv3d.patch",
         "//third_party/tt_xla:tt_mlir_signed_zero_fill.patch",
         "//third_party/tt_xla:tt_mlir_donated_elementwise.patch",
+        "//third_party/tt_xla:tt_mlir_empty_allocation.patch",
     ],
     remote = "https://github.com/tenstorrent/tt-mlir.git",
 )

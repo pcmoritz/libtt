@@ -155,6 +155,46 @@ Value stackRows(OpBuilder &b, Location loc, RankedTensorType type,
   return b.create<ConcatOp>(loc, type, pieces, b.getSI32IntegerAttr(0));
 }
 
+// A prefix of complete tiles followed by the untouched suffix of a flat
+// buffer. The fill_cache kernel copies tile rows into a fresh allocation.
+// Copy the base once, then overwrite just the prefix, without slicing off
+// the (usually much larger) tail or mutating a caller's buffer.
+LogicalResult writePrefix(ConcatOp op, PatternRewriter &b) {
+  RankedTensorType type = op.getType();
+  auto inputs = op.getInputs();
+  if (type.getRank() != 2 || !type.hasStaticShape() || op.getDim() != 0 ||
+      inputs.size() < 2 || !type.getElementType().isBF16() ||
+      type.getDimSize(1) != kTile ||
+      type.getNumElements() < ttmlir::physical_layouts::kMinElements) {
+    return failure();
+  }
+  auto tail = inputs.back().getDefiningOp<SliceStaticOp>();
+  if (!tail || !tail->hasOneUse() || !tail.getType().hasStaticShape() ||
+      tail.getInput().getType() != type) {
+    return failure();
+  }
+  int64_t height = type.getDimSize(0);
+  int64_t rows = height - tail.getType().getDimSize(0);
+  // Copying the prefix should cost less than extracting the suffix.
+  if (rows <= 0 || rows % kTile || rows > height / 2 ||
+      tail.getBegins() != i32Array(b, {rows, 0}) ||
+      tail.getEnds() != i32Array(b, {height, kTile}) ||
+      tail.getStep() != i32Array(b, {1, 1})) {
+    return failure();
+  }
+  Location loc = op.getLoc();
+  Value prefix = stackRows(b, loc, withShape(type, {rows, kTile}),
+                           llvm::to_vector(inputs.drop_back()));
+  Value out = b.create<EmptyOp>(loc, withShape(type, {1, 1, height, kTile}));
+  for (Value src : {Value(tail.getInput()), prefix}) {
+    Value tiles =
+        reshapeTo(b, loc, src, {1, 1, typeOf(src).getDimSize(0), kTile});
+    b.create<FillCacheOp>(loc, out, tiles, 0);
+  }
+  b.replaceOp(op, reshapeTo(b, loc, out, type.getShape()));
+  return success();
+}
+
 // Elementwise ops into a compact result. Folded (F): operands of its shape fold
 // alike, one-element operands are [1, 1]. [T, 1, V] (U): every operand, of the
 // result's shape or broadcast against it, without its middle dim.
@@ -500,9 +540,9 @@ public:
         changed.push_back(func);
       }
     });
-    // Folding alone (ReshapeOp::fold) merges consecutive reshapes, drops
-    // reshapes to the same shape, and reshapes constants and fills.
+    // Fold the reshapes between rebuilt ops to expose prefix writes.
     RewritePatternSet patterns(&getContext());
+    patterns.add(writePrefix);
     FrozenRewritePatternSet folding(std::move(patterns));
     for (func::FuncOp func : changed) {
       if (failed(applyPatternsGreedily(func, folding))) {

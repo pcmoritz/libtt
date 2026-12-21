@@ -84,6 +84,25 @@ def test_update_at_constant_start(start, size):
     np.testing.assert_array_equal(np.asarray(got), want)
 
 
+def test_adjacent_prefix_writes_keep_distinct_buffers(tmp_path):
+    # Two outputs of the same shape must have independent storage. The
+    # untouched tail includes a partial tile, as in TorchTPU's view writes.
+    def write(x, y, a, b):
+        x = jax.lax.dynamic_update_slice(x, a, (0,))
+        x = jax.lax.dynamic_update_slice(x, b, (a.size,))
+        y = jax.lax.dynamic_update_slice(y, b, (0,))
+        return x, y
+
+    x, y, a, b = [_random(n, seed).astype(jnp.bfloat16)
+                  for seed, n in enumerate((N + 128, N + 128, 1024, 2048))]
+    (first, second), _ = _run(write, x, y, a, b, tmp_path=tmp_path)
+    np.testing.assert_array_equal(np.asarray(first), np.concatenate([a, b, x[a.size + b.size :]]))
+    np.testing.assert_array_equal(np.asarray(second), np.concatenate([b, y[b.size :]]))
+    ir = _program(tmp_path)
+    assert '"ttnn.slice_static"' not in ir
+    assert ir.count('"ttnn.empty"') == 2
+
+
 def test_views_in_other_shapes():
     # A flat parameter viewed in its own shape, and a gradient flattened back.
     x = _random(N)
