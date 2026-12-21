@@ -422,6 +422,7 @@ http_archive(
         "//third_party/tt_metal:simulation_device_static_cast.patch",
         "//third_party/tt_metal:int64_tensor.patch",
         "//third_party/tt_metal:eltwise_high_rank_broadcast.patch",
+        "//third_party/tt_metal:decode_sigmoid_gate.patch",
     ],
     sha256 = "826e5ba7314e46fd4b851cde4d1e639865920a6438cd27f6352419349ff2a684",
     strip_prefix = "tt-metal-82a5752861fbc23ca6aa158ac23c9024e857d154",
@@ -772,6 +773,7 @@ git_repository(
         "//third_party/tt_xla:tt_mlir_conv3d.patch",
         "//third_party/tt_xla:tt_mlir_signed_zero_fill.patch",
         "//third_party/tt_xla:tt_mlir_donated_elementwise.patch",
+        "//third_party/tt_xla:tt_mlir_decode_sigmoid_gate.patch",
     ],
     remote = "https://github.com/tenstorrent/tt-mlir.git",
 )

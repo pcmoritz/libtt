@@ -1,0 +1,81 @@
+diff --git a/lib/Dialect/TTNN/Transforms/TTNNFusing.cpp b/lib/Dialect/TTNN/Transforms/TTNNFusing.cpp
+--- a/lib/Dialect/TTNN/Transforms/TTNNFusing.cpp
++++ b/lib/Dialect/TTNN/Transforms/TTNNFusing.cpp
+@@ -173,6 +173,64 @@
+ static mlir::Type elementTypeOf(Value value) {
+   return mlir::cast<mlir::RankedTensorType>(value.getType()).getElementType();
+ }
++
++// In Glimmer decode the gate is BF16, but sigmoid is evaluated in FP32
++// and rounded back to BF16 *before* the attention output is multiplied in.
++// Keep that rounding in the multiply's input activation.
++class TTNNDecodeSigmoidGate : public OpRewritePattern<MultiplyOp> {
++public:
++  using OpRewritePattern<MultiplyOp>::OpRewritePattern;
++
++  LogicalResult matchAndRewrite(MultiplyOp op,
++                                PatternRewriter &rewriter) const final {
++    auto type = cast<RankedTensorType>(op.getType());
++    auto [tileH, tileW] = ttcore::TileType::getDefaultShape();
++    if (!type.getElementType().isBF16() || type.getRank() != 2 ||
++        !type.hasStaticShape() || type.getDimSize(0) > tileH ||
++        type.getDimSize(1) % tileW != 0 || op.getLhs().getType() != type ||
++        op.getRhs().getType() != type || !op.getActivations().empty() ||
++        !op.getInputTensorAActivations().empty() ||
++        !op.getInputTensorBActivations().empty()) {
++      return failure();
++    }
++
++    for (unsigned i : {0u, 1u}) {
++      Value input = op->getOperand(i);
++      auto down = input.getDefiningOp<TypecastOp>();
++      if (!down || !input.hasOneUse()) {
++        continue;
++      }
++      auto sigmoid = down.getInput().getDefiningOp<SigmoidOp>();
++      if (!sigmoid || !sigmoid.getResult().hasOneUse() ||
++          !elementTypeOf(sigmoid.getResult()).isF32()) {
++        continue;
++      }
++      auto up = sigmoid.getInput().getDefiningOp<TypecastOp>();
++      if (!up || !up.getResult().hasOneUse() ||
++          !elementTypeOf(up.getResult()).isF32() ||
++          up.getInput().getType() != type ||
++          hasInterveningWrite(up.getInput(), up, op)) {
++        continue;
++      }
++
++      // TTNN sigmoid parameters: VecMode::RC, fast_approximate, promote.
++      SmallVector<FloatAttr> params{rewriter.getF32FloatAttr(4.0f),
++                                    rewriter.getF32FloatAttr(0.0f),
++                                    rewriter.getF32FloatAttr(1.0f)};
++      auto binary = cast<ElementwiseBinaryActivations>(op.getOperation());
++      rewriter.modifyOpInPlace(op, [&]() {
++        op->setOperand(i, up.getInput());
++        if (i == 0) {
++          binary.addInputTensorAActivation(UnaryOpType::Sigmoid, params);
++        } else {
++          binary.addInputTensorBActivation(UnaryOpType::Sigmoid, params);
++        }
++      });
++      return success();
++    }
++    return failure();
++  }
++};
+
+ class TTNNBinaryOpInputsActivation
+     : public mlir::OpInterfaceRewritePattern<ElementwiseBinaryActivations> {
+@@ -795,6 +853,12 @@
+     // unary for the consuming binary op and leaves the producer matmul clean.
+     // A DRAM-sharded matmul computes on only as many cores as the part has DRAM
+     // banks, which is why its activation is better off on the binary op.
++    auto system = getOperation()->getAttrOfType<ttcore::SystemDescAttr>(
++        ttcore::SystemDescAttr::name);
++    if (system &&
++        system.getChipDesc(0).getArch().getValue() == ttcore::Arch::Blackhole) {
++      firstPatterns.add<TTNNDecodeSigmoidGate>(&getContext());
++    }
+     if (enableEltwiseActivationFusion) {
+       firstPatterns.add<TTNNBinaryOpInputsActivation>(
+           &getContext(), /*restrictToMatmulProducer=*/false);

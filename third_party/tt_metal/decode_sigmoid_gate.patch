@@ -1,0 +1,64 @@
+diff --git tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_sigmoid.h tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_sigmoid.h
+--- tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_sigmoid.h
++++ tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_sigmoid.h
+@@ -10,6 +10,7 @@
+ #include "ckernel_sfpu_sigmoid_appx.h"
+ #include "ckernel_sfpu_exp.h"
+ #include "ckernel_sfpu_recip.h"
++#include "ckernel_sfpu_conversions.h"
+
+ namespace ckernel {
+ namespace sfpu {
+@@ -68,6 +69,17 @@
+         x, EXP_21F_ONE_LN2, EXP_21F_C0, EXP_21F_C1, EXP_21F_C2, EXP_FP32_NEG_LN2_HI, EXP_FP32_P0, EXP_FP32_P1);
+ }
+
++// The gate has a BF16 destination but needs the FP32 exponential and
++// reciprocal. Match the explicit typecast's ties-to-even rounding in SFPU.
++inline void calculate_sigmoid_fp32_to_bf16() {
++#pragma GCC unroll 8
++    for (int d = 0; d < 8; ++d) {
++        sfpi::vFloat x = sfpi::dst_reg[0];
++        sfpi::dst_reg[0] = float32_to_bf16_rne(_sfpu_sigmoid_<true>(x));
++        sfpi::dst_reg++;
++    }
++}
++
+ template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
+ inline void calculate_sigmoid() {
+     if constexpr (!APPROXIMATION_MODE) {
+diff --git tt_metal/hw/inc/api/compute/compute_kernel_api.h tt_metal/hw/inc/api/compute/compute_kernel_api.h
+--- tt_metal/hw/inc/api/compute/compute_kernel_api.h
++++ tt_metal/hw/inc/api/compute/compute_kernel_api.h
+@@ -180,6 +180,14 @@
+ #endif
+ }
+
++#ifdef ARCH_BLACKHOLE
++// Call after sigmoid_tile_init<false>(). Only the sigmoid math is promoted.
++ALWI void sigmoid_fp32_to_bf16_tile(uint32_t idst) {
++    MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
++        DST_SYNC_MODE, DST_ACCUM_MODE, calculate_sigmoid_fp32_to_bf16, idst, VectorMode::RC));
++}
++#endif
++
+ // clang-format off
+ /**
+  * Performs SILU (same as Swish) operation on each element of a tile
+diff --git ttnn/cpp/ttnn/operations/eltwise/unary/common/unary_op_utils.cpp ttnn/cpp/ttnn/operations/eltwise/unary/common/unary_op_utils.cpp
+--- ttnn/cpp/ttnn/operations/eltwise/unary/common/unary_op_utils.cpp
++++ ttnn/cpp/ttnn/operations/eltwise/unary/common/unary_op_utils.cpp
+@@ -490,6 +490,13 @@
+             TT_FATAL(
+                 (int32_t)param0 == (int32_t)VecMode::C || (int32_t)param0 == (int32_t)VecMode::RC,
+                 "Invalid Vector mode value. Expected vector mode C (2) or RC (4) for sigmoid");
++            // A third parameter requests the FP32 sigmoid followed by a BF16 typecast.
++            if (params.size() == 3 && params[2] != 0) {
++                TT_FATAL(
++                    input_dtype == DataType::BFLOAT16 && (int32_t)param0 == (int32_t)VecMode::RC && param1 == 0,
++                    "Promoted sigmoid requires BF16 input, full tiles and accurate mode");
++                return {"sigmoid_tile_init<false>();", fmt::format("sigmoid_fp32_to_bf16_tile({});", idst)};
++            }
+             const char* vec_mode_sym = (int32_t)param0 == (int32_t)VecMode::C ? "VectorMode::C" : "VectorMode::RC";
+             return {
+                 fmt::format("sigmoid_tile_init<{}u>();", param1),
