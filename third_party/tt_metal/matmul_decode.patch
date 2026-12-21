@@ -9,7 +9,7 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/config/matmul_program_config.c
  #include "ttnn/operations/matmul/device/utilities/matmul_utilities.hpp"
  #include "ttnn/types.hpp"
  #include <algorithm>
-@@ -1127,16 +1128,284 @@ std::tuple<uint32_t, uint32_t> get_matmul_subblock_params(
+@@ -1127,16 +1128,287 @@ std::tuple<uint32_t, uint32_t> get_matmul_subblock_params(
  }
  }  // namespace bmm_op_utils
  
@@ -145,6 +145,9 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/config/matmul_program_config.c
 +        return fmt::format("K of input B ({}) must be a multiple of the tile width {}", b_logical_K, TILE_WIDTH);
 +    }
 +    const uint32_t Kt = K / TILE_WIDTH;
++    if (config.in1_buffers != 2 && config.in1_buffers != 4) {
++        return fmt::format("expected two or four blocks per weight buffer, got {}", config.in1_buffers);
++    }
 +    if (config.k_splits == 0 || Kt % config.k_splits != 0) {
 +        return fmt::format("Kt ({}) must be divisible by k_splits ({})", Kt, config.k_splits);
 +    }
@@ -295,7 +298,7 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/config/matmul_program_config.c
      auto config = generate_matmul_program_config(
          input_tensor_a,
          input_tensor_b,
-@@ -1156,7 +1425,9 @@ MatmulProgramConfig get_program_config(
+@@ -1156,7 +1428,9 @@ MatmulProgramConfig get_program_config(
      std::visit(
          [input_tensor_a](const auto& program_config) {
              using ProgramConfigType = std::decay_t<decltype(program_config)>;
@@ -353,7 +356,7 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/config/matmul_program_config.h
 diff --git ttnn/cpp/ttnn/operations/matmul/device/config/matmul_program_config_types.hpp ttnn/cpp/ttnn/operations/matmul/device/config/matmul_program_config_types.hpp
 --- ttnn/cpp/ttnn/operations/matmul/device/config/matmul_program_config_types.hpp
 +++ ttnn/cpp/ttnn/operations/matmul/device/config/matmul_program_config_types.hpp
-@@ -101,13 +101,40 @@ struct MatmulMultiCoreProgramConfig {
+@@ -101,13 +101,42 @@ struct MatmulMultiCoreProgramConfig {
      std::optional<tt::tt_metal::CoreRangeSet> allowed_worker_cores = std::nullopt;
  };
  
@@ -381,6 +384,8 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/config/matmul_program_config_t
 +    // Cores per output tile, each reducing a 1 / k_splits share of K. The
 +    // shares' FP32 partial sums are added on the core of the first share.
 +    std::size_t k_splits = 1;
++    // Weight blocks buffered per NOC.
++    uint32_t in1_buffers = 2;
 +};
 +
  using MatmulProgramConfig = std::variant<
@@ -395,7 +400,7 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/config/matmul_program_config_t
  
  // Ensures allowed_worker_cores is populated on every config variant that supports it.
  // If allowed_worker_cores is already set, it is left unchanged.  Otherwise it is
-@@ -134,7 +161,7 @@ inline void normalize_program_config(MatmulProgramConfig& config, const tt::tt_m
+@@ -134,7 +163,7 @@ inline void normalize_program_config(MatmulProgramConfig& config, const tt::tt_m
                      c.allowed_worker_cores = make_crs(device_grid);
                  }
              }
@@ -408,7 +413,7 @@ diff --git ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_decode_program_
 new file mode 100644
 --- /dev/null
 +++ ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_decode_program_factory.cpp
-@@ -0,0 +1,424 @@
+@@ -0,0 +1,422 @@
 +// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 +//
 +// SPDX-License-Identifier: Apache-2.0
@@ -511,8 +516,6 @@ new file mode 100644
 +    };
 +}
 +
-+constexpr uint32_t in1_buffers = 2;
-+
 +}  // namespace
 +
 +uint32_t matmul_decode_cb_bytes(
@@ -530,7 +533,7 @@ new file mode 100644
 +    const uint32_t out_tile_bytes = plan.k_splits > 1 ? tile_bytes(tt::tt_metal::DataType::FLOAT32)
 +                                                     : tile_bytes(output_dtype);
 +    return plan.Kt * tile_bytes(input_tensor_a.dtype()) +
-+           2 * in1_buffers * weight_block_tiles * tile_bytes(input_tensor_b.dtype()) +
++           2 * config.in1_buffers * weight_block_tiles * tile_bytes(input_tensor_b.dtype()) +
 +           plan.count_of(0) * out_tile_bytes +
 +           (plan.k_splits - 1) * tile_bytes(tt::tt_metal::DataType::FLOAT32) +
 +           (bias.has_value() ? plan.count_of(0) * tile_bytes(bias->dtype()) : 0);
@@ -629,8 +632,8 @@ new file mode 100644
 +    };
 +    add_cb(tt::CBIndex::c_0, plan.Kt, in0_format, all_cores, rows_tile);
 +    // Even weight K blocks arrive on RISCV_0's NOC and odd blocks on RISCV_1's.
-+    add_cb(tt::CBIndex::c_1, in1_buffers * in1_block_num_tiles, in1_format, all_cores);
-+    add_cb(tt::CBIndex::c_2, in1_buffers * in1_block_num_tiles, in1_format, all_cores);
++    add_cb(tt::CBIndex::c_1, config.in1_buffers * in1_block_num_tiles, in1_format, all_cores);
++    add_cb(tt::CBIndex::c_2, config.in1_buffers * in1_block_num_tiles, in1_format, all_cores);
 +    add_cb(tt::CBIndex::c_16, plan.count_of(0), output_format, all_cores, out_tile);
 +    if (bias_tensor.has_value()) {
 +        add_cb(
@@ -853,7 +856,7 @@ new file mode 100644
 +namespace ttnn::prim {
 +
 +// The circular-buffer bytes per core of the decode program: the whole
-+// activation row, two double-buffered weight blocks, and this core's output
++// activation row, both weight buffers, and this core's output
 +// and bias tiles. What create_descriptor allocates.
 +uint32_t matmul_decode_cb_bytes(
 +    const ttnn::Tensor& input_tensor_a,
