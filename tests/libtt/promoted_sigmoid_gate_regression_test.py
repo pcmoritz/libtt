@@ -1,4 +1,4 @@
-"""Glimmer's attention gate rounds the FP32 sigmoid before the BF16 multiply."""
+"""A promoted sigmoid rounds to BF16 before its consuming binary operation."""
 
 import jax
 import jax.numpy as jnp
@@ -15,20 +15,19 @@ def _ir(path):
     return program.read_text()
 
 
-@pytest.mark.parametrize("rows,width", [(1, 1024), (2, 1024), (4, 1024), (32, 2048)])
+@pytest.mark.parametrize("shape", [(1, 1024), (2, 1024), (4, 1024), (64, 1024), (1, 6, 1000)])
 @pytest.mark.parametrize("gate_first", [True, False])
-def test_decode_sigmoid_gate(rows, width, gate_first, tmp_path):
+def test_promoted_sigmoid_gate(shape, gate_first, tmp_path):
     def apply(g, x):
         return _gate(g) * x if gate_first else x * _gate(g)
 
     device = jax.devices("tt")[0]
     run = jax.jit(apply, compiler_options={"enable_trace": "true", "export_path": str(tmp_path)})
-    # Compile the gate separately so the reference cannot fuse across the rounding point.
+    # Compile separately so the reference cannot fuse across the rounding point.
     gate = jax.jit(_gate)
     rng = np.random.default_rng(97)
     for replay in range(2):
-        shape = (rows, width)
-        if rows == 32 and replay == 0:
+        if np.prod(shape) == 65536 and replay == 0:
             # Every BF16 input, including the rounding-sensitive 0x3e69.
             values = np.arange(65536, dtype=np.uint16).reshape(shape).view(jnp.bfloat16)
             other = np.ones(shape, dtype=jnp.bfloat16)
@@ -36,8 +35,8 @@ def test_decode_sigmoid_gate(rows, width, gate_first, tmp_path):
             values = rng.normal(0, 4, size=shape).astype(jnp.bfloat16)
             other = rng.normal(size=shape).astype(jnp.bfloat16)
             # These products hit BF16 ties that change if the multiply is promoted too.
-            values[0, :2] = [-7.6875, -1.875]
-            other[0, :2] = [-0.96875, 0.453125]
+            values.flat[:2] = [-7.6875, -1.875]
+            other.flat[:2] = [-0.96875, 0.453125]
         g, x = jax.device_put(values, device), jax.device_put(other, device)
         rounded = gate(g)
         expected = rounded * x if gate_first else x * rounded
@@ -52,17 +51,24 @@ def test_decode_sigmoid_gate(rows, width, gate_first, tmp_path):
         assert any('"ttnn.multiply"' in line and "op_type = sigmoid" in line for line in ir.splitlines())
 
 
-@pytest.mark.parametrize("case", ["shared", "broadcast", "prefill", "partial_tile", "fp32"])
-def test_decode_sigmoid_gate_fallback(case, tmp_path):
-    def apply(g, x):
-        rounded = _gate(g)
-        product = rounded * x
-        return (product, rounded) if case == "shared" else product
+@pytest.mark.parametrize("case", ["shared", "fp32", "broadcast"])
+def test_promoted_sigmoid_add(case, tmp_path):
+    def tail(gate, x):
+        summed = jnp.tanh(x + gate)
+        return (summed, gate) if case == "shared" else (summed,)
 
-    shape = (64 if case == "prefill" else 1, 1000 if case == "partial_tile" else 1024)
     device = jax.devices("tt")[0]
-    g = jax.device_put(np.ones(shape, dtype=np.float32 if case == "fp32" else jnp.bfloat16), device)
-    x = jax.device_put(np.ones((1, 1) if case == "broadcast" else shape, dtype=jnp.bfloat16), device)
-    run = jax.jit(apply, compiler_options={"export_path": str(tmp_path)})
-    jax.block_until_ready(run(g, x))
-    assert '"ttnn.sigmoid"' in _ir(tmp_path)
+    rng = np.random.default_rng(84)
+    dtype = np.float32 if case == "fp32" else jnp.bfloat16
+    g = jax.device_put(rng.normal(size=(1, 1024)).astype(dtype), device)
+    x = jax.device_put(rng.normal(size=(4, 1024)).astype(jnp.bfloat16), device)
+    run = jax.jit(lambda g, x: tail(_gate(g), x), compiler_options={"export_path": str(tmp_path)})
+    expected = jax.jit(tail)(jax.jit(_gate)(g), x)
+    for a, b in zip(run(g, x), expected, strict=True):
+        np.testing.assert_array_equal(np.asarray(a).view(np.uint16), np.asarray(b).view(np.uint16))
+
+    ir = _ir(tmp_path)
+    if case == "broadcast" and device.device_kind.lower().startswith("blackhole"):
+        assert any('"ttnn.add"' in line and "op_type = sigmoid" in line for line in ir.splitlines())
+    else:
+        assert '"ttnn.sigmoid"' in ir
