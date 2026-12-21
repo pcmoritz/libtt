@@ -44,3 +44,21 @@ def test_read_complete_tiles_without_device_staging(dtype):
     result = x.cpu()
     assert torch.equal(result.view(torch.uint8), bits)
     assert memory.max_memory_allocated() == resident
+
+
+@pytest.mark.parametrize("tail", [0, 128])
+def test_flat_bf16_sum_uses_fp32_partials(tail):
+    # The columns of the [N / 32, 32] buffer cancel except for one unit.
+    # Rounding the column sums to BF16 would lose it.
+    x = torch.zeros((1 << 22) + tail, dtype=torch.bfloat16)
+    x[::32] = 1
+    x[1::32] = -1
+    x[-32] = 2
+    x = x.to("tpu")
+    assert x.sum().item() == 1
+
+    memory = torch.accelerator.memory
+    memory.reset_peak_memory_stats()
+    before = memory.memory_allocated()
+    assert x.sum().item() == 1
+    assert memory.max_memory_allocated() - before < x.nbytes // 8
