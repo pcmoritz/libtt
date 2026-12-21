@@ -5,6 +5,7 @@
 
 #include "ttmlir/Dialect/TTIR/IR/TTIROpsInterfaces.h"
 #include "ttmlir/Dialect/TTIR/Utils/Utils.h"
+#include "ttmlir/PhysicalLayouts.h"
 
 #include "mlir/Dialect/Traits.h"
 
@@ -105,6 +106,27 @@ mlir::LogicalResult ReduceWideRowsInFullTiles<ReductionOp>::matchAndRewrite(
       fullTilesView(inputType.getShape());
   if (dim != rank - 1 || !view) {
     return mlir::failure();
+  }
+
+  // Flat BF16 buffers already live in [N / 32, 32]. TTNN can sum them
+  // height first with FP32 partials and pack just the scalar to BF16.
+  if (rank == 1 && mlir::isa<SumOp>(op.getOperation()) && !op.getKeepDim() &&
+      inputType.getElementType().isF32() && op->hasOneUse() &&
+      ttmlir::physical_layouts::enabled()) {
+    auto widen = op.getInput().template getDefiningOp<TypecastOp>();
+    auto narrow = mlir::dyn_cast<TypecastOp>(*op->getUsers().begin());
+    auto folded = ttmlir::physical_layouts::compactShape(inputType.getShape());
+    if (folded && widen && narrow && widen->hasOneUse() &&
+        typeOf(widen.getInput()).getElementType().isBF16() &&
+        typeOf(narrow.getResult()).getElementType().isBF16()) {
+      Value input = utils::createReshapeOp(rewriter, op.getLoc(),
+                                           widen.getInput(), *folded);
+      rewriter.replaceOpWithNewOp<SumOp>(
+          narrow, narrow.getType(), input, rewriter.getBoolAttr(false),
+          rewriter.getI32ArrayAttr({0, 1}));
+      rewriter.eraseOp(op);
+      return mlir::success();
+    }
   }
 
   // One reduction over both dims of the view: TTNN reduces C on the view's

@@ -1,0 +1,24 @@
+diff --git ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp
+--- ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp
++++ ttnn/cpp/ttnn/operations/reduction/generic/generic_reductions.cpp
+@@ -796,4 +796,20 @@
+                                               ? ttnn::PadValue{std::bit_cast<uint32_t>(pad_value)}
+                                               : ttnn::PadValue{pad_value};
++    // A width-first reduction of a one-tile-wide column pads each FP32 partial
++    // back to a full row. Reduce height first instead. The H reader zeros the
++    // last tile's padding, so neither a clone nor a full-size temporary is needed.
++    if constexpr (reduce_type == reduction_common::ReduceType::Sum) {
++        if (rank == 2 && dim.size() == 2 && arg_shape[1] == tt::constants::TILE_WIDTH &&
++            arg_shape[0] >= 32768 && input_tensor_arg.dtype() == DataType::BFLOAT16 &&
++            ttnn::prim::reduce_h_reader_valid_rows(input_tensor_arg, true).has_value()) {
++            auto columns = reduce_impl<reduce_type>(
++                input_tensor_arg, {0}, keepdim, memory_config_arg, compute_kernel_config, 1.0f, {},
++                sub_core_grids, DataType::BFLOAT16, false, fast_and_approximate_mode);
++            return reduce_impl<reduce_type>(
++                columns, {keepdim ? 1 : 0}, keepdim, memory_config_arg, compute_kernel_config, scalar, {},
++                sub_core_grids, DataType::BFLOAT16, true, fast_and_approximate_mode, output_layout);
++        }
++    }
++
+     // An H sum or mean whose reader zeroes the padding rows needs no fill_pad first, nor does a W
+     // reduction of whole tile columns: its padding rows reduce into padding rows of the result.
