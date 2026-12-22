@@ -34,3 +34,25 @@ def test_sort_carries_integer_values_exactly(dtype, shape, dimension):
     np.testing.assert_array_equal(
         sorted_values, np.take_along_axis(values, order, dimension)
     )
+
+
+@pytest.mark.parametrize("num_keys", [2, 16, 24, 25, 49])
+@pytest.mark.parametrize("break_ties_by_position", [False, True])
+def test_sort_boolean_columns(num_keys, break_ties_by_position):
+    keys = np.random.default_rng(31).integers(0, 2, (num_keys, 65)).astype(bool)
+    # Equal prefixes, including keys that differ only in the least significant bit.
+    keys[:, :4] = True
+    keys[-1, 1:4:2] = False
+
+    def sort(*columns):
+        positions = lax.iota(np.int32, keys.shape[1])
+        return lax.sort(
+            (*columns, positions),
+            num_keys=num_keys + int(break_ties_by_position),
+            is_stable=not break_ties_by_position,
+        )
+
+    *columns, positions = jax.jit(sort)(*keys)
+    order = np.lexsort(keys[::-1])
+    np.testing.assert_array_equal(positions, order)
+    np.testing.assert_array_equal(np.asarray(columns), keys[:, order])

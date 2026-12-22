@@ -1,0 +1,16 @@
+diff --git a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp b/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
+--- a/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
++++ b/lib/Conversion/StableHLOToTTIR/StableHLOToTTIRPatterns.cpp
+@@ -12400,5 +12400,11 @@
++// libtt handles multi-key sorts and exact integer keys in Sort.cpp.
++namespace mlir::tt {
++void populateSortToTTIRPatterns(MLIRContext *ctx, RewritePatternSet &patterns,
++                                TypeConverter &typeConverter);
++} // namespace mlir::tt
++
+ static void addSortOpConversionPattern(MLIRContext *ctx,
+                                        RewritePatternSet &patterns,
+                                        TypeConverter &typeConverter) {
+-  patterns.add<StableHLOToTTIRSortOpConversionPattern>(typeConverter, ctx);
++  mlir::tt::populateSortToTTIRPatterns(ctx, patterns, typeConverter);
+ }
